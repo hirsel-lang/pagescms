@@ -845,20 +845,35 @@ fn rd_do_put_parts(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(
 }
 
 /// The model's `save`: the op carries `Local` and the blob the draft is based on.
-fn rd_saved(mut w: RdWorld, i: u64, take d: RdMDraft, law: String) -> Result[(), String] {
+/// The op is made on `on`: the draft's base, or the latest blob for a reviewed save.
+fn rd_saved(mut w: RdWorld, i: u64, take d: RdMDraft, take on: Option[iface.Sha], law: String) ->
+    Result[(), String] {
     let id = w.last.op
     if id <= w.max_op {
         return Error(rd_fault(law, "an op id was used before", id))
     }
     w.max_op = id
     let mut next = take d
-    list.push(mut w.ops, RdMOp(id: id, u: i / 2, p: i % 2, text: clone(next.local), base: clone(
-        next.base_sha), fate: 0, held: false, grant: 0, until: 0, not_before: w.now))
+    list.push(mut w.ops, RdMOp(id: id, u: i / 2, p: i % 2, text: clone(next.local), base: take on,
+        fate: 0, held: false, grant: 0, until: 0, not_before: w.now))
     next.state = 1
     next.op = id
     next.saved_rev = next.rev
     rd_set_draft(mut w, i, take next)
     Ok(())
+}
+
+/// A draft whose op will not commit is editable again, or in conflict again when the op was a
+/// reviewed save, made on a blob other than the draft's base.
+fn rd_dead_state(d: RdMDraft, op: RdMOp) -> u8 {
+    match view op.base {
+        Some(_) => if rd_same_sha(op.base, d.base_sha) {
+            0
+        } else {
+            2
+        },
+        None => 0,
+    }
 }
 
 fn rd_do_save(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool) -> Result[(),
@@ -890,7 +905,8 @@ fn rd_do_save(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool) -> 
     rd_act(mut db, mut w, Save(u, p, rev))?
     rd_expect(w, want, "one_commit_per_save", "a save")?
     if want == 0 {
-        rd_saved(mut w, i, take d, "one_commit_per_save")?
+        let on: Option[iface.Sha] = clone(d.base_sha)
+        rd_saved(mut w, i, take d, take on, "one_commit_per_save")?
     }
     rd_check(w, "one_commit_per_save")
 }
@@ -923,9 +939,9 @@ fn rd_do_resolve(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, merge: bool) 
             d.local = clone(text)
             d.rev += 1
         }
-        d.base = replace(mut d.latest, list.new())
-        d.base_sha = replace(mut d.latest_sha, None)
-        rd_saved(mut w, i, take d, "conflict_keeps_local")?
+        // Base and Latest stay until the commit lands: a reviewed save that fails is reviewed again.
+        let on: Option[iface.Sha] = clone(d.latest_sha)
+        rd_saved(mut w, i, take d, take on, "conflict_keeps_local")?
         w.tally.resolved += 1
     }
     rd_check(w, "conflict_keeps_local")
@@ -976,7 +992,7 @@ fn rd_do_claim(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
                     op.fate = 3
                     let at = op.u * 2 + op.p
                     let mut d: RdMDraft = clone(w.drafts[at])
-                    d.state = 0
+                    d.state = rd_dead_state(d, op)
                     rd_set_draft(mut w, at, take d)
                     rd_set_op(mut w, i, take op)
                     w.tally.denied_claim += 1
@@ -1174,7 +1190,7 @@ fn rd_completed(mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) -> (
             }
         },
         _ => {
-            d.state = 0
+            d.state = rd_dead_state(d, op)
             op.fate = 3
             w.tally.denied_done += 1
         },
@@ -1188,6 +1204,8 @@ fn rd_completed(mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) -> (
         } else {
             d.base = clone(op.text)
             d.base_sha = Some(clone(sha))
+            d.latest = list.new()
+            d.latest_sha = None
             d.state = 0
             w.tally.survived += 1
         }
