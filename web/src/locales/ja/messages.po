@@ -3287,8 +3287,8 @@ msgid "Last opened"
 msgstr "最後に開いた日時"
 
 #: ../features/drafts/draft-save-button.tsx
-msgid "Last saved in this browser"
-msgstr "このブラウザーで最後に保存した内容"
+msgid "Last saved"
+msgstr "最終保存"
 
 #: ../features/drafts/draft-merge-dialog.tsx
 msgid "Latest saved version"

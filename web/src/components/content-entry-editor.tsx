@@ -319,6 +319,7 @@ function RawEntryEditor({
             initial.i18n?.scheme === 'files' ? (
               <FileLocaleMenu
                 coordinates={coordinates}
+                translations={initial.translations}
                 config={initial.i18n}
                 locale={initial.locale}
                 schemaType={initial.schemaType}
@@ -673,6 +674,7 @@ function StructuredEntryEditor({
             ) : initial.i18n?.scheme === 'files' ? (
               <FileLocaleMenu
                 coordinates={coordinates}
+                translations={initial.translations}
                 config={initial.i18n}
                 locale={initial.locale}
                 schemaType={initial.schemaType}
@@ -917,6 +919,7 @@ function EditorHeader({
             (initial.i18n?.scheme === 'files' ? (
               <FileLocaleMenu
                 coordinates={coordinates}
+                translations={initial.translations}
                 config={initial.i18n}
                 locale={initial.locale}
                 schemaType={initial.schemaType}

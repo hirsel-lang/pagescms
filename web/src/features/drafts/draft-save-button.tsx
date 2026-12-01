@@ -120,7 +120,7 @@ function DraftDetails({
             <PopoverDescription>
               {draft.savedAt !== null ? (
                 <>
-                  <UiTrans>Last saved in this browser</UiTrans>{' '}
+                  <UiTrans>Last saved</UiTrans>{' '}
                   {formatDistanceToNow(
                     draft.savedAt,
                     { addSuffix: true },

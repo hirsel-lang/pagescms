@@ -3,13 +3,15 @@ import { TestI18n } from '#/i18n/test-provider'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { FileLocaleMenu } from './file-locale-menu'
 import { LocaleMenu } from './locale-context'
 import { StartTranslationDialog } from './start-translation-dialog'
 import { FieldLocaleMenu } from './field-locale-menu'
-import { stageTranslation, translationStartKey } from './translation-start'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import {
+  stageTranslation,
+  takeStagedTranslation,
+  translationStartKey,
+} from './translation-start'
 import type { Root } from 'react-dom/client'
 import type { JsonValue } from '#/shared/json'
 
@@ -19,16 +21,30 @@ const calls = vi.hoisted(() => ({
   raw: vi.fn(),
   error: vi.fn(),
   info: vi.fn(),
-  preferences: vi.fn(),
   savePreferences: vi.fn(),
+  newTranslations: { mode: 'ask' as 'ask' | 'blank' | 'copy' },
 }))
-vi.mock('#/client/api/entries', () => ({
-  readTranslations: (data: unknown) => calls.translations({ data }),
-  readEntry: (data: unknown) => calls.raw({ data }),
+vi.mock('#/place', async (original) => ({
+  ...(await original<typeof import('#/place')>()),
+  useRepoView: (name: string, args: unknown) => calls.translations(name, args),
 }))
-vi.mock('#/client/api/account', () => ({
-  getAccountPreferences: calls.preferences,
-  saveAccountPreferences: calls.savePreferences,
+vi.mock('#/features/repository/repository-context', () => ({
+  useRepository: () => ({ repoId: '1', branch: 'main' }),
+}))
+vi.mock('#/features/content/use-entry-reader', () => ({
+  useEntryReader: () => calls.raw,
+}))
+vi.mock('#/features/account/directory-session', () => ({
+  useAuthentication: () => ({ user: { id: 'alice' } }),
+}))
+vi.mock('#/features/account/use-account-preferences', () => ({
+  useAccountPreferences: () => ({
+    editing: { newTranslations: calls.newTranslations.mode },
+    ready: true,
+    canSave: true,
+    busy: false,
+    save: calls.savePreferences,
+  }),
 }))
 vi.mock('sonner', () => ({ toast: { error: calls.error, info: calls.info } }))
 vi.mock('@tanstack/react-router', () => ({
@@ -38,7 +54,6 @@ vi.mock('@tanstack/react-router', () => ({
   ),
 }))
 let root: Root
-let client: QueryClient
 const locales = [
   { code: 'en', label: 'English' },
   { code: 'fr', label: 'Français' },
@@ -51,11 +66,22 @@ const coordinates = {
   name: 'posts',
   path: 'posts/hello.md',
 }
-const available = [
-  { ...locales[0], path: coordinates.path, exists: true, sha: 'en-sha' },
-  { ...locales[1], path: 'posts/hello.fr.md', exists: true, sha: 'fr-sha' },
-  { ...locales[2], path: 'posts/hello.ar.md', exists: false, sha: null },
+const translations = [
+  { ...locales[0], path: coordinates.path },
+  { ...locales[1], path: 'posts/hello.fr.md' },
+  { ...locales[2], path: 'posts/hello.ar.md' },
 ]
+const existing = [
+  { locale: 'en', path: coordinates.path, sha: { hex: 'en-sha' } },
+  { locale: 'fr', path: 'posts/hello.fr.md', sha: { hex: 'fr-sha' } },
+]
+const seedKey = (account: string, path = coordinates.path) =>
+  translationStartKey(account, {
+    repoId: '1',
+    branch: 'main',
+    name: 'posts',
+    path,
+  })
 const copied = vi.fn()
 const selected = vi.fn()
 beforeEach(() => {
@@ -71,31 +97,19 @@ beforeEach(() => {
   )
   HTMLElement.prototype.scrollIntoView = vi.fn()
   localStorage.clear()
-  calls.preferences.mockResolvedValue({})
-  calls.savePreferences.mockImplementation(async (data) => ({
-    editing: data.editing,
-  }))
+  calls.newTranslations.mode = 'ask'
+  calls.savePreferences.mockResolvedValue(true)
   calls.navigate.mockResolvedValue(undefined)
-  calls.translations.mockResolvedValue(available)
+  calls.translations.mockReturnValue({
+    status: 'ready',
+    value: existing,
+    subscription: {},
+  })
   calls.raw.mockResolvedValue({
     mode: 'raw',
     sha: 'fr-sha',
     source: 'Bonjour',
     path: 'posts/hello.fr.md',
-  })
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData(['account-preferences', 'alice'], {})
-  client.setQueryData(authenticationQueryOptions().queryKey, {
-    user: {
-      id: 'alice',
-      name: 'Alice',
-      email: 'alice@example.com',
-      image: null,
-      githubUsername: null,
-    },
-    profileCompleted: true,
-    isAdmin: false,
-    methods: { github: true, google: false, email: false },
   })
   const container = document.createElement('div')
   document.body.appendChild(container)
@@ -103,33 +117,30 @@ beforeEach(() => {
 })
 afterEach(async () => {
   await act(async () => root.unmount())
-  client.clear()
+  for (const account of ['alice', 'bob'])
+    for (const path of [coordinates.path, 'posts/hello.ar.md'])
+      takeStagedTranslation(seedKey(account, path))
   document.body.replaceChildren()
   vi.unstubAllGlobals()
 })
 function renderWithClient(node: React.ReactNode) {
-  root.render(
-    <TestI18n>
-      {<QueryClientProvider client={client}>{node}</QueryClientProvider>}
-    </TestI18n>,
-  )
+  root.render(<TestI18n>{node}</TestI18n>)
 }
 async function renderFile(
   props: Partial<React.ComponentProps<typeof FileLocaleMenu>> = {},
 ) {
   await act(async () =>
     renderWithClient(
-      <QueryClientProvider client={client}>
-        <FileLocaleMenu
-          coordinates={coordinates}
-          config={{ default: 'en', locales, scheme: 'files' }}
-          locale="en"
-          schemaType="collection"
-          onCopy={copied}
-          draftReady
-          {...props}
-        />
-      </QueryClientProvider>,
+      <FileLocaleMenu
+        coordinates={coordinates}
+        translations={translations}
+        config={{ default: 'en', locales, scheme: 'files' }}
+        locale="en"
+        schemaType="collection"
+        onCopy={copied}
+        draftReady
+        {...props}
+      />,
     ),
   )
 }
@@ -168,7 +179,10 @@ async function chooseFrench() {
 
 it('loads availability before the menu opens, groups languages, and reuses the result', async () => {
   await renderFile()
-  expect(calls.translations).toHaveBeenCalledOnce()
+  expect(calls.translations).toHaveBeenLastCalledWith('translations', {
+    branch: 'main',
+    entry_id: { tag: 'Entry', values: ['posts', 'posts/hello.md'] },
+  })
   expect(document.querySelector('[role="menu"]')).toBeNull()
   expect(
     button('English').querySelector('[data-icon="inline-end"]'),
@@ -193,7 +207,6 @@ it('loads availability before the menu opens, groups languages, and reuses the r
   expect(calls.raw).not.toHaveBeenCalled()
   await act(async () => button('Cancel').click())
   await open()
-  expect(calls.translations).toHaveBeenCalledOnce()
   expect(copied).not.toHaveBeenCalled()
 })
 
@@ -203,9 +216,10 @@ it('copies saved content only after confirmation, including for an existing tran
   await chooseFrench()
   expect(copied).not.toHaveBeenCalled()
   await act(async () => button('Copy content').click())
-  expect(calls.raw).toHaveBeenCalledExactlyOnceWith({
-    data: { ...coordinates, path: 'posts/hello.fr.md' },
-  })
+  expect(calls.raw).toHaveBeenCalledExactlyOnceWith(
+    'posts',
+    'posts/hello.fr.md',
+  )
   expect(copied).toHaveBeenCalledExactlyOnceWith('Bonjour')
   expect(calls.error).not.toHaveBeenCalled()
 })
@@ -404,7 +418,6 @@ it('prompts for missing single-file languages and copies only after Start', asyn
         locale="en"
         locales={locales}
         copySources={['en', 'fr']}
-        account="alice"
         onSelect={select}
         onStart={start}
       />,
@@ -431,23 +444,15 @@ it.each([
 ] as const)(
   'preserves an existing destination %s when a translation starts',
   async (_kind, saved, draftDirty) => {
-    stageTranslation(client, translationStartKey('alice', coordinates), {
-      title: 'Copied source',
-    })
+    stageTranslation(seedKey('alice'), { title: 'Copied source' })
     await renderFile({ draftReady: true, saved, draftDirty })
     expect(copied).not.toHaveBeenCalled()
     expect(calls.info).toHaveBeenCalledOnce()
-    expect(
-      client.getQueryData(translationStartKey('alice', coordinates)),
-    ).toBeUndefined()
+    expect(takeStagedTranslation(seedKey('alice'))).toBeUndefined()
   },
 )
 it('does not apply another account’s staged translation', async () => {
-  stageTranslation(
-    client,
-    translationStartKey('bob', coordinates),
-    'Private Bob draft',
-  )
+  stageTranslation(seedKey('bob'), 'Private Bob draft')
   await renderFile({ draftReady: true })
   expect(copied).not.toHaveBeenCalled()
 })
@@ -465,12 +470,7 @@ it('starts a blank translation without staging source content', async () => {
   )
   expect(calls.raw).not.toHaveBeenCalled()
   expect(
-    client.getQueryData(
-      translationStartKey('alice', {
-        ...coordinates,
-        path: 'posts/hello.ar.md',
-      }),
-    ),
+    takeStagedTranslation(seedKey('alice', 'posts/hello.ar.md')),
   ).toBeUndefined()
   expect(copied).not.toHaveBeenCalled()
 })
@@ -489,12 +489,7 @@ it('clears staged source data and reports once when starting navigation fails', 
   )
   await act(async () => button('Start translation').click())
   expect(
-    client.getQueryData(
-      translationStartKey('alice', {
-        ...coordinates,
-        path: 'posts/hello.ar.md',
-      }),
-    ),
+    takeStagedTranslation(seedKey('alice', 'posts/hello.ar.md')),
   ).toBeUndefined()
   expect(calls.error).toHaveBeenCalledOnce()
   expect(copied).not.toHaveBeenCalled()
@@ -514,7 +509,6 @@ it('preserves a remembered copy preference when the current source cannot be cop
         onOpenChange={() => {}}
         language="French"
         source="English"
-        account="alice"
         canCopy={false}
         onStart={start}
       />,
@@ -571,9 +565,7 @@ it('switches the whole editor from a field badge without changing field values',
 it.each(['blank', 'copy'])(
   'starts missing file with the %s account preference without prompting',
   async (mode) => {
-    client.setQueryData(['account-preferences', 'alice'], {
-      editing: { newTranslations: mode },
-    })
+    calls.newTranslations.mode = mode as 'ask' | 'blank' | 'copy'
     const value = { title: 'Unsaved English' }
     const flush = vi.fn().mockResolvedValue(undefined)
     await renderFile({
@@ -593,21 +585,14 @@ it.each(['blank', 'copy'])(
     expect(calls.navigate).toHaveBeenCalledOnce()
     expect(calls.raw).not.toHaveBeenCalled()
     expect(
-      client.getQueryData(
-        translationStartKey('alice', {
-          ...coordinates,
-          path: 'posts/hello.ar.md',
-        }),
-      ),
+      takeStagedTranslation(seedKey('alice', 'posts/hello.ar.md')),
     ).toEqual(mode === 'copy' ? value : undefined)
   },
 )
 it.each(['blank', 'copy'])(
   'starts missing single-file language with the %s preference without prompting',
   async (mode) => {
-    client.setQueryData(['account-preferences', 'alice'], {
-      editing: { newTranslations: mode },
-    })
+    calls.newTranslations.mode = mode as 'ask' | 'blank' | 'copy'
     const start = vi.fn()
     const select = vi.fn()
     await act(async () =>
@@ -616,7 +601,6 @@ it.each(['blank', 'copy'])(
           locale="en"
           locales={locales}
           copySources={['en', 'fr']}
-          account="alice"
           onSelect={select}
           onStart={start}
         />,
@@ -641,7 +625,6 @@ it('remembers an explicit skip-prompt choice only after starting', async () => {
         onOpenChange={vi.fn()}
         language="Français"
         source="English"
-        account="alice"
         canCopy
         onStart={vi.fn()}
       />,
@@ -652,27 +635,17 @@ it('remembers an explicit skip-prompt choice only after starting', async () => {
     checks[0].click()
     checks[1].click()
   })
-  expect(
-    client.getQueryData<{ editing?: { newTranslations?: string } }>([
-      'account-preferences',
-      'alice',
-    ])?.editing?.newTranslations,
-  ).toBeUndefined()
+  expect(calls.savePreferences).not.toHaveBeenCalled()
   await act(async () => button('Start translation').click())
-  expect(
-    client.getQueryData<{ editing?: { newTranslations?: string } }>([
-      'account-preferences',
-      'alice',
-    ])?.editing?.newTranslations,
-  ).toBe('copy')
+  expect(calls.savePreferences).toHaveBeenCalledExactlyOnceWith({
+    newTranslations: 'copy',
+  })
 })
 
 it.each(['ask', 'blank'])(
   'supports keyboard activation of a missing translation with %s preference',
   async (mode) => {
-    client.setQueryData(['account-preferences', 'alice'], {
-      editing: { newTranslations: mode },
-    })
+    calls.newTranslations.mode = mode as 'ask' | 'blank' | 'copy'
     await renderFile({ currentValue: 'Source', draftReady: true })
     await open()
     const missing = [
@@ -698,7 +671,7 @@ it.each(['ask', 'blank'])(
 
 it('still starts a translation when saving the remembered mode fails', async () => {
   const start = vi.fn()
-  calls.savePreferences.mockRejectedValueOnce(new Error('Unavailable'))
+  calls.savePreferences.mockResolvedValueOnce(false)
   await act(async () =>
     renderWithClient(
       <StartTranslationDialog
@@ -706,7 +679,6 @@ it('still starts a translation when saving the remembered mode fails', async () 
         onOpenChange={vi.fn()}
         language="French"
         source="English"
-        account="alice"
         canCopy
         onStart={start}
       />,
@@ -719,7 +691,6 @@ it('still starts a translation when saving the remembered mode fails', async () 
   })
   await act(async () => button('Start translation').click())
   expect(start).toHaveBeenCalledExactlyOnceWith(true)
-  expect(calls.error).toHaveBeenCalledOnce()
 })
 
 it('keeps existing translations available when the role cannot create another', async () => {

@@ -1,35 +1,33 @@
-import { repositoryIdentityKey } from '#/lib/repository-identity'
-import type { QueryClient } from '@tanstack/react-query'
+// A translation started from another language opens with that language's content as its first
+// draft. The seed is held in memory for the navigation only, keyed by account and destination.
 import type { JsonObject, JsonValue } from '#/shared/json'
 
 export type TranslationValue = JsonObject | JsonValue[] | string
+
+const staged = new Map<string, TranslationValue>()
+
 export function translationStartKey(
   account: string,
-  coordinates: {
-    repoId?: string
-    source?: string
-    owner: string
-    repo: string
-    branch: string
-    name: string
-    path: string
-  },
+  destination: { repoId: string; branch: string; name: string; path: string },
 ) {
-  return [
-    'pagescms',
-    'translation-start',
+  return JSON.stringify([
     account,
-    repositoryIdentityKey(coordinates),
-    coordinates.branch,
-    coordinates.name,
-    coordinates.path,
-  ] as const
+    destination.repoId,
+    destination.branch,
+    destination.name,
+    destination.path,
+  ])
 }
-export function stageTranslation(
-  client: QueryClient,
-  key: ReturnType<typeof translationStartKey>,
-  value?: TranslationValue,
-) {
-  client.removeQueries({ queryKey: key, exact: true })
-  if (value !== undefined) client.setQueryData(key, structuredClone(value))
+
+/** Replaces the seed at `key`; no `value` leaves the destination blank. */
+export function stageTranslation(key: string, value?: TranslationValue) {
+  staged.delete(key)
+  if (value !== undefined) staged.set(key, structuredClone(value))
+}
+
+/** The seed at `key`, removed. */
+export function takeStagedTranslation(key: string) {
+  const value = staged.get(key)
+  staged.delete(key)
+  return value
 }

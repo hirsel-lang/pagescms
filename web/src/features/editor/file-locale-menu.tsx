@@ -3,18 +3,22 @@ import {
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { toast, notifyError } from '#/lib/notifications'
 import { useAccountPreferences } from '#/features/account/use-account-preferences'
 import { StartTranslationDialog } from './start-translation-dialog'
-import { stageTranslation, translationStartKey } from './translation-start'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  stageTranslation,
+  takeStagedTranslation,
+  translationStartKey,
+} from './translation-start'
 import { Link, useRouter } from '@tanstack/react-router'
 import Check from '@hugeicons/core-free-icons/CheckIcon'
 import Plus from '@hugeicons/core-free-icons/PlusIcon'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import { entryTranslationsQueryOptions } from '#/client/queries/content'
-import { accountIsActive } from '#/features/pending-writes/account-operation'
+import { useAuthentication } from '#/features/account/directory-session'
+import { useRepository } from '#/features/repository/repository-context'
+import { useEntryReader } from '#/features/content/use-entry-reader'
+import { refusalMessage, useRepoView } from '#/place'
 import { copyEntryMedia } from '#/lib/i18n-media'
 import {
   Dialog,
@@ -37,16 +41,20 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuSubContent,
 } from '#/components/ui/dropdown-menu'
-import type { readTranslations } from '#/client/api/entries'
-import { readEntry } from '#/client/api/entries'
 import { LocaleMenuTrigger, localeMenuClassName } from './locale-context'
 import type { JsonObject, JsonValue } from '#/shared/json'
 import type { ContentI18n } from '#/lib/i18n'
 
-type Translation = Awaited<ReturnType<typeof readTranslations>>[number]
+interface Translation {
+  code: string
+  label: string
+  path: string
+  exists: boolean
+}
 
 export function FileLocaleMenu({
   coordinates,
+  translations: languages,
   config,
   locale,
   schemaType,
@@ -66,9 +74,9 @@ export function FileLocaleMenu({
     branch: string
     name: string
     path: string
-    repoId?: string
-    source?: string
   }
+  /** Every configured language and the path its translation has. */
+  translations: { code: string; label: string; path: string }[]
   config: ContentI18n
   locale: string | null
   schemaType: string
@@ -92,15 +100,33 @@ export function FileLocaleMenu({
   const [target, setTarget] = useState<Translation | null>(null)
   const [startOpen, setStartOpen] = useState(false)
   const router = useRouter()
-  const client = useQueryClient()
-  const auth = useQuery(authenticationQueryOptions())
-  const preferences = useAccountPreferences(auth.data?.user?.id)
-  // Languages come from config; only sibling-file availability needs a background read.
-  const translations = useQuery(
-    entryTranslationsQueryOptions(coordinates, auth.data?.user?.id),
+  const account = useAuthentication().user?.id
+  const { repoId, branch } = useRepository()
+  const readEntry = useEntryReader()
+  const preferences = useAccountPreferences()
+  // Languages come from config; only sibling-file availability needs the `translations` view.
+  const view = useRepoView('translations', {
+    branch,
+    entry_id:
+      schemaType === 'file'
+        ? { tag: 'File', value: coordinates.name }
+        : { tag: 'Entry', values: [coordinates.name, coordinates.path] },
+  })
+  const listed = view.status === 'ready' ? view.value : undefined
+  const failed = view.status === 'refused' || view.status === 'ended'
+  const translations = useMemo(
+    () =>
+      listed &&
+      languages.map((language): Translation => {
+        const row = listed.find((item) => item.locale === language.code)
+        return row
+          ? { ...language, path: row.path, exists: true }
+          : { ...language, exists: false }
+      }),
+    [listed, languages],
   )
-  const available = translations.data?.filter((item) => item.exists) ?? []
-  const missing = translations.data?.filter((item) => !item.exists) ?? []
+  const available = translations?.filter((item) => item.exists) ?? []
+  const missing = translations?.filter((item) => !item.exists) ?? []
   const sources = available.filter((item) => item.code !== locale)
   const label =
     config.locales.find((item) => item.code === locale)?.label ??
@@ -108,12 +134,11 @@ export function FileLocaleMenu({
     config.default
 
   useEffect(() => {
-    const account = auth.data?.user?.id
     if (!account || !draftReady || !onCopy) return
-    const key = translationStartKey(account, coordinates)
-    const seed = client.getQueryData<JsonObject | JsonValue[] | string>(key)
+    const seed = takeStagedTranslation(
+      translationStartKey(account, { ...coordinates, repoId, branch }),
+    )
     if (seed === undefined) return
-    client.removeQueries({ queryKey: key, exact: true })
     if (saved || draftDirty) {
       toast.info(
         _t({
@@ -125,12 +150,13 @@ export function FileLocaleMenu({
     }
     onCopy(seed)
   }, [
-    auth.data?.user?.id,
+    account,
+    repoId,
+    branch,
     coordinates,
     draftReady,
     draftDirty,
     saved,
-    client,
     onCopy,
   ])
 
@@ -150,18 +176,18 @@ export function FileLocaleMenu({
 
   function startTranslation(destination: Translation, shouldCopy: boolean) {
     if (!allowCreate) return
-    const account = auth.data?.user?.id
-    const active = accountIsActive(client, account)
     const seedKey = account
       ? translationStartKey(account, {
-          ...coordinates,
+          repoId,
+          branch,
+          name: coordinates.name,
           path: destination.path,
         })
       : undefined
     setStarting(true)
     void (async () => {
       await flush?.()
-      if (!account || !seedKey || !active()) return
+      if (!seedKey) return
       const value =
         shouldCopy && currentValue !== undefined
           ? typeof currentValue === 'string'
@@ -174,12 +200,12 @@ export function FileLocaleMenu({
                 media,
               )
           : undefined
-      stageTranslation(client, seedKey, value)
+      stageTranslation(seedKey, value)
       await navigate(destination)
       setStartOpen(false)
     })()
       .catch((error) => {
-        if (seedKey) client.removeQueries({ queryKey: seedKey, exact: true })
+        if (seedKey) stageTranslation(seedKey)
         notifyError(
           error,
           _t({ message: 'Could not start this translation.' }),
@@ -277,7 +303,7 @@ export function FileLocaleMenu({
       <DropdownMenu open={open} onOpenChange={setOpen}>
         <LocaleMenuTrigger label={label} />
         <DropdownMenuContent align="end" className={localeMenuClassName}>
-          {translations.data ? (
+          {translations ? (
             <>
               {available.length ? (
                 <DropdownMenuGroup>
@@ -313,7 +339,7 @@ export function FileLocaleMenu({
                   ) : null}
                 </DropdownMenuItem>
               ))}
-              {translations.isPending ? (
+              {view.status === 'pending' ? (
                 <DropdownMenuItem disabled>
                   <UiTrans>Checking translations…</UiTrans>
                   <Spinner aria-hidden="true" />
@@ -321,18 +347,15 @@ export function FileLocaleMenu({
               ) : null}
             </>
           )}
-          {translations.isError ? (
+          {failed ? (
             <>
               <div
                 role="alert"
                 className="whitespace-normal px-2 py-1.5 text-sm text-destructive"
               >
                 <span>
-                  {translations.data
-                    ? _t({
-                        message:
-                          'Could not refresh translations. The displayed results may be out of date.',
-                      })
+                  {view.status === 'refused'
+                    ? refusalMessage(view.refusal)
                     : _t({
                         message: 'Could not check translations.',
                       })}
@@ -340,22 +363,13 @@ export function FileLocaleMenu({
               </div>
               <DropdownMenuItem
                 asChild
-                disabled={translations.isFetching}
                 onSelect={(event) => {
                   event.preventDefault()
-                  void translations.refetch()
+                  window.location.reload()
                 }}
               >
-                <Button
-                  size="xs"
-                  variant="outline"
-                  aria-busy={translations.isFetching}
-                  disabled={translations.isFetching}
-                >
+                <Button size="xs" variant="outline">
                   <UiTrans>Try again</UiTrans>
-                  {translations.isFetching ? (
-                    <Spinner aria-hidden="true" data-icon="inline-end" />
-                  ) : null}
                 </Button>
               </DropdownMenuItem>
             </>
@@ -392,7 +406,6 @@ export function FileLocaleMenu({
         onOpenChange={setStartOpen}
         language={target?.label}
         source={label}
-        account={auth.data?.user?.id}
         canCopy={draftReady && currentValue !== undefined}
         busy={starting}
         onStart={(shouldCopy) => {
@@ -439,12 +452,9 @@ export function FileLocaleMenu({
               disabled={copying}
               onClick={() => {
                 if (!copy) return
-                const account = auth.data?.user?.id
-                const active = accountIsActive(client, account)
                 setCopying(true)
-                void readEntry({ ...coordinates, path: copy.path })
+                void readEntry(coordinates.name, copy.path)
                   .then((entry) => {
-                    if (!active()) return
                     if (!entry.sha)
                       throw new Error(
                         'The source translation no longer exists. Refresh the language list and try again.',
@@ -453,7 +463,9 @@ export function FileLocaleMenu({
                       entry.mode === 'raw'
                         ? entry.source
                         : copyEntryMedia(
-                            Array.isArray(entry.fields) ? entry.fields : [],
+                            (Array.isArray(entry.fields)
+                              ? entry.fields
+                              : []) as Parameters<typeof copyEntryMedia>[0],
                             entry.content,
                             entry.path,
                             coordinates.path,

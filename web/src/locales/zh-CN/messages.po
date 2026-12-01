@@ -3429,8 +3429,8 @@ msgid "Last opened"
 msgstr "上次打开"
 
 #: ../features/drafts/draft-save-button.tsx
-msgid "Last saved in this browser"
-msgstr "上次保存在此浏览器中"
+msgid "Last saved"
+msgstr "上次保存"
 
 #: ../features/drafts/draft-merge-dialog.tsx
 msgid "Latest saved version"
