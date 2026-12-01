@@ -1,0 +1,491 @@
+// Lane K2 (docs/DESIGN.md §2.4): the Directory's repository views `dashboard` and
+// `admin_repos`, and the kernel halves of the granted calls `repos.installations`,
+// `repos.search` and `repos.from_template`.
+//
+// A view reads the Store alone. What only GitHub knows (the installations the caller's token
+// sees, the repositories it found) arrives in the input: the shell asks with `github/` and
+// hands the decoded answer in. None of these checks who the caller is: the session and the
+// admin rule are lane K1's and run first.
+//
+// A view's first image must fit one frame (§7.3), so each one takes `image_max`, the bytes an
+// image may take, and holds no more rows than fit in the worst case.
+/// The outcome reserve of a frame: five outcomes of 8,192 bytes with a 48-byte header each.
+pub const VIEW_OUTCOME_RESERVE: u64 = 41200
+
+/// The envelope of an image and its group headers.
+pub const VIEW_IMAGE_OVERHEAD: u64 = 40
+
+/// The bytes a view's first image may take under a session's `socket.max_frame`.
+pub fn view_image_max(max_frame: u64) -> u64 {
+    if max_frame <= VIEW_OUTCOME_RESERVE + VIEW_IMAGE_OVERHEAD {
+        return 0
+    }
+    max_frame - VIEW_OUTCOME_RESERVE - VIEW_IMAGE_OVERHEAD
+}
+
+/// The bytes a view takes besides its rows.
+pub const VIEW_HEAD_MAX: u64 = 64
+
+/// The most rows any view here holds whatever the frame.
+pub const VIEW_ROWS_MAX: u32 = 100
+
+/// Rows of one `admin_repos` page (upstream's admin page size).
+pub const ADMIN_PAGE_SIZE: u32 = 10
+
+/// GitHub's limits: a login has at most 39 bytes, a repository name 100, a ref name 255. A row
+/// that carries a longer text is not GitHub's and is left out of every view.
+pub const LOGIN_MAX: u64 = 39
+
+pub const REPO_NAME_MAX: u64 = 100
+
+pub const BRANCH_NAME_MAX: u64 = 255
+
+/// Worst-case encoded bytes of one `RepoAccount`.
+pub const ACCOUNT_ITEM_MAX: u64 = 96
+
+/// Worst-case encoded bytes of one `SharedProject`.
+pub const SHARED_ITEM_MAX: u64 = 192
+
+/// Worst-case encoded bytes of one `AdminRepo`.
+pub const ADMIN_REPO_ITEM_MAX: u64 = 224
+
+/// Worst-case encoded bytes of one `RepoSummary`.
+pub const SUMMARY_ITEM_MAX: u64 = 480
+
+/// GitHub search results `repos.search` keeps (upstream's five).
+pub const SEARCH_KEPT: u64 = 5
+
+const U64_MAX: u64 = 18446744073709551615
+
+/// The most rows of `item_max` bytes a view may hold under `image_max`.
+pub fn view_rows_max(image_max: u64, item_max: u64) -> u64 {
+    if image_max <= VIEW_HEAD_MAX {
+        return 0
+    }
+    let fit = (image_max - VIEW_HEAD_MAX) / item_max
+    let cap: u64 = int.widen(VIEW_ROWS_MAX)
+    if fit > cap {
+        cap
+    } else {
+        fit
+    }
+}
+
+// ---- Accounts (`dashboard`, `repos.installations`) -----------------------------------------
+/// An account the user can open repositories in: an App installation the user's GitHub token
+/// sees, or (`collaborator_only`) the owner of a repository the user was invited to by email.
+pub type RepoAccount: codec + send {
+    login: String,
+    kind: iface.AccountKind,
+    selection: iface.Selection,
+    installation_id: u64,
+    collaborator_only: bool
+}
+
+/// One row of GitHub's installation list for the user's own token.
+pub type SeenInstallation: codec + send {
+    id: u64,
+    account: iface.Account,
+    selection: iface.Selection
+}
+
+/// Whose view it is. `email` is the user's address when it is verified: an invitation by email
+/// counts only then. `seen` is empty for a user with no GitHub token.
+pub type Viewer: codec + send {
+    uid: iface.Uid,
+    email: Option[iface.Email],
+    seen: List[SeenInstallation],
+    github_connected: bool,
+    app_install_available: bool
+}
+
+/// The `dashboard` view.
+pub type Dashboard: codec + send {
+    accounts: List[RepoAccount],
+    github_connected: bool,
+    app_install_available: bool
+}
+
+/// A repository the user reaches through an invitation (`memberships`).
+pub type SharedProject: codec + send {
+    repo_id: iface.RepoId,
+    owner: String,
+    name: String
+}
+
+fn short(s: String, max: u64) -> bool {
+    string.byte_len(s) <= max
+}
+
+/// The live repositories the user is a member of, by id: those indexed under the `uid` and,
+/// for a verified address, those invited by it.
+fn member_repos(tx: store.Tx, t: RepoTables, uid: iface.Uid, email: Option[iface.Email]) -> Result[
+    List[(iface.RepoId, RepoRow)], Fault] {
+    let mut ids: List[u64] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.memberships_by_user, clone(uid), (
+            std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut ids, k.1.id)
+        }
+    }
+    if let Some(addr) = email {
+        let mut rows = store.range_prefix(tx, t.memberships_by_email, clone(addr), (
+            std.codec.key_of() : std.codec.Key[iface.Email])) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut ids, k.1.id)
+        }
+    }
+    list.sort_ordered(mut ids)
+    let mut out: List[(iface.RepoId, RepoRow)] = list.new()
+    let mut last: Option[u64] = None
+    for n in ids {
+        if last == Some(n) {
+            continue
+        }
+        last = Some(n)
+        let id = iface.RepoId(id: n)
+        if let Some(take row) = store.fetch(tx, t.repos, id) ?=> Store {
+            let live = match row.state {
+                Live => true,
+                _ => false,
+            }
+            if live && short(row.owner, LOGIN_MAX) && short(row.name, REPO_NAME_MAX) {
+                list.push(mut out, (id, take row))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// The user's shared projects, by repository id (`account_settings`, `dashboard`).
+pub fn shared_projects(tx: store.Tx, t: RepoTables, image_max: u64, uid: iface.Uid, email: Option[
+    iface.Email]) -> Result[List[SharedProject], Fault] {
+    let room = view_rows_max(image_max, SHARED_ITEM_MAX)
+    let mut out: List[SharedProject] = list.new()
+    for pair in member_repos(tx, t, uid, email)? {
+        if list.len(out) == room {
+            break
+        }
+        list.push(mut out, SharedProject(repo_id: pair.0, owner: clone(pair.1.owner),
+            name: clone(pair.1.name)))
+    }
+    Ok(take out)
+}
+
+/// The accounts of `repos.installations`, by login: every installation GitHub showed, then
+/// the owner of each shared project no installation covers. An owner's kind comes from its
+/// installation row when the Directory has one.
+pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> Result[List[
+    RepoAccount], Fault] {
+    let mut all: List[RepoAccount] = list.new()
+    let mut keys: List[(String, u64)] = list.new()
+    for s in viewer.seen {
+        if !short(s.account.login, LOGIN_MAX) {
+            continue
+        }
+        list.push(mut keys, (std.string.to_lower(s.account.login), list.len(all)))
+        list.push(mut all, RepoAccount(login: clone(s.account.login), kind: s.account.kind,
+            selection: s.selection, installation_id: s.id, collaborator_only: false))
+    }
+    for pair in member_repos(tx, t, viewer.uid, viewer.email)? {
+        let lower = std.string.to_lower(pair.1.owner)
+        let mut known = false
+        for k in keys {
+            if k.0 == lower {
+                known = true
+            }
+        }
+        if known {
+            continue
+        }
+        let via: u64 = match pair.1.installation_id {
+            Some(n) => n,
+            None => 0,
+        }
+        let kind: iface.AccountKind = match store.fetch(tx, t.installations, via) ?=> Store {
+            Some(row) => row.account_kind,
+            None => Person,
+        }
+        list.push(mut keys, (take lower, list.len(all)))
+        list.push(mut all, RepoAccount(login: clone(pair.1.owner), kind: kind,
+            selection: Selected, installation_id: via, collaborator_only: true))
+    }
+    list.sort_ordered(mut keys)
+    let room = view_rows_max(image_max, ACCOUNT_ITEM_MAX)
+    let mut out: List[RepoAccount] = list.new()
+    for k in keys {
+        if list.len(out) == room {
+            break
+        }
+        let at: RepoAccount = clone(all[k.1])
+        list.push(mut out, take at)
+    }
+    Ok(take out)
+}
+
+/// The `dashboard` view. It holds the first accounts by login that fit one image.
+pub fn dashboard(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> Result[Dashboard,
+    Fault] {
+    Ok(Dashboard(accounts: accounts(tx, t, image_max, viewer)?,
+        github_connected: viewer.github_connected,
+        app_install_available: viewer.app_install_available))
+}
+
+// ---- `admin_repos` -------------------------------------------------------------------------
+pub type AdminRepo: codec + send {
+    id: iface.RepoId,
+    owner: String,
+    name: String,
+    last_opened_ms: Option[u64],
+    collaborators: u64
+}
+
+/// `matching` counts the repositories the search keeps. `page` is 1-based.
+pub type AdminRepos: codec + send {
+    repos: List[AdminRepo],
+    matching: u64,
+    page: u64,
+    pages: u64
+}
+
+/// `admin_repos(search, page)`: the repositories whose `owner/name` contains `search` without
+/// regard to case, last opened first, with the size of each one's membership index. A page
+/// has `ADMIN_PAGE_SIZE` rows, or fewer when the frame holds fewer; a purged repository is
+/// not listed. Reads every repository row: the instance admin is its only caller.
+pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, page: u64) -> Result[
+    AdminRepos, Fault] {
+    let mut size: u64 = int.widen(ADMIN_PAGE_SIZE)
+    let room = view_rows_max(image_max, ADMIN_REPO_ITEM_MAX)
+    if room < size {
+        size = room
+    }
+    if size == 0 || page == 0 {
+        return Error(Refused(Invalid("The page is out of range.")))
+    }
+    let needle = std.string.to_lower(std.string.trim(filter))
+    let mut keys: List[(u64, u64)] = list.new()
+    {
+        let mut rows = store.range(tx, t.repos, Unbounded, Unbounded) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            let gone = match row.state {
+                Purged => true,
+                _ => false,
+            }
+            if gone || !short(row.owner, LOGIN_MAX) || !short(row.name, REPO_NAME_MAX) {
+                continue
+            }
+            let full = std.string.to_lower("\(row.owner)/\(row.name)")
+            if string.byte_len(needle) == 0 || std.string.contains(full, needle) {
+                list.push(mut keys, (U64_MAX - row.last_opened_ms, k.id))
+            }
+        }
+    }
+    list.sort_ordered(mut keys)
+    let matching = list.len(keys)
+    let pages: u64 = if matching == 0 {
+        1
+    } else {
+        (matching + size - 1) / size
+    }
+    let mut out: List[AdminRepo] = list.new()
+    let mut at: u64 = 0
+    for k in keys {
+        let shown = at / size + 1 == page
+        at += 1
+        if !shown {
+            continue
+        }
+        let id = iface.RepoId(id: k.1)
+        let Some(take row) = store.fetch(tx, t.repos, id) ?=> Store else {
+            continue
+        }
+        let mut members: u64 = 0
+        let mut rows = store.range_prefix(tx, t.memberships, id, (std.codec.key_of() :
+            std.codec.Key[iface.RepoId])) ?=> Store
+        while let Some(_) = store.next_in(tx, mut rows) ?=> Store {
+            members += 1
+        }
+        let opened: Option[u64] = if row.last_opened_ms == 0 {
+            None
+        } else {
+            Some(row.last_opened_ms)
+        }
+        list.push(mut out, AdminRepo(id: id, owner: clone(row.owner), name: clone(row.name),
+            last_opened_ms: opened, collaborators: members))
+    }
+    Ok(AdminRepos(repos: take out, matching: matching, page: page, pages: pages))
+}
+
+// ---- `repos.search` ------------------------------------------------------------------------
+/// One repository of `repos.search`. A shared project the user's token does not reach is
+/// `private_repo` with no branch and no time, as upstream lists it.
+pub type RepoSummary: codec + send {
+    id: iface.RepoId,
+    owner: String,
+    name: String,
+    private_repo: bool,
+    default_branch: Option[String],
+    updated_ms: Option[u64]
+}
+
+/// A repository as GitHub listed it for the user's token.
+pub type RepoFound: codec + send {
+    id: iface.RepoId,
+    owner: String,
+    name: String,
+    private_repo: bool,
+    default_branch: String,
+    updated_ms: u64,
+    can_push: bool
+}
+
+/// Which GitHub request serves a search in `account`: none for a collaborator-only account
+/// or one GitHub did not show, the installation's own repository list when the installation
+/// selects repositories, and a repository search in the account otherwise.
+pub type SearchVia: codec + send = Shared | Listing(u64) | Query(iface.Account)
+
+/// The installation `account` names among those GitHub showed: the same id and, without
+/// regard to case, the same login.
+fn seen_as(account: RepoAccount, seen: List[SeenInstallation]) -> Option[SeenInstallation] {
+    let lower = std.string.to_lower(account.login)
+    for s in seen {
+        if s.id == account.installation_id && std.string.to_lower(s.account.login) == lower {
+            let hit: SeenInstallation = clone(s)
+            return Some(take hit)
+        }
+    }
+    None
+}
+
+pub fn search_via(account: RepoAccount, seen: List[SeenInstallation]) -> SearchVia {
+    if account.collaborator_only {
+        return Shared
+    }
+    match seen_as(account, seen) {
+        Some(s) => match s.selection {
+            Selected => Listing(s.id),
+            All => Query(clone(s.account)),
+        },
+        None => Shared,
+    }
+}
+
+/// `repos.search(account, query)` once GitHub answered.
+pub type Search: codec + send {
+    uid: iface.Uid,
+    email: Option[iface.Email],
+    account: RepoAccount,
+    query: String,
+    via: SearchVia,
+    listed: List[RepoFound]
+}
+
+/// The repositories of `account` the user can open: those GitHub listed with push access
+/// (the first `SEARCH_KEPT` of a search; every one of an installation's own list) and the
+/// user's shared projects in the account whose name contains the query. A repository both
+/// name appears once, as GitHub listed it. Most recently updated first, then by name.
+pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Result[List[
+    RepoSummary], Fault] {
+    let mut all: List[RepoSummary] = list.new()
+    let mut keys: List[(u64, String, u64)] = list.new()
+    let mut names: List[String] = list.new()
+    let kept: u64 = match input.via {
+        Shared => 0,
+        Listing(_) => U64_MAX,
+        Query(_) => SEARCH_KEPT,
+    }
+    for f in input.listed {
+        if list.len(all) == kept {
+            break
+        }
+        if !f.can_push || !short(f.owner, LOGIN_MAX) || !short(f.name, REPO_NAME_MAX) || !short(
+            f.default_branch, BRANCH_NAME_MAX) {
+            continue
+        }
+        let full = std.string.to_lower("\(f.owner)/\(f.name)")
+        let mut twice = false
+        for n in names {
+            if n == full {
+                twice = true
+            }
+        }
+        if twice {
+            continue
+        }
+        list.push(mut names, take full)
+        list.push(mut keys, (U64_MAX - f.updated_ms, clone(f.name), list.len(all)))
+        list.push(mut all, RepoSummary(id: f.id, owner: clone(f.owner), name: clone(f.name),
+            private_repo: f.private_repo, default_branch: Some(clone(f.default_branch)),
+            updated_ms: Some(f.updated_ms)))
+    }
+    let needle = std.string.to_lower(std.string.trim(input.query))
+    let owner = std.string.to_lower(input.account.login)
+    for pair in member_repos(tx, t, input.uid, input.email)? {
+        if std.string.to_lower(pair.1.owner) != owner {
+            continue
+        }
+        if string.byte_len(needle) > 0 && !std.string.contains(std.string.to_lower(pair.1.name),
+            needle) {
+            continue
+        }
+        let full = std.string.to_lower("\(pair.1.owner)/\(pair.1.name)")
+        let mut twice = false
+        for n in names {
+            if n == full {
+                twice = true
+            }
+        }
+        if twice {
+            continue
+        }
+        list.push(mut names, take full)
+        list.push(mut keys, (U64_MAX, clone(pair.1.name), list.len(all)))
+        list.push(mut all, RepoSummary(id: pair.0, owner: clone(pair.1.owner),
+            name: clone(pair.1.name), private_repo: true, default_branch: None, updated_ms: None))
+    }
+    list.sort_ordered(mut keys)
+    let room = view_rows_max(image_max, SUMMARY_ITEM_MAX)
+    let mut out: List[RepoSummary] = list.new()
+    for k in keys {
+        if list.len(out) == room {
+            break
+        }
+        let at: RepoSummary = clone(all[k.2])
+        list.push(mut out, take at)
+    }
+    Ok(take out)
+}
+
+// ---- `repos.from_template` -----------------------------------------------------------------
+/// `repos.from_template(account, name, template_owner, template_name)`.
+pub type FromTemplate: codec + send {
+    account: RepoAccount,
+    name: String,
+    template_owner: String,
+    template_name: String,
+    seen: List[SeenInstallation],
+    github_connected: bool
+}
+
+/// The `generate` request the shell sends with the user's own token.
+pub type Generate: codec + send {
+    owner: String,
+    name: String,
+    template_owner: String,
+    template_name: String
+}
+
+/// Upstream's two checks, in its order and words: the user has a GitHub token, and the account
+/// is an installation GitHub showed for it. The new repository is opened by `repos.open`, as
+/// any other: this writes nothing.
+pub fn from_template(input: FromTemplate) -> Result[Generate, Fault] {
+    if !input.github_connected {
+        return Error(Refused(Invalid("GitHub authentication is required")))
+    }
+    let Some(s) = seen_as(input.account, input.seen) else {
+        return Error(Refused(Invalid("GitHub installation was not found")))
+    }
+    Ok(Generate(owner: clone(s.account.login), name: clone(input.name),
+        template_owner: clone(input.template_owner), template_name: clone(input.template_name)))
+}
