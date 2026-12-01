@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest'
-import { QueryClient } from '@tanstack/react-query'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import { describe, expect, it, vi } from 'vitest'
 import {
   requireConfirmedProfile,
   profileReturnUrl,
   profileSetupHref,
 } from './require-profile'
+
+const session = vi.hoisted(() => ({ read: vi.fn() }))
+vi.mock('#/place/session', () => ({ readSession: session.read }))
 
 describe('profile confirmation routes', () => {
   it('preserves local entry links and rejects external or looping destinations', () => {
@@ -24,8 +25,7 @@ describe('profile confirmation routes', () => {
     ])
       expect(profileReturnUrl(value)).toBe('/')
   })
-  it('uses cached authentication and redirects only incomplete accounts', async () => {
-    const client = new QueryClient()
+  it('redirects only incomplete accounts', async () => {
     const auth = {
       user: {
         id: 'first',
@@ -38,19 +38,12 @@ describe('profile confirmation routes', () => {
       isAdmin: false,
       methods: { github: true, google: true, email: true },
     }
-    client.setQueryData(authenticationQueryOptions().queryKey, auth)
-    await expect(
-      requireConfirmedProfile(client, '/settings'),
-    ).rejects.toMatchObject({
+    session.read.mockResolvedValue(auth)
+    await expect(requireConfirmedProfile('/settings')).rejects.toMatchObject({
       options: { href: '/onboarding?redirect=%2Fsettings' },
     })
-    client.setQueryData(authenticationQueryOptions().queryKey, {
-      ...auth,
-      profileCompleted: true,
-    })
-    await expect(
-      requireConfirmedProfile(client, '/settings'),
-    ).resolves.toBeUndefined()
-    client.clear()
+    const confirmed = { ...auth, profileCompleted: true }
+    session.read.mockResolvedValue(confirmed)
+    await expect(requireConfirmedProfile('/settings')).resolves.toBe(confirmed)
   })
 })

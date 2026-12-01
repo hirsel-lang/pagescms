@@ -3,22 +3,19 @@ import { msg } from '@lingui/core/macro'
 import { translateMessage } from '#/i18n/message'
 import { pageTitle } from '#/lib/page-title'
 import { createFileRoute } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
 
 import { RepositoryDashboard } from '#/features/dashboard/repository-dashboard'
+import { repositoryAccountFrom } from '#/features/dashboard/repository-account'
 import { RepositoryDashboardSkeleton } from '#/features/dashboard/repository-loading'
 import { SignInPage } from '#/features/account/sign-in-page'
 import { checkConfirmedProfile } from '#/features/account/require-profile'
-import {
-  authenticationQueryOptions,
-  dashboardQueryOptions,
-} from '#/client/queries/session'
+import { useAuthentication } from '#/features/account/directory-session'
+import { readSession } from '#/place/session'
+import { refusalMessage, useDirectoryView } from '#/place'
 
 export const Route = createFileRoute('/')({
-  loader: async ({ context }) => {
-    const auth = await context.queryClient.ensureQueryData(
-      authenticationQueryOptions(),
-    )
+  loader: async () => {
+    const auth = await readSession()
     if (!auth.user) return { methods: auth.methods }
     checkConfirmedProfile(auth, '/')
     return { methods: null, userId: auth.user.id }
@@ -44,22 +41,23 @@ function Home() {
 }
 
 function Dashboard({ userId }: { userId: string }) {
-  const { data, error } = useQuery({
-    ...dashboardQueryOptions(),
-    retry: (failures, failure) =>
-      failure.message !== 'Authentication required' && failures < 3,
-  })
-  const sessionExpired = error?.message === 'Authentication required'
-  const accountChanged = Boolean(data && data.user.id !== userId)
+  const auth = useAuthentication()
+  const dashboard = useDirectoryView('dashboard', undefined)
+  const accountChanged = Boolean(auth.user && auth.user.id !== userId)
   useEffect(() => {
-    if (sessionExpired) window.location.replace('/sign-in')
-    else if (accountChanged) window.location.reload()
-  }, [sessionExpired, accountChanged])
-  if (sessionExpired || accountChanged) return null
-  if (error && !data) throw error
-  return data ? (
-    <RepositoryDashboard {...data} />
-  ) : (
-    <RepositoryDashboard pendingUserId={userId} />
+    if (accountChanged) window.location.reload()
+  }, [accountChanged])
+  if (dashboard.status === 'refused')
+    throw new Error(refusalMessage(dashboard.refusal))
+  if (dashboard.status !== 'ready' || !auth.user || auth.user.id !== userId)
+    return <RepositoryDashboard pendingUserId={userId} />
+  return (
+    <RepositoryDashboard
+      accounts={dashboard.value.accounts.map(repositoryAccountFrom)}
+      githubAppInstallAvailable={dashboard.value.app_install_available}
+      githubConnected={dashboard.value.github_connected}
+      isAdmin={auth.isAdmin}
+      user={auth.user}
+    />
   )
 }

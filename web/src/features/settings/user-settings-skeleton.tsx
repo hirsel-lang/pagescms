@@ -12,7 +12,6 @@ import { Skeleton } from '#/components/ui/skeleton'
 import { LoadError } from '#/components/operation-error'
 import { accountNavigation } from './settings-navigation'
 import { ContentEditingPreferences } from '#/features/account/content-editing-preferences'
-import { AccountSettingsLoading } from './account-settings-contribution'
 import { Button } from '#/components/ui/button'
 import { SharedProjects } from './shared-projects'
 
@@ -109,7 +108,6 @@ export function UserSettingsSkeleton({
           <ContentEditingPreferences />
         </div>
         <SharedProjects />
-        <AccountSettingsLoading />
         <section id="delete-account" className="scroll-mt-6 space-y-3">
           <h2 className="text-base font-medium">
             <UiTrans>Danger zone</UiTrans>

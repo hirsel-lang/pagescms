@@ -212,6 +212,8 @@ may call GitHub outside the transaction).
 | `collab.invite(repo_id, emails)`, `collab.remove(repo_id, email)` | granted | Starts an op (§3.7) |
 | `history(repo_id, branch, path, page)` | granted | GitHub commits for a path; not stored |
 
+Note (F4, SPA pages): the pages call `admin_allowlist(search, page)` (upstream's allowlist search box), `repos.search(account, query)` with the account's `RepoAccount` record (installation id and collaborator-only flag), and `repos.from_template(account, name, template_owner, template_name)` (the dashboard's "use a template", granted, answers `owner, name, default_branch`); `account.delete` refuses a stale session with `PermissionDenied("reauthentication-required")`. Types in `web/src/place/directory-api.ts`.
+
 #### Raw HTTP routes
 
 Raw routes exist where a cookie is set or cleared, where a third party calls, or where

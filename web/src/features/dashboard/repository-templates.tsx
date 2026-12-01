@@ -7,9 +7,7 @@ import {
   RepositoryTemplatesSection,
 } from './repository-template-preview'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import { useEffect, useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 import ChevronsUpDown from '@hugeicons/core-free-icons/UnfoldMoreIcon'
 
@@ -37,11 +35,13 @@ import {
 } from '#/components/ui/field'
 import { Input } from '#/components/ui/input'
 import { notifyError, OperationAcknowledgementError } from '#/lib/notifications'
-import { copyRepositoryTemplate } from '#/client/api/repositories'
+import { useDirectoryCall } from '#/place'
+import { settled } from '#/features/account/directory-session'
+import { repoAccountOf } from './repository-account'
 import { REPOSITORY_TEMPLATES } from '#/shared/repository-templates'
 
 import type { RepositoryTemplate } from '#/shared/repository-templates'
-import type { RepositoryAccount } from '#/server/repository/repositories'
+import type { RepositoryAccount } from './repository-account'
 
 export function RepositoryTemplates({
   accounts,
@@ -76,7 +76,6 @@ function TemplateDialog({
   const { t: _t } = useUiMessages()
 
   const router = useRouter()
-  const client = useQueryClient()
   const [open, setOpen] = useState(false)
   const [selectedAccount, setSelectedAccount] = useState(
     defaultAccount ?? accounts[0],
@@ -85,40 +84,45 @@ function TemplateDialog({
   useEffect(() => {
     if (defaultAccount) setSelectedAccount(defaultAccount)
   }, [defaultAccount])
-  const copy = useMutation({
-    onError: (error, variables: { accountId?: string }) =>
-      notifyError(error, _t({ message: 'Could not create the repository.' }), {
-        account: variables.accountId,
-      }),
-    mutationFn: (_variables: { accountId?: string }) =>
-      copyRepositoryTemplate({
-        account: selectedAccount,
-        name,
-        template: template.repository,
-      }),
-    onSuccess: async (repository, variables) => {
-      if (
-        client.getQueryData(authenticationQueryOptions().queryKey)?.user?.id !==
-        variables.accountId
+  const fromTemplate = useDirectoryCall('repos.from_template')
+  async function copy() {
+    if (!selectedAccount) return
+    const [templateOwner = '', templateName = ''] =
+      template.repository.split('/')
+    let repository: { owner: string; name: string; default_branch: string }
+    try {
+      repository = settled(
+        await fromTemplate.run({
+          account: repoAccountOf(selectedAccount),
+          name,
+          template_owner: templateOwner,
+          template_name: templateName,
+        }),
       )
-        return
-      const { toast } = await import('#/lib/notifications')
-      setOpen(false)
-      try {
-        await router.navigate({
-          to: '/github/$owner/$repo/$branch',
-          params: {
-            owner: repository.owner,
-            repo: repository.repo,
-            branch: repository.defaultBranch,
-          },
-        })
-      } catch (error) {
-        throw new OperationAcknowledgementError(error)
-      }
-      toast.success(_t({ message: `Repository “${repository.repo}” created` }))
-    },
-  })
+    } catch (error) {
+      notifyError(error, _t({ message: 'Could not create the repository.' }))
+      return
+    }
+    const { toast } = await import('#/lib/notifications')
+    setOpen(false)
+    try {
+      await router.navigate({
+        to: '/github/$owner/$repo/$branch',
+        params: {
+          owner: repository.owner,
+          repo: repository.name,
+          branch: repository.default_branch,
+        },
+      })
+    } catch (error) {
+      notifyError(
+        new OperationAcknowledgementError(error),
+        _t({ message: 'Could not create the repository.' }),
+      )
+      return
+    }
+    toast.success(_t({ message: `Repository “${repository.name}” created` }))
+  }
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -135,11 +139,7 @@ function TemplateDialog({
           className="grid gap-4"
           onSubmit={(event) => {
             event.preventDefault()
-            copy.mutate({
-              accountId: client.getQueryData(
-                authenticationQueryOptions().queryKey,
-              )?.user?.id,
-            })
+            void copy()
           }}
         >
           <DialogHeader>
@@ -226,7 +226,7 @@ function TemplateDialog({
             </FieldGroup>
           </div>
           <DialogFooter>
-            <Button disabled={copy.isPending || !name.trim()} type="submit">
+            <Button disabled={fromTemplate.busy || !name.trim()} type="submit">
               <UiTrans>Create copy</UiTrans>
             </Button>
           </DialogFooter>

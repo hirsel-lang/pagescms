@@ -3,7 +3,6 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { setupI18n } from '@lingui/core'
 import { I18nProvider } from '@lingui/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, expect, it, vi } from 'vitest'
 import { AccountMenu } from './account-menu'
 import { messages } from '#/locales/en/messages.po'
@@ -53,7 +52,7 @@ afterEach(() => {
 })
 
 it.each(['http', 'network'])(
-  'keeps the session cache and allows retry after a %s sign-out failure',
+  'stays signed in and allows retry after a %s sign-out failure',
   async (failure) => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
     const fetchMock = vi.fn()
@@ -63,28 +62,24 @@ it.each(['http', 'network'])(
     const notification = vi
       .spyOn(toast, 'error')
       .mockImplementation(() => 'toast')
-    const client = new QueryClient()
-    client.setQueryData(['fixture'], 'still here')
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
     const i18n = setupI18n({ locale: 'en', messages: { en: messages } })
     await act(async () =>
       root.render(
-        <QueryClientProvider client={client}>
-          <I18nProvider i18n={i18n}>
-            <AccountMenu
-              isAdmin={false}
-              user={{
-                id: 'alice',
-                name: 'Alice',
-                email: 'alice@example.com',
-                image: null,
-                githubUsername: null,
-              }}
-            />
-          </I18nProvider>
-        </QueryClientProvider>,
+        <I18nProvider i18n={i18n}>
+          <AccountMenu
+            isAdmin={false}
+            user={{
+              id: 'alice',
+              name: 'Alice',
+              email: 'alice@example.com',
+              image: null,
+              githubUsername: null,
+            }}
+          />
+        </I18nProvider>,
       ),
     )
     const button = [...host.querySelectorAll('button')].find((item) =>
@@ -93,7 +88,7 @@ it.each(['http', 'network'])(
     await act(async () => button.click())
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(notification).toHaveBeenCalledOnce()
-    expect(client.getQueryData(['fixture'])).toBe('still here')
+    expect(window.location.pathname).not.toBe('/sign-in')
     expect(button.disabled).toBe(false)
     await act(async () => root.unmount())
   },

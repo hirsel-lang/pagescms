@@ -3,10 +3,11 @@ import {
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
 import { useId, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { leaveSharedProject } from '#/client/api/account'
-import { queryKeys } from '#/client/queries/keys'
-import { sharedProjectsQueryOptions } from '#/client/queries/session'
+import { useDirectoryCall } from '#/place'
+import type { Frozen } from '#/place'
+import type { SharedProject } from '#/place/directory-api'
+import { settled } from '#/features/account/directory-session'
+import type { CurrentUser } from '#/lib/authentication'
 import { LoadError } from '#/components/operation-error'
 import { TableCell, TableErrorRow, TableRow } from '#/components/ui/table'
 import {
@@ -28,14 +29,21 @@ import { Avatar, AvatarFallback, AvatarImage } from '#/components/ui/avatar'
 import { Skeleton } from '#/components/ui/skeleton'
 import { Spinner } from '#/components/ui/spinner'
 import { forgetRecentRepository } from '#/features/dashboard/recent-repositories'
-import { accountIsActive } from '#/features/pending-writes/account-operation'
 import { notifyError } from '#/lib/notifications'
-import type { SharedProject } from '#/server/collaborators/shared-projects'
 
-export function SharedProjects({ accountId = '' }: { accountId?: string }) {
+/** The repositories the user reaches through an invitation (`account_settings.shared`). */
+export function SharedProjects({
+  user,
+  projects,
+  error,
+}: {
+  /** Absent while the page loads (the settings skeleton). */
+  user?: CurrentUser
+  projects?: readonly Frozen<SharedProject>[]
+  error?: unknown
+}) {
   const { t: _t } = useUiMessages()
   const heading = useRef<HTMLHeadingElement>(null)
-  const projects = useQuery(sharedProjectsQueryOptions(accountId))
   const loadError = _t({ message: 'Could not load shared projects.' })
 
   return (
@@ -49,19 +57,17 @@ export function SharedProjects({ accountId = '' }: { accountId?: string }) {
         <UiTrans>Shared projects</UiTrans>
       </h2>
       <LoadError
-        error={projects.data?.length ? projects.error : null}
+        error={projects?.length ? error : null}
         message={loadError}
         stale
-        retrying={projects.isFetching}
-        onRetry={() => void projects.refetch()}
       />
       <AccountAccessTable
         labelId="shared-projects-title"
         detail={<UiTrans>Repository</UiTrans>}
-        rows={projects.data ?? []}
+        rows={user ? (projects ?? []) : []}
       >
         {(visibleProjects) =>
-          projects.isPending ? (
+          !user || (projects === undefined && !error) ? (
             <TableRow aria-busy="true" className="hover:bg-transparent">
               <TableCell className={accountAccessCellClassName}>
                 <div
@@ -80,21 +86,20 @@ export function SharedProjects({ accountId = '' }: { accountId?: string }) {
                 <Skeleton className="ml-auto h-6 w-12" />
               </TableCell>
             </TableRow>
-          ) : visibleProjects.length ? (
+          ) : user && visibleProjects.length ? (
             visibleProjects.map((project) => (
               <SharedProjectRow
-                key={project.id}
-                accountId={accountId}
+                key={String(project.repo_id.id)}
+                user={user}
                 project={project}
                 focusHeading={() => heading.current?.focus()}
               />
             ))
-          ) : projects.error ? (
+          ) : error ? (
             <TableErrorRow
               colSpan={3}
               message={loadError}
-              onRetry={() => void projects.refetch()}
-              retrying={projects.isFetching}
+              onRetry={() => window.location.reload()}
             />
           ) : (
             <TableRow className="hover:bg-transparent">
@@ -113,49 +118,38 @@ export function SharedProjects({ accountId = '' }: { accountId?: string }) {
 }
 
 function SharedProjectRow({
-  accountId,
+  user,
   project,
   focusHeading,
 }: {
-  accountId: string
-  project: SharedProject
+  user: CurrentUser
+  project: Frozen<SharedProject>
   focusHeading: () => void
 }) {
   const { t: _t } = useUiMessages()
-  const client = useQueryClient()
   const [open, setOpen] = useState(false)
   const left = useRef(false)
   const nameId = useId()
-  const name = `${project.owner}/${project.repo}`
-  const active = accountIsActive(client, accountId)
-  const queryKey = sharedProjectsQueryOptions(accountId).queryKey
-  const leave = useMutation({
-    mutationFn: () => leaveSharedProject({ accountId, id: project.id }),
-    onError: (error) =>
-      notifyError(error, _t({ message: 'Could not leave the project.' }), {
-        account: accountId,
-      }),
-    onSuccess: async () => {
-      if (!active()) return
-      await client.cancelQueries({ queryKey })
-      if (!active()) return
+  const name = `${project.owner}/${project.name}`
+  const remove = useDirectoryCall('collab.remove')
+  // Leaving is removing oneself; the `account_settings` view then drops the row.
+  async function leave() {
+    try {
+      settled(
+        await remove.run({
+          repo_id: project.repo_id,
+          email: { lower: user.email.toLowerCase() },
+        }),
+      )
       left.current = true
       setOpen(false)
-      forgetRecentRepository(accountId, project.repoId)
-      client.removeQueries({ queryKey: queryKeys.repository(project) })
-      client.removeQueries({
-        queryKey: queryKeys.repository({
-          owner: project.owner,
-          repo: project.repo,
-        }),
+      forgetRecentRepository(user.id, String(project.repo_id.id))
+    } catch (error) {
+      notifyError(error, _t({ message: 'Could not leave the project.' }), {
+        account: user.id,
       })
-      client.setQueryData<SharedProject[]>(queryKey, (projects) =>
-        projects?.filter(({ id }) => id !== project.id),
-      )
-      void client.invalidateQueries({ queryKey: queryKeys.dashboard() })
-      void client.invalidateQueries({ queryKey: queryKeys.repositories() })
-    },
-  })
+    }
+  }
 
   return (
     <TableRow>
@@ -184,13 +178,13 @@ function SharedProjectRow({
         className={`${accountAccessCellClassName} truncate`}
         title={name}
       >
-        {project.repo}
+        {project.name}
       </TableCell>
       <TableCell className={`${accountAccessCellClassName} text-right`}>
         <AlertDialog
           open={open}
           onOpenChange={(value) => {
-            if (!leave.isPending) setOpen(value)
+            if (!remove.busy) setOpen(value)
           }}
         >
           <AlertDialogTrigger asChild>
@@ -224,18 +218,18 @@ function SharedProjectRow({
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={leave.isPending}>
+              <AlertDialogCancel disabled={remove.busy}>
                 <UiTrans>Cancel</UiTrans>
               </AlertDialogCancel>
               <Button
                 type="button"
                 variant="destructive"
-                disabled={leave.isPending}
-                aria-busy={leave.isPending}
-                onClick={() => leave.mutate()}
+                disabled={remove.busy}
+                aria-busy={remove.busy}
+                onClick={() => void leave()}
               >
                 <UiTrans>Leave project</UiTrans>
-                {leave.isPending ? <Spinner data-icon="inline-end" /> : null}
+                {remove.busy ? <Spinner data-icon="inline-end" /> : null}
               </Button>
             </AlertDialogFooter>
           </AlertDialogContent>

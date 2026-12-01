@@ -46,7 +46,6 @@ export function ProfileSetup({
     const origin = router.state.location.href
     try {
       await updateProfile({
-        accountId: user.id,
         name,
         ...(image !== user.image ? { image } : {}),
       })

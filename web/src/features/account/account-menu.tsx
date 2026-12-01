@@ -5,7 +5,6 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
 import { useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import ArrowUpRight from '@hugeicons/core-free-icons/ArrowUpRight01Icon'
 
@@ -20,6 +19,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '#/components/ui/dropdown-menu'
+import { closeDirectory, signOut as endSession } from '#/place'
 import type { CurrentUser } from '#/lib/authentication'
 
 export function AccountMenu({
@@ -34,21 +34,13 @@ export function AccountMenu({
   side?: 'top' | 'bottom'
 }) {
   const { t } = useUiMessages()
-  const queryClient = useQueryClient()
   const [signingOut, setSigningOut] = useState(false)
   async function signOut() {
     setSigningOut(true)
     try {
-      const response = await fetch('/api/auth/sign-out', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-        },
-        body: '{}',
-      })
-      if (!response.ok) throw new Error('Could not sign out. Try again.')
-      await queryClient.cancelQueries()
-      queryClient.clear()
+      const result = await endSession()
+      if (result.error) throw new Error('Could not sign out. Try again.')
+      await closeDirectory()
       window.location.assign('/sign-in')
     } catch (error) {
       const { notifyError } = await import('#/lib/notifications')

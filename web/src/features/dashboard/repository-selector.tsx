@@ -5,7 +5,6 @@ import {
 } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import ChevronsUpDown from '@hugeicons/core-free-icons/UnfoldMoreIcon'
 import LockKeyhole from '@hugeicons/core-free-icons/LockKeyholeIcon'
@@ -34,12 +33,12 @@ import {
 import { LoadError } from '#/components/operation-error'
 import { accessDenialFrom } from '#/lib/access-denial'
 import { localizeErrorMessage } from '#/i18n/errors'
-import { searchRepositoryRepositories } from '#/client/api/repository-search'
-import { queryKeys } from '#/client/queries/keys'
+import { useRepositorySearch } from './repository-search'
 
 import { relativeTime } from './relative-time'
 
-import type { RepositoryAccount } from '#/server/repository/repositories'
+import { accountKey } from './repository-account'
+import type { RepositoryAccount } from './repository-account'
 
 function useDebouncedValue(value: string, delay: number) {
   const [debounced, setDebounced] = useState(value)
@@ -48,13 +47,6 @@ function useDebouncedValue(value: string, delay: number) {
     return () => window.clearTimeout(timeout)
   }, [delay, value])
   return debounced
-}
-
-function accountKey(account: RepositoryAccount) {
-  const access = account.collaboratorOnly
-    ? 'collaborator'
-    : account.repositorySelection
-  return `${account.login.toLowerCase()}:${account.installationId}:${access}`
 }
 
 export function initialRepositoryAccount(
@@ -106,30 +98,7 @@ export function RepositorySelector({
   const searchIsSettling =
     selectedAccount?.repositorySelection === 'all' &&
     trimmedKeyword !== remoteKeyword
-  const accountQueryKey = [
-    ...queryKeys.repositories(),
-    'project-list',
-    selectedKey,
-  ] as const
-  const repositories = useQuery({
-    queryKey: [...accountQueryKey, remoteKeyword.toLowerCase()],
-    queryFn: () =>
-      selectedAccount
-        ? searchRepositoryRepositories({
-            account: selectedAccount,
-            keyword: remoteKeyword,
-          })
-        : Promise.resolve([]),
-    enabled: Boolean(selectedAccount),
-    staleTime: 60_000,
-    gcTime: 10 * 60_000,
-    placeholderData: (previousData, previousQuery) =>
-      accountQueryKey.every(
-        (value, index) => previousQuery?.queryKey[index] === value,
-      )
-        ? previousData
-        : undefined,
-  })
+  const repositories = useRepositorySearch(selectedAccount, remoteKeyword)
   const lastResults = useRef({
     account: selectedKey,
     keyword: remoteKeyword,

@@ -6,10 +6,8 @@ import { Skeleton } from '#/components/ui/skeleton'
 import { LoadError } from '#/components/operation-error'
 import type { CurrentUser } from '#/lib/authentication'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { AccountSettingsContribution } from './account-settings-contribution'
 import { Spinner } from '#/components/ui/spinner'
 import { useId, useState } from 'react'
-import { useQueryClient, useQuery } from '@tanstack/react-query'
 import ArrowUpRight from '@hugeicons/core-free-icons/ArrowUpRight01Icon'
 import Ellipsis from '@hugeicons/core-free-icons/EllipsisIcon'
 
@@ -32,38 +30,52 @@ import {
   AccountAccessTable,
   accountAccessCellClassName,
 } from './account-access-table'
-import { authClient, signIn } from '#/place'
-import { queryKeys } from '#/client/queries/keys'
+import {
+  refusalMessage,
+  signIn,
+  some,
+  useDirectoryCall,
+  useDirectoryView,
+} from '#/place'
+import type { Frozen } from '#/place'
+import type { AccountSettings as AccountSettingsView } from '#/place/directory-api'
+import {
+  DirectoryCallError,
+  settled,
+  useAuthentication,
+} from '#/features/account/directory-session'
+import { repositoryAccountFrom } from '#/features/dashboard/repository-account'
 import { UserSettingsSkeleton } from './user-settings-skeleton'
 import { SharedProjects } from './shared-projects'
-import {
-  accountSettingsQueryOptions,
-  authenticationQueryOptions,
-} from '#/client/queries/session'
-import type { readSettings as getAccountSettings } from '#/server/services/account'
+
+/** The `account_settings` view in the shape the page renders. */
+function settingsFrom(view: Frozen<AccountSettingsView>) {
+  return {
+    githubConnected: view.github_connected,
+    githubAvailable: view.github_available,
+    githubAppInstallAvailable: view.app_install_available,
+    githubManageUrl: some(view.github_manage_url),
+    accounts: view.accounts.map(repositoryAccountFrom),
+    shared: view.shared,
+  }
+}
 
 export function UserSettings() {
-  const state = useQuery(accountSettingsQueryOptions())
-  const { data: auth } = useQuery(authenticationQueryOptions())
-  const data = state.data
-  const user = data?.user ?? auth?.user
-  if (!user)
-    return (
-      <UserSettingsSkeleton
-        error={state.error}
-        onRetry={() => void state.refetch()}
-        retrying={state.isFetching}
-      />
-    )
+  const view = useDirectoryView('account_settings', undefined)
+  const auth = useAuthentication()
+  const user = auth.user
+  const error =
+    view.status === 'refused'
+      ? new DirectoryCallError(refusalMessage(view.refusal), view.refusal)
+      : undefined
+  if (!user) return <UserSettingsSkeleton error={error} />
   return (
     <AccountSettings
       key={user.id}
       user={user}
-      data={data}
-      isAdmin={auth?.isAdmin ?? false}
-      error={state.error}
-      retrying={state.isFetching}
-      onRetry={() => void state.refetch()}
+      data={view.status === 'ready' ? settingsFrom(view.value) : undefined}
+      isAdmin={auth.isAdmin}
+      error={error}
     />
   )
 }
@@ -73,19 +85,15 @@ function AccountSettings({
   user,
   isAdmin,
   error,
-  retrying,
-  onRetry,
 }: {
-  data?: Awaited<ReturnType<typeof getAccountSettings>>
+  data?: ReturnType<typeof settingsFrom>
   user: CurrentUser
   isAdmin: boolean
   error: unknown
-  retrying: boolean
-  onRetry: () => void
 }) {
   const { t: _t } = useUiMessages()
 
-  const queryClient = useQueryClient()
+  const unlink = useDirectoryCall('account.unlink')
   const installationAccountId = useId()
   const [connecting, setConnecting] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
@@ -119,27 +127,12 @@ function AccountSettings({
       return
     setDisconnecting(true)
     try {
-      if (!data?.githubAccountId) {
-        notifyError(
-          null,
-          _t({ message: 'The connected GitHub account was not found.' }),
-          {
-            account: user.id,
-          },
-        )
-        return
-      }
-      const result = await authClient.unlinkAccount({
-        accountId: data.githubAccountId,
-      })
-      if (result.error) throw result.error
+      settled(await unlink.run({ provider: { tag: 'GitHub' } }))
       const { toast } = await import('#/lib/notifications')
       toast.success(_t({ message: 'GitHub account disconnected' }))
-      await queryClient.invalidateQueries({ queryKey: queryKeys.settings() })
-      await queryClient.invalidateQueries({ queryKey: queryKeys.dashboard() })
-    } catch {
+    } catch (cause) {
       notifyError(
-        null,
+        cause,
         _t({ message: 'Could not disconnect the GitHub account.' }),
         {
           account: user.id,
@@ -156,15 +149,13 @@ function AccountSettings({
       items={accountNavigation.filter(
         (item) => item.id !== 'installations' || data?.githubConnected === true,
       )}
-      isAdmin={data?.isAdmin ?? isAdmin}
+      isAdmin={isAdmin}
       user={user}
     >
       <LoadError
         error={error}
         message={_t({ message: 'Could not load account settings' })}
         stale={Boolean(data)}
-        onRetry={onRetry}
-        retrying={retrying}
       />
       <div id="profile" className="scroll-mt-6">
         <ProfileSettings user={user} />
@@ -288,7 +279,7 @@ function AccountSettings({
       </section>
 
       <div id="preferences" className="scroll-mt-6">
-        <ContentEditingPreferences accountId={user.id} />
+        <ContentEditingPreferences />
       </div>
 
       {data?.githubConnected ? (
@@ -401,8 +392,7 @@ function AccountSettings({
           </AccountAccessTable>
         </section>
       ) : null}
-      <SharedProjects accountId={user.id} />
-      <AccountSettingsContribution accountId={user.id} />
+      <SharedProjects user={user} projects={data?.shared} error={error} />
       <div id="delete-account" className="scroll-mt-6">
         <DeleteAccount user={user} />
       </div>

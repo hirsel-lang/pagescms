@@ -1,94 +1,77 @@
 import { useEffect, useState } from 'react'
-import { accountIsActive } from '#/features/pending-writes/account-operation'
-import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  getAccountPreferences,
-  saveAccountPreferences,
-} from '#/client/api/account'
-import { resolveEditingPreferences } from '#/shared/account-preferences'
-import { accountSettingsQueryOptions } from '#/client/queries/session'
-import { useOperation } from '#/features/pending-writes/use-operation'
-import type {
-  AccountPreferences,
-  EditingPreferences,
-} from '#/shared/account-preferences'
+import { refusalMessage, useDirectoryCall, useDirectoryView } from '#/place'
+import type { AccountSettings, NewTranslations } from '#/place/directory-api'
+import type { Frozen } from '#/place'
+import { notifyError, toast } from '#/lib/notifications'
+import type { EditingPreferences } from '#/shared/account-preferences'
+import { DirectoryCallError, settled } from './directory-session'
 
-export function accountPreferencesQueryOptions(accountId?: string) {
-  return queryOptions({
-    queryKey: ['account-preferences', accountId],
-    enabled: Boolean(accountId),
-    queryFn: () => getAccountPreferences({ accountId: accountId! }),
-    staleTime: 30_000,
-  })
+const translationTags = {
+  ask: 'Ask',
+  blank: 'Blank',
+  copy: 'Copy',
+} as const satisfies Record<
+  EditingPreferences['newTranslations'],
+  NewTranslations['tag']
+>
+
+export function editingFrom(
+  settings: Frozen<AccountSettings>,
+): EditingPreferences {
+  const tag = settings.preferences.new_translations.tag
+  return {
+    newTranslations:
+      tag === 'Blank' ? 'blank' : tag === 'Copy' ? 'copy' : 'ask',
+  }
 }
-export function useAccountPreferences(accountId?: string) {
-  const client = useQueryClient()
+
+/**
+ * The signed-in user's editing preferences: the live `account_settings` view and
+ * `account.preferences`, shown at once and rolled back if the Directory refuses.
+ * Directory-scoped: inside a repository page it renders under `<InDirectory>`.
+ */
+export function useAccountPreferences() {
+  const view = useDirectoryView('account_settings', undefined)
+  const call = useDirectoryCall('account.preferences')
   const [ready, setReady] = useState(false)
   useEffect(() => setReady(true), [])
-  const settings = client.getQueryData(accountSettingsQueryOptions().queryKey)
-  const state = useQuery({
-    ...accountPreferencesQueryOptions(accountId),
-    initialData:
-      settings && settings.user.id === accountId
-        ? settings.preferences
-        : undefined,
-    initialDataUpdatedAt: client.getQueryState(
-      accountSettingsQueryOptions().queryKey,
-    )?.dataUpdatedAt,
-  })
-  const operation = useOperation<
-    Awaited<ReturnType<typeof saveAccountPreferences>>
-  >('account-preferences')
+  const settings = view.status === 'ready' ? view.value : undefined
   return {
-    editing: resolveEditingPreferences(state.data),
-    ready: Boolean(accountId && state.data !== undefined),
-    canSave: ready && state.isSuccess,
-    busy: operation.pending,
-    fetching: state.isFetching,
-    error: state.error,
-    retry: state.refetch,
+    editing: settings
+      ? editingFrom(settings)
+      : { newTranslations: 'ask' as const },
+    ready: settings !== undefined,
+    canSave: ready && settings !== undefined,
+    busy: call.busy,
+    fetching: view.status === 'pending',
+    error:
+      view.status === 'refused'
+        ? new DirectoryCallError(refusalMessage(view.refusal), view.refusal)
+        : undefined,
+    /** A live view needs no retry: the Directory sends the next image itself. */
+    retry() {},
     async save(editing: EditingPreferences, successMessage?: string) {
-      if (!accountId || !state.isSuccess || operation.pending) return false
-      const key = accountPreferencesQueryOptions(accountId).queryKey
-      const active = accountIsActive(client, accountId)
-      let previous: AccountPreferences | undefined
-      let optimistic: AccountPreferences | undefined
+      if (view.status !== 'ready' || call.busy) return false
+      const preferences = {
+        new_translations: { tag: translationTags[editing.newTranslations] },
+      }
       try {
-        await operation.run({
-          successMessage,
-          prepare: async () => {
-            await client.cancelQueries({ queryKey: key })
-            if (!active()) return
-            previous = client.getQueryData(key)
-            optimistic = {
-              ...previous,
-              editing: { ...previous?.editing, ...editing },
-            }
-            client.setQueryData(key, optimistic)
-            optimistic = client.getQueryData(key)
-          },
-          expectedAccount: accountId,
-          run: () => saveAccountPreferences({ accountId, editing }),
-          confirmed: (preferences, current) => {
-            if (!current()) return
-            client.setQueryData(
-              accountPreferencesQueryOptions(accountId).queryKey,
-              preferences,
-            )
-            client.setQueryData(
-              accountSettingsQueryOptions().queryKey,
-              (cached) =>
-                cached?.user.id === accountId
-                  ? { ...cached, preferences }
-                  : cached,
-            )
-          },
-        })
-        return active()
-      } catch {
-        if (optimistic && client.getQueryData(key) === optimistic)
-          client.setQueryData(key, previous)
-        // The operation owns the single failure notification; leave the previous value selected.
+        settled(
+          await call.run(
+            { preferences },
+            {
+              optimistic: (projection) =>
+                projection.value(view.subscription, {
+                  tag: 'Ok',
+                  value: { ...(view.value as AccountSettings), preferences },
+                }),
+            },
+          ),
+        )
+        if (successMessage) toast.success(successMessage)
+        return true
+      } catch (error) {
+        notifyError(error, 'Could not save preferences.')
         return false
       }
     },

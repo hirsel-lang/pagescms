@@ -10,7 +10,6 @@ import UserGroupIcon from '@hugeicons/core-free-icons/UserGroupIcon'
 import Folder01Icon from '@hugeicons/core-free-icons/Folder01Icon'
 import FolderShared01Icon from '@hugeicons/core-free-icons/FolderShared01Icon'
 import DatabaseIcon from '@hugeicons/core-free-icons/DatabaseIcon'
-import deployment from '#pagescms/deployment/client'
 
 export const accountNavigation = [
   {
@@ -55,11 +54,6 @@ export const accountNavigation = [
     id: 'shared-projects',
     label: msg`Shared projects`,
   },
-  ...deployment.accountSettings.map((page) => ({
-    id: page.id,
-    label: page.label,
-    icon: page.icon,
-  })),
   {
     icon: () =>
       createElement(HugeiconsIcon, { icon: Delete02Icon, 'aria-hidden': true }),

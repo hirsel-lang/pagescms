@@ -6,7 +6,6 @@ import { deleteAccountDescription } from './account-copy'
 import { notifyError } from '#/lib/notifications'
 import { Spinner } from '#/components/ui/spinner'
 import { useEffect, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import { OperationError } from '#/components/operation-error'
 import {
   AlertDialog,
@@ -21,10 +20,12 @@ import {
 import { Button } from '#/components/ui/button'
 import { Field, FieldLabel } from '#/components/ui/field'
 import { Input } from '#/components/ui/input'
-import { deleteAccount } from '#/client/api/account'
-import { authClient } from '#/place'
-import { accountIsActive } from '#/features/pending-writes/account-operation'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import {
+  closeDirectory,
+  signOut as endSession,
+  useDirectoryCall,
+} from '#/place'
+import { DirectoryCallError, settled } from './directory-session'
 import { cn } from 'cn'
 import { settingsRowClassName } from '#/components/settings-row'
 
@@ -35,13 +36,7 @@ export function DeleteAccount({
 }) {
   const { t: _t, i18n: _i18n } = useUiMessages()
 
-  const client = useQueryClient()
-  const active = accountIsActive(client, user.id)
-  const otherAccount = () => {
-    const account = client.getQueryData(authenticationQueryOptions().queryKey)
-      ?.user?.id
-    return Boolean(account && account !== user.id)
-  }
+  const deletion = useDirectoryCall('account.delete')
   const [open, setOpen] = useState(false)
   const [email, setEmail] = useState('')
   const [busy, setBusy] = useState(false)
@@ -51,14 +46,9 @@ export function DeleteAccount({
   useEffect(() => setReady(true), [])
 
   async function signOut(destination: string) {
-    if (otherAccount()) return
-    if (active()) {
-      const result = await authClient.signOut()
-      if (result.error) throw new Error('Could not sign out. Try again.')
-    }
-    await client.cancelQueries()
-    if (otherAccount()) return
-    client.clear()
+    const result = await endSession()
+    if (result.error) throw new Error('Could not sign out. Try again.')
+    await closeDirectory()
     window.location.assign(destination)
   }
 
@@ -67,29 +57,20 @@ export function DeleteAccount({
     setBusy(true)
     setError(null)
     try {
-      const result = await deleteAccount({ accountId: user.id, email })
-      if (result.status === 'reauthentication-required') {
+      // Step 1 of the `DeleteAccount` op revokes every session, this tab's too; the Directory
+      // finishes the op without the tab (docs/DESIGN.md §3.6).
+      settled(await deletion.run({ email_confirmation: email.trim() }))
+      const { clearDeletedAccountData } =
+        await import('./local-account-storage')
+      await clearDeletedAccountData(user.id).catch(() => undefined)
+      await closeDirectory()
+      window.location.assign('/sign-in?deleted=true')
+    } catch (cause) {
+      if (isReauthentication(cause)) {
         setReauthenticate(true)
         setError(new Error('Sign in again before deleting your account.'))
-      } else {
-        // The database sessions are already revoked. A failed cookie cleanup
-        // must not leave a deleted account's private queries on screen.
-        try {
-          const { clearDeletedAccountData } =
-            await import('./local-account-storage')
-          await clearDeletedAccountData(user.id).catch(() => undefined)
-          if (active()) await authClient.signOut()
-        } finally {
-          if (!otherAccount()) {
-            await client.cancelQueries()
-            if (!otherAccount()) {
-              client.clear()
-              window.location.assign('/sign-in?deleted=true')
-            }
-          }
-        }
+        return
       }
-    } catch (cause) {
       notifyError(
         cause,
         _t({ message: 'Could not delete your account. Try again.' }),
@@ -232,5 +213,15 @@ export function DeleteAccount({
         </div>
       </div>
     </section>
+  )
+}
+
+/** §3.6: a session older than 24 h must sign in again before the account can be deleted. */
+function isReauthentication(error: unknown) {
+  const refusal =
+    error instanceof DirectoryCallError ? error.refusal : undefined
+  return (
+    refusal?.tag === 'PermissionDenied' &&
+    refusal.value === 'reauthentication-required'
   )
 }

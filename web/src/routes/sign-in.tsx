@@ -3,11 +3,10 @@ import { translateMessage } from '#/i18n/message'
 import { pageTitle } from '#/lib/page-title'
 import { useCallback } from 'react'
 import { createFileRoute, redirect } from '@tanstack/react-router'
-import { useSuspenseQuery } from '@tanstack/react-query'
 
 import { SignInPage } from '#/features/account/sign-in-page'
 import { getSafeRedirect } from '#/lib/auth-redirect'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import { readSession } from '#/place'
 import { profileSetupHref } from '#/features/account/require-profile'
 
 export interface SignInSearch {
@@ -26,16 +25,15 @@ export const Route = createFileRoute('/sign-in')({
       search.deleted === true || search.deleted === 'true' ? true : undefined,
   }),
   loaderDeps: ({ search }) => ({ redirect: search.redirect }),
-  loader: async ({ context, deps }) => {
-    const authentication = await context.queryClient.ensureQueryData(
-      authenticationQueryOptions(),
-    )
+  loader: async ({ deps }) => {
+    const authentication = await readSession()
     const destination = getSafeRedirect(deps.redirect)
     if (authentication.user) {
       if (!authentication.profileCompleted)
         throw redirect({ href: profileSetupHref(destination), replace: true })
       throw redirect({ href: destination === '/sign-in' ? '/' : destination })
     }
+    return { methods: authentication.methods }
   },
   component: SignIn,
   head: ({ matches }) =>
@@ -45,9 +43,7 @@ export const Route = createFileRoute('/sign-in')({
 })
 
 function SignIn() {
-  const { data: authentication } = useSuspenseQuery(
-    authenticationQueryOptions(),
-  )
+  const { methods } = Route.useLoaderData()
   const search = Route.useSearch()
   const navigate = Route.useNavigate()
   const clearDeletionNotice = useCallback(() => {
@@ -64,7 +60,7 @@ function SignIn() {
       email={search.email?.trim().toLowerCase() ?? ''}
       error={search.error}
       deleted={search.deleted}
-      methods={authentication.methods}
+      methods={methods}
       onDeletionNoticeShown={clearDeletionNotice}
     />
   )

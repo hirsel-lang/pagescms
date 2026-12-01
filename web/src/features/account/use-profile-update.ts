@@ -1,64 +1,29 @@
-import { useQueryClient } from '@tanstack/react-query'
-import { useOperation } from '#/features/pending-writes/use-operation'
-import { updateProfile } from '#/client/api/account'
-import {
-  accountSettingsQueryOptions,
-  authenticationQueryOptions,
-  dashboardQueryOptions,
-} from '#/client/queries/session'
+import { refreshSession, useDirectoryCall } from '#/place'
 import type { ProfileUpdate } from '#/lib/profile'
+import { settled } from './directory-session'
 
+/**
+ * `account.update`. The `me` view carries the saved profile to every page; the reply is the
+ * profile as sent. `image` left out keeps the picture, `null` removes it.
+ */
 export function useProfileUpdate() {
-  const client = useQueryClient()
-  const operation =
-    useOperation<Awaited<ReturnType<typeof updateProfile>>>('account-profile')
+  const update = useDirectoryCall('account.update')
   return {
-    isPending: operation.pending,
-    error: operation.error,
-    mutateAsync(data: ProfileUpdate & { accountId: string }) {
-      const { accountId } = data
-      return operation.run({
-        handledError: () => true, // Profile editor/onboarding owns validation and retry UI.
-        expectedAccount: accountId,
-        prepare: () =>
-          client.cancelQueries({
-            queryKey: accountSettingsQueryOptions().queryKey,
-          }),
-        run: () => updateProfile(data),
-        confirmed: async (profile, active) => {
-          await client.cancelQueries({
-            queryKey: accountSettingsQueryOptions().queryKey,
-          })
-          if (!active()) return
-          void client.invalidateQueries({
-            queryKey: authenticationQueryOptions().queryKey,
-          })
-          client.setQueryData(authenticationQueryOptions().queryKey, (auth) =>
-            auth?.user?.id === accountId
-              ? {
-                  ...auth,
-                  user: { ...auth.user, ...profile },
-                  profileCompleted: true,
-                }
-              : auth,
-          )
-          client.setQueryData(
-            accountSettingsQueryOptions().queryKey,
-            (settings) =>
-              settings?.user.id === accountId
-                ? {
-                    ...settings,
-                    user: { ...settings.user, ...profile },
-                  }
-                : settings,
-          )
-          client.setQueryData(dashboardQueryOptions().queryKey, (dashboard) =>
-            dashboard?.user.id === accountId
-              ? { ...dashboard, user: { ...dashboard.user, ...profile } }
-              : dashboard,
-          )
-        },
-      })
+    isPending: update.busy,
+    async mutateAsync(data: ProfileUpdate & { image?: string | null }) {
+      const name = data.name.trim()
+      settled(
+        await update.run({
+          name,
+          image:
+            data.image === undefined
+              ? { tag: 'None' }
+              : { tag: 'Some', value: data.image ?? '' },
+        }),
+      )
+      // The update completes onboarding: the next route guard must read the new session.
+      await refreshSession()
+      return { name, image: data.image }
     },
   }
 }

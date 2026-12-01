@@ -1,10 +1,5 @@
-import { watchAccountNotifications } from '#/features/pending-writes/account-operation'
 import { useEffect } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
-import { getDeletedLocalAccounts } from '#/client/api/local-account'
-import { refreshSession } from '#/place'
-import { authClient } from '#/place'
-import { queryKeys } from '#/client/queries/keys'
+import { readSession, refreshSession, signOut } from '#/place'
 import type { AuthenticationState } from '#/lib/authentication'
 import {
   accountWasDeleted,
@@ -16,17 +11,30 @@ import {
   rememberLocalAccount,
 } from './local-account-storage'
 
+/** `POST /api/account/deleted-local` (docs/DESIGN.md §3.6): the receipted accounts that are gone. */
+async function deletedLocalAccounts(receipts: string[]): Promise<string[]> {
+  const response = await fetch('/api/account/deleted-local', {
+    method: 'POST',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ receipts }),
+  })
+  if (!response.ok)
+    throw new Error(`Local data check failed (${response.status})`)
+  return (await response.json()) as string[]
+}
+
 export function LocalAccountData() {
-  const client = useQueryClient()
   useEffect(() => {
-    const stopNotifications = watchAccountNotifications(client)
     let running = false
     let rerun = false
     let disposed = false
     const isMounted = () => !disposed
     const cleaned = new Set<string>()
-    const current = () =>
-      client.getQueryData<AuthenticationState>(queryKeys.session())
+    // The tab's session as last read (`readSession`); a sweep re-reads it on focus.
+    let session: AuthenticationState | undefined
+    const current = () => session
     function remember() {
       const state = current()
       if (
@@ -37,6 +45,7 @@ export function LocalAccountData() {
         rememberLocalAccount(state.user.id, state.localDataReceipt)
     }
     async function sweep() {
+      session = await readSession().catch(() => undefined)
       if (!isMounted() || !current()) return
       if (running) {
         rerun = true
@@ -51,15 +60,14 @@ export function LocalAccountData() {
         const deleted = new Set<string>()
         let signedOut = false
         if (active && markers.has(active) && state.localDataReceipt) {
-          const removed = await getDeletedLocalAccounts({
-            receipts: [state.localDataReceipt],
-          })
+          const removed = await deletedLocalAccounts([state.localDataReceipt])
           if (!isMounted() || current()?.user?.id !== active) return
           if (removed.includes(active)) {
             deleted.add(active)
-            await authClient.signOut()
+            await signOut()
           } else {
             const confirmed = await refreshSession()
+            session = confirmed
             if (!isMounted() || current()?.user?.id !== active) return
             signedOut = !confirmed.user
             forgetDeletedAccount(active)
@@ -71,9 +79,9 @@ export function LocalAccountData() {
           .filter(([account]) => account !== active)
           .map(([, receipt]) => receipt)
         for (let offset = 0; offset < receipts.length; offset += 50) {
-          for (const account of await getDeletedLocalAccounts({
-            receipts: receipts.slice(offset, offset + 50),
-          }))
+          for (const account of await deletedLocalAccounts(
+            receipts.slice(offset, offset + 50),
+          ))
             deleted.add(account)
         }
         for (const account of deleted) {
@@ -87,8 +95,6 @@ export function LocalAccountData() {
           current()?.user?.id === active &&
           (signedOut || deleted.has(active))
         ) {
-          await client.cancelQueries()
-          client.clear()
           window.location.assign('/sign-in')
         }
       } catch {
@@ -102,17 +108,6 @@ export function LocalAccountData() {
         }
       }
     }
-    const unsubscribe = client.getQueryCache().subscribe((event) => {
-      if (
-        event.type !== 'updated' ||
-        event.action.type !== 'success' ||
-        JSON.stringify(event.query.queryKey) !==
-          JSON.stringify(queryKeys.session())
-      )
-        return
-      remember()
-      void sweep()
-    })
     const storage = (event: StorageEvent) => {
       if (event.key === DELETED_ACCOUNTS_KEY) void sweep()
     }
@@ -121,11 +116,9 @@ export function LocalAccountData() {
     void sweep()
     return () => {
       disposed = true
-      stopNotifications()
-      unsubscribe()
       window.removeEventListener('focus', sweep)
       window.removeEventListener('storage', storage)
     }
-  }, [client])
+  }, [])
   return null
 }

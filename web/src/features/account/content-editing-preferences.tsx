@@ -23,13 +23,9 @@ import { settingsRowClassName } from '#/components/settings-row'
 import { useAccountPreferences } from './use-account-preferences'
 import { LoadError } from '#/components/operation-error'
 
-export function ContentEditingPreferences({
-  accountId,
-}: {
-  accountId?: string
-}) {
+export function ContentEditingPreferences() {
   const { t } = useUiMessages()
-  const preferences = useAccountPreferences(accountId)
+  const preferences = useAccountPreferences()
   return (
     <section aria-labelledby="content-editing-title" className="space-y-3">
       <h2 id="content-editing-title" className="text-base font-medium">
@@ -37,7 +33,7 @@ export function ContentEditingPreferences({
       </h2>
       <Card>
         <CardContent>
-          <LanguagePreference accountId={accountId} />
+          <LanguagePreference />
           <ThemePreference />
           <Field
             orientation="horizontal"

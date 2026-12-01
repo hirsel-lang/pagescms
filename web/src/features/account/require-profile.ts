@@ -1,7 +1,6 @@
 import { redirect } from '@tanstack/react-router'
 import { getSafeRedirect, getSignInUrl } from '#/lib/auth-redirect'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import type { QueryClient } from '@tanstack/react-query'
+import { readSession } from '#/place/session'
 import type { AuthenticationState } from '#/lib/authentication'
 
 export function profileReturnUrl(value: unknown) {
@@ -31,10 +30,9 @@ export function checkConfirmedProfile(
     throw redirect({ href: profileSetupHref(destination), replace: true })
 }
 
-export async function requireConfirmedProfile(
-  client: QueryClient,
-  destination: string,
-) {
-  const auth = await client.ensureQueryData(authenticationQueryOptions())
+/** A route guard: signed in with a confirmed profile, or a redirect. Returns the session. */
+export async function requireConfirmedProfile(destination: string) {
+  const auth = await readSession()
   checkConfirmedProfile(auth, destination)
+  return auth
 }

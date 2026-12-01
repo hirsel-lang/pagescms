@@ -7,7 +7,7 @@ import {
   RepositorySelector,
 } from './repository-selector'
 
-import type { RepositoryAccount } from '#/server/repository/repositories'
+import type { RepositoryAccount } from './repository-account'
 
 const state = vi.hoisted(() => ({
   data: undefined as
@@ -17,22 +17,20 @@ const state = vi.hoisted(() => ({
   error: null as Error | null,
   queryEnabled: false,
 }))
-vi.mock('@tanstack/react-query', () => ({
-  useQuery: ({ enabled }: { enabled: boolean }) => {
-    state.queryEnabled = enabled
+vi.mock('./repository-search', () => ({
+  useRepositorySearch: (account: RepositoryAccount | null) => {
+    state.queryEnabled = account !== null
     return {
       ...state,
       isSuccess: !state.isPending && !state.error,
       isError: Boolean(state.error),
       isPlaceholderData: false,
+      refetch: vi.fn(),
     }
   },
 }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: React.ReactNode }) => <a>{children}</a>,
-}))
-vi.mock('#/client/api/repository-search', () => ({
-  searchRepositoryRepositories: vi.fn(),
 }))
 vi.mock('#/components/ui/dropdown-menu', () => {
   const renderChildren = ({ children }: { children: React.ReactNode }) =>

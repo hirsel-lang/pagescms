@@ -26,7 +26,7 @@ import {
 import { RecentRepositoryList } from './recent-repository-list'
 import { readRecentRepositories } from './recent-repositories'
 
-import type { RepositoryAccount } from '#/server/repository/repositories'
+import type { RepositoryAccount } from './repository-account'
 import type { CurrentUser } from '#/lib/authentication'
 
 type RepositoryDashboardData = {
