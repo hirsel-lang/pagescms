@@ -12,6 +12,7 @@ import {
 import {
   some,
   type ConfigurationView,
+  type EntryOps,
   type Frozen,
   type NavNode,
   type Parts,
@@ -37,6 +38,8 @@ export interface RepositoryData {
   canPush: boolean
   /** Their role may put a file over an existing media file (§3.7 "Roles"). */
   canReplaceMedia: boolean
+  /** The entry operations their role allows (§3.7 "Roles"); a collection narrows them further. */
+  entryOps: Frozen<EntryOps>
   /** Only a caller on their own GitHub account sees GitHub links and history. */
   canViewGitHub: boolean
 }
@@ -116,6 +119,7 @@ export function repositoryData(
     canManage: shell.permissions.manage,
     canPush: shell.permissions.push,
     canReplaceMedia: shell.permissions.media.replace,
+    entryOps: shell.permissions.entry,
     canViewGitHub: user,
   }
 }

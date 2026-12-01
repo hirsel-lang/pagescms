@@ -38,7 +38,7 @@ export function useEntryReader() {
 /** What a duplicate of an entry of collection `name` reads. */
 export function useDuplicateSource(name: string): DuplicateSource {
   const readEntry = useEntryReader()
-  const { configuration } = useRepository()
+  const { configuration, entryOps } = useRepository()
   return useMemo(
     () => ({
       configuration: configuration ?? undefined,
@@ -49,11 +49,12 @@ export function useDuplicateSource(name: string): DuplicateSource {
           name,
           path,
           locale,
+          entryOps,
         )
         if (!collection) throw new Error(`${name} was not found`)
         return { ...collection, list: Boolean(collection.list) }
       },
     }),
-    [configuration, readEntry, name],
+    [configuration, entryOps, readEntry, name],
   )
 }

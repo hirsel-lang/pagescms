@@ -67,11 +67,18 @@ export const USERS = [
   }),
 ] as const
 
-function signedIn(cookie: string | undefined) {
-  const chosen = cookie
+/** The cookie value `/api/auth/sign-out` leaves: no user until a test picks one again. */
+const SIGNED_OUT = 'signed-out'
+
+function chosenUser(cookie: string | undefined) {
+  return cookie
     ?.split(';')
     .map((part) => part.trim().split('='))
     .find(([name]) => name === USER_COOKIE)?.[1]
+}
+
+function signedIn(cookie: string | undefined) {
+  const chosen = chosenUser(cookie)
   return USERS.find((candidate) => candidate.uid === chosen) ?? USERS[0]
 }
 
@@ -176,6 +183,17 @@ export async function startApi(options: {
       response.end(body)
     }
     const answer = async () => {
+      if (url.pathname === '/api/session' && chosenUser(request.headers.cookie) === SIGNED_OUT)
+        return send(
+          200,
+          JSON.stringify({
+            user: null,
+            profileCompleted: false,
+            isAdmin: false,
+            methods: { github: true, google: false, email: true },
+            locale: 'en',
+          }),
+        )
       if (url.pathname === '/api/session')
         return send(
           200,
@@ -204,6 +222,10 @@ export async function startApi(options: {
         return send(404, JSON.stringify({ code: 'NOT_FOUND', message: `No Place ${audience}` }))
       }
       if (url.pathname === '/api/health') return send(200, '{"ok":true}')
+      if (url.pathname === '/api/auth/sign-out' && request.method === 'POST') {
+        response.setHeader('set-cookie', `${USER_COOKIE}=${SIGNED_OUT}; Path=/`)
+        return send(200, '{"success":true}')
+      }
       const media = /^\/api\/media\/([^/]+)\/([^/]+)\/(.+)$/.exec(url.pathname)
       if (media && request.method === 'PUT') {
         // §5.4: authorize with the Repo (which applies the root's rename, extension and path

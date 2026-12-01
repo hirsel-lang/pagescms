@@ -64,7 +64,7 @@ export const Route = createFileRoute(
 function NewCollectionRoute() {
   const params = useRepositoryCoordinates(Route.useParams())
   const search = Route.useSearch()
-  const { configuration } = useRepository()
+  const { configuration, entryOps } = useRepository()
   useRepositoryResource(params.name, 'collection')
   const collection = useMemo(
     () =>
@@ -73,8 +73,9 @@ function NewCollectionRoute() {
         params.name,
         search.parent,
         search.locale,
+        entryOps,
       ),
-    [configuration, params.name, search.parent, search.locale],
+    [configuration, params.name, search.parent, search.locale, entryOps],
   )
   const media = useMemo(
     () => configuredMediaSchemas(configuration ?? {}),

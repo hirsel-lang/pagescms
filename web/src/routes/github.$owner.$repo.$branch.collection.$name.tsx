@@ -57,7 +57,7 @@ function CollectionRoute() {
   const params = Route.useParams()
   const search = Route.useSearch()
   const { collectionLocale } = Route.useRouteContext()
-  const { configuration } = useRepository()
+  const { configuration, entryOps } = useRepository()
   useRepositoryResource(params.name, 'collection')
   const collection = useMemo(
     () =>
@@ -66,8 +66,9 @@ function CollectionRoute() {
         params.name,
         search.path,
         collectionLocale,
+        entryOps,
       ),
-    [configuration, params.name, search.path, collectionLocale],
+    [configuration, params.name, search.path, collectionLocale, entryOps],
   )
   if (!collection) throw notFound()
   return <CollectionPage collection={collection} />

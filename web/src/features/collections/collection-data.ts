@@ -15,6 +15,7 @@ import { allowsCustomCommitMessage } from '#/lib/commit-message'
 import { some } from '#/place'
 import type {
   CollectionItem as ViewItem,
+  EntryOps,
   EntryRow,
   FieldValue,
   Frozen,
@@ -37,18 +38,28 @@ export type CollectionItem =
 export type CollectionSchema = NonNullable<ReturnType<typeof collectionSchema>>
 export type CollectionMedia = ReturnType<typeof configuredMediaSchemas>
 
-/** The collection `name` as `.pages.yml` describes it, at `folder` and `locale`. */
+/**
+ * The collection `name` as `.pages.yml` describes it, at `folder` and `locale`, with its
+ * operations narrowed to what the caller's `role` allows.
+ */
 export function collectionSchema(
   configuration: Record<string, unknown>,
   name: string,
   folder: string | undefined,
   locale: string | undefined,
+  role: Frozen<EntryOps>,
 ) {
   const schema = findContentSchema(configuration, name)
   if (!schema || schema.type !== 'collection') return
   const presentation = collectionPresentation(configuration, schema)
+  const configured = presentation.operations
   return {
     ...presentation,
+    operations: {
+      create: configured.create && role.create,
+      rename: configured.rename && role.rename,
+      delete: configured.delete && role.delete,
+    },
     locale: locale ?? presentation.i18n?.default ?? null,
     localized: schema.localized === true,
     allowCustomMessage: allowsCustomCommitMessage(configuration, schema),
@@ -61,7 +72,7 @@ export function collectionSchema(
     filenameField:
       schema.filenameField === true || schema.filenameField === 'create',
     view: (isRecord(schema.view) ? schema.view : {}) as JsonValue,
-    editable: undefined as false | undefined,
+    editable: role.update ? undefined : (false as const),
     schema,
   }
 }

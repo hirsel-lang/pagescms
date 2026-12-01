@@ -22,7 +22,37 @@ fn open(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: OpenArg
         "fixture")), source: User))
 }
 
+// `repos.search`: the fixture account lists its one repository, matched on the query.
+pub type SearchArgs: codec + send {
+    account: directory.RepoAccount,
+    query: String
+}
+
+pub type RepoSummary: codec + send {
+    id: iface.RepoId,
+    owner: String,
+    name: String,
+    private: bool,
+    default_branch: Option[String],
+    updated_ms: Option[u64]
+}
+
+fn search(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: SearchArgs) -> Result[
+    List[RepoSummary], iface.Refusal] {
+    let Some(_) = directory.user_of(tx, t, caller)? else {
+        return Error(Unauthenticated)
+    }
+    let mut out: List[RepoSummary] = list.new()
+    if a.account.login == "pagescms" && string.contains(string.from("fixture"), a.query) {
+        list.push(mut out, RepoSummary(id: iface.RepoId(id: 1u64), owner: string.from("pagescms"),
+            name: string.from("fixture"), private: false, default_branch: Some(string.from(
+            "main")), updated_ms: None))
+    }
+    Ok(take out)
+}
+
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)
+    runner.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(search), 65536u64, runner.DEFAULT_STEPS)
 }

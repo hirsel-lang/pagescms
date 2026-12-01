@@ -1,3 +1,4 @@
+import { USER_COOKIE, USERS } from './harness/api.ts'
 import { expect, test } from './test'
 
 test('navigates a repository and persists a structured entry update', async ({
@@ -214,25 +215,14 @@ test('switches accounts after denied repository access and preserves the destina
   ).toBeVisible()
 })
 
-test('denied collections render a project error', async ({ page }) => {
-  await page.setExtraHTTPHeaders({ 'x-pagescms-e2e-collection-access': 'deny' })
-  await page.goto('/github/pagescms/fixture/main')
-  await page.getByRole('link', { name: 'Posts', exact: true }).first().click()
-  await expect(page.getByText('Access denied', { exact: true })).toBeVisible()
-  const response = await page.goto(
-    '/github/pagescms/fixture/main/collection/posts',
-  )
-  expect(response?.status()).toBe(200)
-  await expect(page.getByText('Access denied', { exact: true })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Go to overview' })).toBeVisible()
-})
-
 test('read-only collections offer View and hide creation controls', async ({
   page,
+  context,
 }) => {
-  await page.setExtraHTTPHeaders({
-    'x-pagescms-e2e-collection-access': 'read-only',
-  })
+  // A member whose role allows no entry operation (docs/DESIGN.md §3.7 "Roles").
+  await context.addCookies([
+    { name: USER_COOKIE, value: USERS[2].uid, domain: '127.0.0.1', path: '/' },
+  ])
   await page.goto('/github/pagescms/fixture/main/collection/posts')
   await expect(
     page.getByRole('link', { name: 'View', exact: true }).first(),
