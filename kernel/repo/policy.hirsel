@@ -1,0 +1,626 @@
+// The typed `Config` policy (docs/DESIGN.md §3.7 "Access by a collaborator", D9): which
+// repository paths a request may touch. Every decision is made for one branch's `Config`, one
+// content item or media root, and the path or paths of the request, so an answer for one path
+// says nothing about another. Pure: no table is read here; `access.hirsel` reads the caller.
+//
+// iface.Refusal text is upstream's for the same case, word for word.
+/// What a view or call wants to do. A `String` after the verb is the name of the content item or
+/// media root; the ones after it are repository paths as the client sent them. `Open` is
+/// anything every admitted caller may do (the shell, branches, overview, visits). `Manage` is
+/// what only a GitHub user with push access may do: save `.pages.yml`, refresh or reset the
+/// cache, read collaborators. `Listing(name, folder)` lists a collection folder; an empty folder
+/// is the collection's root. `EntryMove(name, from, to)` is a rename or a move.
+/// `Folder(name, parent, folder)` and `MediaFolder(name, parent, folder)` create a folder.
+pub type Ask: codec + send = Open | Manage | Listing(String, String) | Entry(EntryVerb, String,
+    String) | EntryMove(String, String, String) | Folder(String, String, String) | Media(
+    iface.MediaVerb, String, String) | MediaMove(String, String, String) | MediaFolder(String,
+    String, String)
+
+pub type EntryVerb: codec + send = Look | Create | Update | Delete | History
+
+/// The canonical repository path the request is allowed for, and for a move its destination.
+/// `path` is empty for `Open` and `Manage`.
+pub type Allowed: codec + send {
+    path: String,
+    dest: Option[String]
+}
+
+fn invalid(text: String) -> iface.Refusal {
+    Invalid(string.from(text))
+}
+
+fn named(before: String, name: String, after: String) -> String {
+    let mut out = string.from(before)
+    string.push(mut out, name)
+    string.push(mut out, after)
+    take out
+}
+
+// ---- Paths -----------------------------------------------------------------------------------
+/// The segments of a repository path in canonical form: empty and `.` segments dropped, `..`
+/// applied. A control character or a `..` that leaves the repository root is refused.
+pub fn path_segments(path: String) -> Result[List[String], iface.Refusal] {
+    let raw = string.as_bytes(path)
+    let mut i = 0u64
+    while i < list.len(raw) {
+        if raw[i] <= 31 || raw[i] == 127 {
+            return Error(invalid("Git path cannot contain control characters"))
+        }
+        i += 1
+    }
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((piece, next)) = string.next_split(path, at, "/") {
+        at = next
+        if piece == "" || piece == "." {
+            continue
+        }
+        if piece == ".." {
+            if list.len(out) == 0 {
+                return Error(invalid("Git path cannot escape the repository root"))
+            }
+            let _ = list.pop(mut out)
+            continue
+        }
+        list.push(mut out, string.from(piece))
+    }
+    Ok(take out)
+}
+
+/// A repository path in canonical form (no leading, trailing or doubled `/`).
+pub fn canon_path(path: String) -> Result[String, iface.Refusal] {
+    let segs = path_segments(path)?
+    Ok(string.join(segs, "/"))
+}
+
+fn join_two(parent: String, child: String) -> String {
+    if parent == "" {
+        return string.from(child)
+    }
+    let mut out = string.from(parent)
+    string.push(mut out, "/")
+    string.push(mut out, child)
+    take out
+}
+
+/// Whether `path` is `root` or below it, comparing whole segments. Both are canonical.
+fn within(root: String, path: String) -> bool {
+    if root == "" || path == root {
+        return true
+    }
+    let n = string.byte_len(root)
+    string.byte_len(path) > n && string.starts_with(path, root) && string.as_bytes(path)[n] == 47
+}
+
+fn file_name(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((_, name)) => string.from(name),
+        None => string.from(path),
+    }
+}
+
+fn parent_path(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((parent, _)) => string.from(parent),
+        None => string.new(),
+    }
+}
+
+/// The position of the last `.` of a file name that is not its first byte.
+fn last_dot(name: String) -> Option[u64] {
+    let raw = string.as_bytes(name)
+    let mut i = list.len(raw)
+    while i > 1 {
+        i -= 1
+        if raw[i] == 46 {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The lowercased extension of a path's file name without its dot: empty for a name with no
+/// dot, for a dot file with no second dot, and for a name that ends in a dot.
+pub fn extension(path: String) -> String {
+    let name = file_name(path)
+    let Some(dot) = last_dot(name) else {
+        return string.new()
+    }
+    string.to_lower(string.slice(name, dot + 1, string.byte_len(name)))
+}
+
+// ---- Content ---------------------------------------------------------------------------------
+fn find_content(config: iface.Config, name: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(config.content) {
+        if config.content[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn find_media(config: iface.Config, name: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(config.media) {
+        if config.media[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// Whether a canonical path is an entry of the item before any locale rule: the file itself for
+/// a single file, anything strictly below the folder for a collection.
+fn is_canonical_entry(item: iface.ContentItem, root: String, path: String) -> bool {
+    match item.kind {
+        File => path == root,
+        Collection => path != root && within(root, path),
+    }
+}
+
+fn default_locale(i18n: iface.ContentI18n) -> String {
+    match view i18n.default {
+        Some(code) => string.from(code),
+        None => if list.len(i18n.locales) == 0 {
+            string.new()
+        } else {
+            string.from(i18n.locales[0].code)
+        },
+    }
+}
+
+fn omits_default(rule: iface.I18nPath) -> bool {
+    let chosen = match rule {
+        Filename(f) => f.default,
+        Folder(f) => f.default,
+    }
+    match chosen {
+        Some(Omit) => true,
+        _ => false,
+    }
+}
+
+fn separator(rule: iface.I18nFilename) -> String {
+    match view rule.separator {
+        Some(sep) => string.from(sep),
+        None => string.from("."),
+    }
+}
+
+/// Where a locale folder goes among the segments of a canonical path, or `None` when the
+/// rule's anchor is not an ancestor of the path.
+fn folder_index(rule: iface.I18nFolder, root: String, canonical: String, count: u64) -> Result[
+    Option[u64], iface.Refusal] {
+    match rule.position {
+        Root => Ok(Some(0)),
+        Parent => Ok(Some(count - 1)),
+        Collection => anchor_index(root, canonical),
+        Custom => match view rule.after {
+            Some(after) => anchor_index(canon_path(after)?, canonical),
+            None => Ok(None),
+        },
+    }
+}
+
+fn anchor_index(anchor: String, canonical: String) -> Result[Option[u64], iface.Refusal] {
+    if !within(anchor, canonical) {
+        return Ok(None)
+    }
+    Ok(Some(list.len(path_segments(anchor)?)))
+}
+
+/// The physical path of a canonical entry in one locale under a separate-files rule.
+fn localized(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nPath, root: String,
+    canonical: String, locale: String) -> Result[String, iface.Refusal] {
+    if locale == default_locale(i18n) && omits_default(rule) {
+        return Ok(string.from(canonical))
+    }
+    match rule {
+        Filename(f) => {
+            let name = file_name(canonical)
+            let cut = match last_dot(name) {
+                Some(dot) => dot,
+                None => string.byte_len(name),
+            }
+            let mut decorated = string.new()
+            match f.position {
+                Prefix => {
+                    string.push(mut decorated, locale)
+                    string.push(mut decorated, separator(f))
+                    string.push(mut decorated, string.slice(name, 0, cut))
+                },
+                Suffix => {
+                    string.push(mut decorated, string.slice(name, 0, cut))
+                    string.push(mut decorated, separator(f))
+                    string.push(mut decorated, locale)
+                },
+            }
+            string.push(mut decorated, string.slice(name, cut, string.byte_len(name)))
+            Ok(join_two(parent_path(canonical), decorated))
+        },
+        Folder(f) => {
+            let segs = path_segments(canonical)?
+            let Some(at) = folder_index(f, root, canonical, list.len(segs))? else {
+                return Error(invalid("Locale folder anchor is outside the entry path"))
+            }
+            let mut out: List[String] = list.new()
+            let mut i = 0u64
+            while i < list.len(segs) {
+                if i == at {
+                    list.push(mut out, string.from(locale))
+                }
+                list.push(mut out, string.from(segs[i]))
+                i += 1
+            }
+            Ok(string.join(out, "/"))
+        },
+    }
+}
+
+/// The canonical path a physical path would have if it carried `code`, when it has that shape.
+fn strip_locale(rule: iface.I18nPath, root: String, physical: String, code: String) -> Result[Option[
+    String], iface.Refusal] {
+    match rule {
+        Filename(f) => {
+            let name = file_name(physical)
+            let cut = match last_dot(name) {
+                Some(dot) => dot,
+                None => string.byte_len(name),
+            }
+            let stem = string.slice(name, 0, cut)
+            let mut token = string.new()
+            let base = match f.position {
+                Prefix => {
+                    string.push(mut token, code)
+                    string.push(mut token, separator(f))
+                    match string.strip_prefix(stem, token) {
+                        Some(rest) => string.from(rest),
+                        None => return Ok(None),
+                    }
+                },
+                Suffix => {
+                    string.push(mut token, separator(f))
+                    string.push(mut token, code)
+                    match string.strip_suffix(stem, token) {
+                        Some(rest) => string.from(rest),
+                        None => return Ok(None),
+                    }
+                },
+            }
+            if base == "" {
+                return Ok(None)
+            }
+            let mut plain = take base
+            string.push(mut plain, string.slice(name, cut, string.byte_len(name)))
+            Ok(Some(join_two(parent_path(physical), plain)))
+        },
+        Folder(f) => {
+            let segs = path_segments(physical)?
+            let count = list.len(segs)
+            let at = match f.position {
+                Root => 0u64,
+                Parent => {
+                    if count < 2 {
+                        return Ok(None)
+                    }
+                    count - 2
+                },
+                Collection => list.len(path_segments(root)?),
+                Custom => match view f.after {
+                    Some(after) => list.len(path_segments(after)?),
+                    None => return Ok(None),
+                },
+            }
+            if at >= count || segs[at] != code {
+                return Ok(None)
+            }
+            let mut out: List[String] = list.new()
+            let mut i = 0u64
+            while i < count {
+                if i != at {
+                    list.push(mut out, string.from(segs[i]))
+                }
+                i += 1
+            }
+            if list.len(out) == 0 {
+                return Ok(None)
+            }
+            Ok(Some(string.join(out, "/")))
+        },
+    }
+}
+
+fn longer_code_first(a: String, b: String) -> Order {
+    let x = string.byte_len(a)
+    let y = string.byte_len(b)
+    if x > y {
+        Less
+    } else if x < y {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+/// The locale of a physical path under a separate-files rule, or `None` when the path is not
+/// the encoding of any canonical entry. A path is accepted only when encoding its canonical
+/// path in that locale gives the path back. With the default locale omitted, a path that has a
+/// locale's shape is reserved for that locale and is never the default's.
+fn locale_of(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nPath, root: String,
+    physical: String) -> Result[Option[String], iface.Refusal] {
+    let mut codes: List[String] = list.new()
+    let mut i = 0u64
+    while i < list.len(i18n.locales) {
+        list.push(mut codes, string.from(i18n.locales[i].code))
+        i += 1
+    }
+    list.sort_stable(mut codes, longer_code_first)
+    let mut reserved = false
+    let mut k = 0u64
+    while k < list.len(codes) {
+        if let Some(canonical) = strip_locale(rule, root, physical, codes[k])? {
+            reserved = true
+            if is_canonical_entry(item, root, canonical) && localized(item, i18n, rule, root,
+                canonical, codes[k])? == physical {
+                return Ok(Some(string.from(codes[k])))
+            }
+        }
+        k += 1
+    }
+    if !reserved && omits_default(rule) && is_canonical_entry(item, root, physical) {
+        return Ok(Some(default_locale(i18n)))
+    }
+    Ok(None)
+}
+
+/// The locale of a physical path of `item` under a separate-files rule, `None` without one.
+fn entry_locale(item: iface.ContentItem, root: String, physical: String) -> Result[Option[String],
+    iface.Refusal] {
+    if let Some(i18n) = view item.i18n {
+        if let Files = i18n.scheme {
+            if let Some(rule) = view i18n.path {
+                let Some(take code) = locale_of(item, i18n, rule, root, physical)? else {
+                    return Error(invalid("Entry path does not match its configured locale path"))
+                }
+                return Ok(Some(take code))
+            }
+        }
+    }
+    if !is_canonical_entry(item, root, physical) {
+        return Error(invalid("Entry path is outside its configured content root"))
+    }
+    Ok(None)
+}
+
+/// The canonical physical path of an entry of `item` and its locale under a separate-files
+/// rule (`None` without one), or the refusal for a path the item does not own.
+fn entry_path(item: iface.ContentItem, path: String) -> Result[(String, Option[String]), iface.Refusal] {
+    let physical = canon_path(path)?
+    let root = canon_path(item.path)?
+    let locale = entry_locale(item, root, physical)?
+    if extension(physical) != item.extension {
+        return Error(invalid("Entry extension does not match its content schema"))
+    }
+    Ok((take physical, take locale))
+}
+
+/// A folder of a collection: the root or, when subfolders are allowed, anything below it.
+fn collection_folder(item: iface.ContentItem, folder: String) -> Result[String, iface.Refusal] {
+    let root = canon_path(item.path)?
+    let path = canon_path(folder)?
+    if path == "" {
+        return Ok(take root)
+    }
+    if !within(root, path) {
+        return Error(invalid("Collection path is outside its configured root"))
+    }
+    if !item.subfolders && path != root {
+        return Error(invalid("This collection does not allow subfolders"))
+    }
+    Ok(take path)
+}
+
+fn has_gitkeep(segs: List[String]) -> bool {
+    let mut i = 0u64
+    while i < list.len(segs) {
+        if segs[i] == ".gitkeep" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn collection_of(config: iface.Config, name: String) -> Result[u64, iface.Refusal] {
+    if let Some(at) = find_content(config, name) {
+        if let Collection = config.content[at].kind {
+            return Ok(at)
+        }
+    }
+    Error(NotFound(named("Collection ", name, " was not found")))
+}
+
+fn content_of(config: iface.Config, name: String) -> Result[u64, iface.Refusal] {
+    match find_content(config, name) {
+        Some(at) => Ok(at),
+        None => Error(NotFound(named("Content schema ", name, " was not found"))),
+    }
+}
+
+fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Allowed, iface.Refusal] {
+    match verb {
+        Create => if !item.operations.create {
+            return Error(invalid(match item.kind {
+                Collection => "Creating entries is disabled for this collection",
+                File => "Creating this content is disabled",
+            }))
+        },
+        Delete => if !item.operations.delete {
+            return Error(invalid("Deleting this content is disabled"))
+        },
+        _ => {},
+    }
+    let (take physical, _) = entry_path(item, path)?
+    Ok(Allowed(path: take physical, dest: None))
+}
+
+fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Result[Allowed, iface.Refusal] {
+    let (take source, source_locale) = entry_path(item, from)?
+    let movable = match item.kind {
+        Collection => item.operations.rename,
+        File => false,
+    }
+    if !movable {
+        return Error(invalid("Renaming this content is disabled"))
+    }
+    let (take target, target_locale) = entry_path(item, to)?
+    if source_locale != target_locale {
+        return Error(invalid(
+            "Keep the current language suffix or folder when renaming a translation"))
+    }
+    if source == target {
+        return Error(invalid("The path has not changed"))
+    }
+    Ok(Allowed(path: take source, dest: Some(take target)))
+}
+
+fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Result[Allowed, iface.Refusal] {
+    if !item.operations.create {
+        return Error(invalid("Creating entries is disabled for this collection"))
+    }
+    let base = collection_folder(item, parent)?
+    if folder != "" && !item.subfolders {
+        return Error(invalid("This collection does not allow subfolders"))
+    }
+    let segs = path_segments(folder)?
+    if list.len(segs) == 0 || has_gitkeep(segs) {
+        return Error(invalid("Folder name is invalid"))
+    }
+    let made = collection_folder(item, join_two(base, string.join(segs, "/")))?
+    Ok(Allowed(path: take made, dest: None))
+}
+
+// ---- Media -----------------------------------------------------------------------------------
+fn media_of(config: iface.Config, name: String) -> Result[u64, iface.Refusal] {
+    match find_media(config, name) {
+        Some(at) => Ok(at),
+        None => Error(NotFound(named("Media ", name, " was not found"))),
+    }
+}
+
+/// A path at or below the media root; an empty request is the root.
+fn media_path(root: iface.MediaRoot, path: String) -> Result[String, iface.Refusal] {
+    let base = canon_path(root.input)?
+    let asked = canon_path(path)?
+    if asked == "" {
+        return Ok(take base)
+    }
+    if !within(base, asked) {
+        return Error(invalid("Media path is outside its configured root"))
+    }
+    Ok(take asked)
+}
+
+fn extension_allowed(root: iface.MediaRoot, path: String) -> bool {
+    let Some(allowed) = view root.extensions else {
+        return true
+    }
+    if list.len(allowed) == 0 {
+        return true
+    }
+    let ext = extension(path)
+    let mut i = 0u64
+    while i < list.len(allowed) {
+        if string.to_lower(allowed[i]) == ext {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn decide_media(root: iface.MediaRoot, verb: iface.MediaVerb, path: String) -> Result[Allowed,
+    iface.Refusal] {
+    let asked = media_path(root, path)?
+    if asked == canon_path(root.input)? {
+        return Error(invalid("Media asset path must identify a file"))
+    }
+    if !extension_allowed(root, asked) {
+        return Error(invalid(match verb {
+            Delete => "Invalid media path",
+            _ => "This file extension is not allowed",
+        }))
+    }
+    Ok(Allowed(path: take asked, dest: None))
+}
+
+fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[Allowed, iface.Refusal] {
+    let base = canon_path(root.input)?
+    let source = media_path(root, from)?
+    if source == base || !extension_allowed(root, source) {
+        return Error(invalid("Invalid media path"))
+    }
+    let target = media_path(root, to)?
+    if target == base {
+        return Error(invalid("Media filename must be a non-empty file name"))
+    }
+    if !extension_allowed(root, target) {
+        return Error(invalid("This file extension is not allowed"))
+    }
+    if target == source {
+        return Error(invalid("The filename has not changed"))
+    }
+    Ok(Allowed(path: take source, dest: Some(take target)))
+}
+
+fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) -> Result[Allowed,
+    iface.Refusal] {
+    let base = media_path(root, parent)?
+    let segs = path_segments(folder)?
+    if list.len(segs) == 0 || has_gitkeep(segs) {
+        return Error(invalid("Media folder name is invalid"))
+    }
+    let made = media_path(root, join_two(base, string.join(segs, "/")))?
+    Ok(Allowed(path: take made, dest: None))
+}
+
+// ---- The decision ----------------------------------------------------------------------------
+/// Whether a caller admitted with `source` may do `ask` under the branch's typed `Config`
+/// (`None` when the branch has no valid `.pages.yml`). Every path of the request is checked on
+/// its own: the item or root must own it by whole segments, with the configured extension,
+/// locale rule and operations.
+pub fn decide(config: Option[iface.Config], source: iface.Source, ask: Ask) -> Result[Allowed, iface.Refusal] {
+    match ask {
+        Open => return Ok(Allowed(path: string.new(), dest: None)),
+        Manage => {
+            let User = source else {
+                return Error(PermissionDenied(string.from(
+                    "Only GitHub users with repository write access can manage this repository")))
+            }
+            return Ok(Allowed(path: string.new(), dest: None))
+        },
+        _ => {},
+    }
+    let Some(cfg) = view config else {
+        return Error(NotFound(string.from("Repository configuration not found")))
+    }
+    match ask {
+        Listing(name, folder) => {
+            let at = collection_of(cfg, name)?
+            Ok(Allowed(path: collection_folder(cfg.content[at], folder)?, dest: None))
+        },
+        Entry(verb, name, path) => decide_entry(cfg.content[content_of(cfg, name)?], verb, path),
+        EntryMove(name, from, to) => decide_entry_move(cfg.content[content_of(cfg, name)?], from,
+            to),
+        Folder(name, parent, folder) => decide_folder(cfg.content[collection_of(cfg, name)?],
+            parent, folder),
+        Media(verb, name, path) => decide_media(cfg.media[media_of(cfg, name)?], verb, path),
+        MediaMove(name, from, to) => decide_media_move(cfg.media[media_of(cfg, name)?], from, to),
+        MediaFolder(name, parent, folder) => decide_media_folder(cfg.media[media_of(cfg, name)?],
+            parent, folder),
+        _ => Ok(Allowed(path: string.new(), dest: None)),
+    }
+}

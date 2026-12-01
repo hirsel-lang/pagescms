@@ -1,0 +1,492 @@
+// K3 laws (docs/DESIGN.md §6.4): the Repo access kernel run against one Store.
+//
+// removed_member_reads_nothing  catches a decision that outlives the `collaborators` row: an
+//                               admission treated as proof of membership, or a keyed retry that
+//                               puts a removed member back.
+// old_admission_is_inert        catches an `Admit` applied by arrival order instead of version.
+// policy_is_per_path            catches a decision taken per collection or by string prefix
+//                               instead of per path by whole segments, a move that checks one
+//                               end only, and a locale rule that accepts a path it cannot encode.
+type Tables = repo_kernel.AccessTables
+
+fn done[R, E](take outcome: store.Outcome[R, E]) -> R {
+    let Committed(take d) = take outcome else {
+        fail("expected a committed transaction")
+    }
+    let store.Done(value: take value, ..) = take d
+    take value
+}
+
+fn open_repo() -> (store.Db, Tables) waits {
+    let (c, _) = provide.clock(1000, 100)
+    let mut db = result.unwrap(store.memory(c, provide.random(7), store.writer_opening(Memory,
+        134217728, store.default_settings())))
+    let t = result.unwrap(store.bind_declaration(mut db, Migrate, repo_kernel.declare_access))
+    (take db, take t)
+}
+
+fn uid(text: String) -> iface.Uid {
+    iface.Uid(ulid: string.from(text))
+}
+
+fn email(text: String) -> iface.Email {
+    iface.Email(lower: string.from(text))
+}
+
+fn admission(who: String, mail: String, source: iface.Source, version: u64) -> iface.Admission {
+    iface.Admission(uid: uid(who), name: string.from(who), image: string.new(), email: email(mail),
+        email_verified: true, github_login: None, source: source, version: version,
+        good_until_ms: 900000)
+}
+
+fn admit(mut db: store.Db, t: Tables, take a: iface.Admission) -> iface.RepoReply waits {
+    let env = (store.copy_env(t), take a)
+    let (take reply, _) = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
+        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        repo_kernel.admit(mut tx, e.0, e.1)
+    })))
+    take reply
+}
+
+fn revoke(mut db: store.Db, t: Tables, who: String, version: u64) -> iface.RepoReply waits {
+    let env = (store.copy_env(t), uid(who), version)
+    done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[iface.RepoReply,
+        store.Error] {
+        repo_kernel.revoke(mut tx, e.0, e.1, e.2)
+    })))
+}
+
+fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.RepoReply waits {
+    let mut items: List[iface.CollabItem] = list.new()
+    list.push(mut items, iface.CollabItem(email: email(mail), uid: None, name: None,
+        invited_by: uid("manager"), installation_id: 1, owner_id: 2))
+    let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
+    let (take reply, _) = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
+        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        repo_kernel.collab_put(mut tx, e.0, e.1, e.2, 5000)
+    })))
+    take reply
+}
+
+fn collab_remove(mut db: store.Db, t: Tables, op: String, mail: String) waits {
+    let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), email(mail))
+    let _ = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[(
+        iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        repo_kernel.collab_remove(mut tx, e.0, e.1, e.2, 6000)
+    })))
+}
+
+type Decision = Result[(repo_kernel.Who, repo_kernel.Allowed), iface.Refusal]
+
+fn ask(mut db: store.Db, t: Tables, who: String, config: iface.Config, take what: repo_kernel.Ask)
+    -> Decision waits {
+    let held: Option[iface.Config] = Some(clone(config))
+    let env = (store.copy_env(t), uid(who), take held, take what)
+    done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[Decision,
+        store.Error] {
+        Ok(repo_kernel.authorize(tx, e.0, e.1, 2000, e.2, e.3))
+    })))
+}
+
+/// Whether the reply of an invite of one email says it was added.
+fn added_one(reply: iface.RepoReply) -> bool {
+    match reply {
+        Collab(results) => list.len(results) == 1 && match results[0].outcome {
+            Added => true,
+            Duplicate => false,
+        },
+        _ => false,
+    }
+}
+
+/// One request of every kind a member may make under `site_config`.
+fn member_asks() -> List[repo_kernel.Ask] {
+    let mut out: List[repo_kernel.Ask] = list.new()
+    list.push(mut out, Open)
+    list.push(mut out, Listing("posts", ""))
+    list.push(mut out, Entry(Look, "posts", "content/posts/a.md"))
+    list.push(mut out, Entry(Create, "posts", "content/posts/b.md"))
+    list.push(mut out, Entry(Update, "posts", "content/posts/a.md"))
+    list.push(mut out, Entry(Delete, "posts", "content/posts/a.md"))
+    list.push(mut out, Entry(History, "posts", "content/posts/a.md"))
+    list.push(mut out, EntryMove("posts", "content/posts/a.md", "content/posts/c.md"))
+    list.push(mut out, Folder("posts", "", "guides"))
+    list.push(mut out, Media(Read, "images", "static/a.png"))
+    list.push(mut out, Media(Write, "images", "static/b.png"))
+    list.push(mut out, Media(Replace, "images", "static/a.png"))
+    list.push(mut out, Media(Delete, "images", "static/a.png"))
+    list.push(mut out, MediaMove("images", "static/a.png", "static/c.png"))
+    list.push(mut out, MediaFolder("images", "", "icons"))
+    take out
+}
+
+fn expect_all(mut db: store.Db, t: Tables, who: String, config: iface.Config, granted: bool,
+    when: String) waits {
+    let asks = member_asks()
+    let mut i = 0u64
+    while i < list.len(asks) {
+        let answer = ask(mut db, t, who, config, clone(asks[i]))
+        match answer {
+            Ok(_) => if !granted {
+                fail(clone(when))
+            },
+            Error(PermissionDenied(_)) => if granted {
+                fail(clone(when))
+            },
+            Error(_) => fail(clone(when)),
+        }
+        i += 1
+    }
+}
+
+@test
+fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
+    let (take opened, t) = open_repo()
+    let mut db = take opened
+    let config = site_config()
+    let _ = admit(mut db, t, admission("manager", "boss@x.io", User, 1))
+    let first = collab_put(mut db, t, "op-1", "ann@x.io")
+    let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 2))
+    expect_all(mut db, t, "ann", config, true, "a member is refused before removal")
+
+    collab_remove(mut db, t, "op-2", "ann@x.io")
+    expect_all(mut db, t, "ann", config, false, "a removed member is still served")
+
+    // A token minted just before the removal delivers its admission after it.
+    let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 3))
+    expect_all(mut db, t, "ann", config, false, "a late admission restored a removed member")
+
+    // The Directory retries the invite op it never saw answered.
+    let again = collab_put(mut db, t, "op-1", "ann@x.io")
+    if !added_one(first) || !added_one(again) {
+        fail("a retried invite answered differently from its first run")
+    }
+    expect_all(mut db, t, "ann", config, false, "a retried invite restored a removed member")
+
+    if let Error(_) = ask(mut db, t, "manager", config, Manage) {
+        fail("removing a member refused the manager")
+    }
+
+    // Membership is the row, not a flag about the user: a new invite serves them again.
+    let _ = collab_put(mut db, t, "op-3", "ann@x.io")
+    expect_all(mut db, t, "ann", config, true, "a re-invited member is refused")
+    Ok(())
+}
+
+type Step = (bool, u64)
+
+/// `Admit` and `Revoke` at versions 1 to 3, as `(is_admit, version)`.
+fn step_at(code: u64) -> Step {
+    (code < 3, code % 3 + 1)
+}
+
+/// DESIGN §2.5: a higher version wins, and `Revoke` deletes the admission. So after any order
+/// of deliveries the user is admitted exactly when the highest version delivered was an `Admit`
+/// and no `Revoke` carried that version.
+fn admitted_after(steps: List[Step]) -> bool {
+    let mut top = 0u64
+    let mut i = 0u64
+    while i < list.len(steps) {
+        if steps[i].1 > top {
+            top = steps[i].1
+        }
+        i += 1
+    }
+    let mut admit_at_top = false
+    let mut revoke_at_top = false
+    i = 0
+    while i < list.len(steps) {
+        if steps[i].1 == top {
+            if steps[i].0 {
+                admit_at_top = true
+            } else {
+                revoke_at_top = true
+            }
+        }
+        i += 1
+    }
+    admit_at_top && !revoke_at_top
+}
+
+@test
+fn old_admission_is_inert() -> Result[(), store.Error] waits {
+    let (take opened, t) = open_repo()
+    let mut db = take opened
+    let config = site_config()
+    // Every delivery order of up to four of the six calls, each on its own user.
+    let mut n = 0u64
+    let mut length = 1u64
+    let mut span = 6u64
+    while length <= 4 {
+        let mut code = 0u64
+        while code < span {
+            let mut steps: List[Step] = list.new()
+            let mut rest = code
+            let mut k = 0u64
+            while k < length {
+                list.push(mut steps, step_at(rest % 6))
+                rest = rest / 6
+                k += 1
+            }
+            let mut who = string.from("user-")
+            string.push_u64(mut who, n)
+            n += 1
+            k = 0
+            while k < length {
+                if steps[k].0 {
+                    let _ = admit(mut db, t, admission(who, "x@x.io", User, steps[k].1))
+                } else {
+                    let _ = revoke(mut db, t, who, steps[k].1)
+                }
+                k += 1
+            }
+            let served = match ask(mut db, t, who, config, Open) {
+                Ok(_) => true,
+                Error(Unauthenticated) => false,
+                Error(_) => fail("an unadmitted user got another refusal"),
+            }
+            if served != admitted_after(steps) {
+                fail(clone(who))
+            }
+            code += 1
+        }
+        span = span * 6
+        length += 1
+    }
+    Ok(())
+}
+
+fn locales() -> List[iface.Locale] {
+    let mut out: List[iface.Locale] = list.new()
+    list.push(mut out, iface.Locale(code: string.from("en"), label: None))
+    list.push(mut out, iface.Locale(code: string.from("fr"), label: None))
+    take out
+}
+
+fn files_i18n(take rule: iface.I18nPath) -> Option[iface.ContentI18n] {
+    Some(iface.ContentI18n(scheme: Files, default: Some(string.from("en")), locales: locales(),
+        path: Some(take rule)))
+}
+
+fn folder_rule(position: iface.FolderPosition, omit: bool) -> Option[iface.ContentI18n] {
+    let after: Option[String] = match position {
+        Custom => Some(string.from("content")),
+        _ => None,
+    }
+    files_i18n(Folder(iface.I18nFolder(position: position, after: take after, default: Some(
+        if omit {
+        Omit
+    } else {
+        Explicit
+    }))))
+}
+
+fn name_rule(position: iface.AffixPosition, omit: bool) -> Option[iface.ContentI18n] {
+    files_i18n(Filename(iface.I18nFilename(position: position, separator: None, default: Some(
+        if omit {
+        Omit
+    } else {
+        Explicit
+    }))))
+}
+
+/// `posts` under `content/posts`, the single file `about` at `content/a.md` and the media root
+/// `images` under `static`.
+fn policy_config(subfolders: bool, able: bool, take i18n: Option[iface.ContentI18n],
+    take extensions: Option[List[String]]) -> Option[iface.Config] {
+    let mut items: List[iface.ContentItem] = list.new()
+    list.push(mut items, content("posts", Collection, "content/posts", "md", subfolders, able,
+        able, able, take i18n))
+    list.push(mut items, content("about", File, "content/a.md", "md", false, true, true, true,
+        None))
+    let mut roots: List[iface.MediaRoot] = list.new()
+    list.push(mut roots, media("images", "static", take extensions))
+    Some(config_of(take items, take roots))
+}
+
+fn policy_configs() -> List[Option[iface.Config]] {
+    let mut out: List[Option[iface.Config]] = list.new()
+    list.push(mut out, policy_config(true, true, None, Some(strings("png", "jpg"))))
+    list.push(mut out, policy_config(false, false, None, None))
+    list.push(mut out, policy_config(true, true, name_rule(Suffix, true), None))
+    list.push(mut out, policy_config(true, true, name_rule(Prefix, false), None))
+    list.push(mut out, policy_config(true, true, folder_rule(Root, true), None))
+    list.push(mut out, policy_config(true, true, folder_rule(Collection, false), None))
+    list.push(mut out, policy_config(true, true, folder_rule(Parent, true), None))
+    list.push(mut out, policy_config(true, true, folder_rule(Custom, false), None))
+    list.push(mut out, policy_config(false, true, folder_rule(Custom, true), None))
+    list.push(mut out, None)
+    take out
+}
+
+fn words(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut piece = string.new()
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        at = next
+        if c == ' ' {
+            list.push(mut out, take piece)
+            piece = string.new()
+        } else {
+            string.push_char(mut piece, c)
+        }
+    }
+    list.push(mut out, take piece)
+    take out
+}
+
+/// Folders around the configured roots (inside, beside, sharing a string prefix, with a locale
+/// folder at each insertion point) joined with file names of each shape, some not canonical.
+fn policy_paths() -> List[String] {
+    let dirs = words(
+        " content content/posts content/posts/guides content/posts2 content/fr/posts fr/content/posts content/posts/fr content/posts/fr/guides content/posts/guides/fr content/posts/en posts static static/img static2")
+    let names = words(
+        " a.md a.fr.md fr.a.md a.en.md en.a.md fr.md a.MD a.txt a .md a.png a.JPG .gitkeep ../a.md ./a.md /a.md")
+    let mut out: List[String] = list.new()
+    let mut d = 0u64
+    while d < list.len(dirs) {
+        let mut n = 0u64
+        while n < list.len(names) {
+            let mut path = string.from(dirs[d])
+            if dirs[d] != "" && names[n] != "" {
+                string.push(mut path, "/")
+            }
+            string.push(mut path, names[n])
+            list.push(mut out, take path)
+            n += 1
+        }
+        d += 1
+    }
+    take out
+}
+
+fn or_refused(take answer: Option[String]) -> String {
+    match take answer {
+        Some(take text) => take text,
+        None => string.from("refused"),
+    }
+}
+
+fn shown(answer: Result[repo_kernel.Allowed, iface.Refusal]) -> Option[String] {
+    match answer {
+        Ok(allowed) => {
+            let mut out = string.from(allowed.path)
+            string.push(mut out, "|")
+            if let Some(dest) = view allowed.dest {
+                string.push(mut out, dest)
+            }
+            Some(take out)
+        },
+        Error(_) => None,
+    }
+}
+
+fn agree(config: Option[iface.Config], at: u64, kind: String, a: String, b: String,
+    take what: repo_kernel.Ask) {
+    let got = shown(repo_kernel.decide(config, Installation, what))
+    let want = model(config, Installation, what)
+    if got != want {
+        let mut text = string.from("config ")
+        string.push_u64(mut text, at)
+        string.push(mut text, " ")
+        string.push(mut text, kind)
+        string.push(mut text, " [")
+        string.push(mut text, a)
+        string.push(mut text, "] [")
+        string.push(mut text, b)
+        string.push(mut text, "] kernel ")
+        string.push(mut text, or_refused(take got))
+        string.push(mut text, " model ")
+        string.push(mut text, or_refused(take want))
+        fail(take text)
+    }
+}
+
+fn expect(config: Option[iface.Config], take what: repo_kernel.Ask, want: String) {
+    let got = or_refused(shown(repo_kernel.decide(config, Installation, what)))
+    if got != want {
+        let mut text = string.from("expected ")
+        string.push(mut text, want)
+        string.push(mut text, " got ")
+        string.push(mut text, take got)
+        fail(take text)
+    }
+}
+
+@test
+fn policy_is_per_path() -> Result[(), store.Error] {
+    let configs = policy_configs()
+    let paths = policy_paths()
+    let targets = words(
+        "content/posts/b.md content/posts/b.fr.md content/posts/guides/b.md content/posts/fr/b.md content/fr/posts/b.md fr/content/posts/b.md content/posts2/b.md content/posts/b.txt content/a.md static/b.png static/img/b.JPG static2/b.png static/b static")
+    let mut c = 0u64
+    while c < list.len(configs) {
+        let config = view configs[c]
+        let mut i = 0u64
+        while i < list.len(paths) {
+            let p = view paths[i]
+            agree(config, c, "list", p, "", Listing("posts", string.from(p)))
+            agree(config, c, "look", p, "", Entry(Look, "posts", string.from(p)))
+            agree(config, c, "create", p, "", Entry(Create, "posts", string.from(p)))
+            agree(config, c, "delete", p, "", Entry(Delete, "posts", string.from(p)))
+            agree(config, c, "file", p, "", Entry(Update, "about", string.from(p)))
+            agree(config, c, "none", p, "", Entry(Look, "missing", string.from(p)))
+            agree(config, c, "folder in", p, "new", Folder("posts", string.from(p), "new"))
+            agree(config, c, "folder", "", p, Folder("posts", "", string.from(p)))
+            agree(config, c, "media", p, "", Media(Read, "images", string.from(p)))
+            agree(config, c, "media delete", p, "", Media(Delete, "images", string.from(p)))
+            agree(config, c, "media folder in", p, "new", MediaFolder("images", string.from(p),
+                "new"))
+            agree(config, c, "media folder", "", p, MediaFolder("images", "", string.from(p)))
+            let mut k = 0u64
+            while k < list.len(targets) {
+                let q = view targets[k]
+                agree(config, c, "move", p, q, EntryMove("posts", string.from(p), string.from(
+                    q)))
+                agree(config, c, "move", q, p, EntryMove("posts", string.from(q), string.from(
+                    p)))
+                agree(config, c, "media move", p, q, MediaMove("images", string.from(p),
+                    string.from(q)))
+                agree(config, c, "media move", q, p, MediaMove("images", string.from(q),
+                    string.from(p)))
+                k += 1
+            }
+            i += 1
+        }
+        c += 1
+    }
+
+    // The model's own anchors: paths the documentation spells out.
+    let plain = view configs[0]
+    expect(plain, Entry(Look, "posts", "content//posts/./x/../a.md"), "content/posts/a.md|")
+    expect(plain, Entry(Look, "posts", "content/posts2/a.md"), "refused")
+    expect(plain, Entry(Look, "posts", "content/posts/../posts2/a.md"), "refused")
+    expect(plain, EntryMove("posts", "content/posts/a.md", "content/a.md"), "refused")
+    expect(plain, Media(Write, "images", "static/a.PNG"), "static/a.PNG|")
+    expect(plain, Media(Write, "images", "static/a.svg"), "refused")
+    expect(plain, MediaMove("images", "static/a.png", "static2/a.png"), "refused")
+    let suffix = view configs[2]
+    expect(suffix, Entry(Look, "posts", "content/posts/about.md"), "content/posts/about.md|")
+    expect(suffix, Entry(Look, "posts", "content/posts/about.fr.md"),
+        "content/posts/about.fr.md|")
+    expect(suffix, Entry(Look, "posts", "content/posts/about.en.md"), "refused")
+    expect(suffix, EntryMove("posts", "content/posts/about.fr.md", "content/posts/team.md"),
+        "refused")
+    expect(view configs[4], Entry(Look, "posts", "fr/content/posts/guides/about.md"),
+        "fr/content/posts/guides/about.md|")
+    expect(view configs[5], Entry(Look, "posts", "content/posts/fr/guides/about.md"),
+        "content/posts/fr/guides/about.md|")
+    expect(view configs[5], Entry(Look, "posts", "content/posts/guides/about.md"), "refused")
+    expect(view configs[6], Entry(Look, "posts", "content/posts/guides/fr/about.md"),
+        "content/posts/guides/fr/about.md|")
+    expect(view configs[7], Entry(Look, "posts", "content/fr/posts/guides/about.md"),
+        "content/fr/posts/guides/about.md|")
+
+    // Managing is the caller's source, whatever the configuration.
+    if shown(repo_kernel.decide(plain, User, Manage)) != model(plain, User, Manage) || shown(
+        repo_kernel.decide(plain, Installation, Manage)) != None {
+        fail("only a GitHub user with push access manages the repository")
+    }
+    Ok(())
+}

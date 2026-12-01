@@ -1,0 +1,597 @@
+// Configs and the policy model of the K3 laws. The model is written from upstream's
+// documentation of paths, operations and separate-file localization, by segments, and never
+// calls the kernel.
+fn no_commit() -> iface.Commit {
+    iface.Commit(templates: iface.CommitTemplates(create: None, update: None, delete: None,
+        rename: None), allow_custom_message: None, identity: None)
+}
+
+fn no_view() -> iface.View {
+    iface.View(layout: None, folders_first: None, node: None, fields: list.new(), primary: None,
+        sort: list.new(), search: list.new(), default_search: None, default_sort: None,
+        default_order: None)
+}
+
+fn content(name: String, kind: iface.ContentKind, path: String, ext: String, subfolders: bool,
+    create: bool, rename: bool, delete: bool, take i18n: Option[iface.ContentI18n]) ->
+    iface.ContentItem {
+    iface.ContentItem(name: string.from(name), label: string.from(name), icon: None, kind: kind,
+        path: string.from(path), format: Raw, extension: string.from(ext), delimiters: None,
+        filename: None, filename_field: None, subfolders: subfolders, exclude: list.new(),
+        large: false, operations: iface.Operations(create: create, rename: rename, delete: delete),
+        listing: no_view(), fields: list.new(), list: false, i18n: take i18n, commit: no_commit(),
+        actions: list.new())
+}
+
+fn media(name: String, input: String, take extensions: Option[List[String]]) -> iface.MediaRoot {
+    iface.MediaRoot(name: string.from(name), label: string.from(name), icon: None,
+        input: string.from(input), output: string.from("/"), path: None,
+        extensions: take extensions, rename: Keep, commit: no_commit(), actions: list.new())
+}
+
+fn config_of(take items: List[iface.ContentItem], take roots: List[iface.MediaRoot]) ->
+    iface.Config {
+    iface.Config(content: take items, media: take roots, actions: list.new(),
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: no_commit()),
+        i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new()))
+}
+
+fn strings(a: String, b: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    list.push(mut out, string.from(a))
+    if b != "" {
+        list.push(mut out, string.from(b))
+    }
+    take out
+}
+
+/// A collection `posts` of Markdown files under `content/posts` and a media root `images`
+/// under `static` for PNG and JPEG files.
+fn site_config() -> iface.Config {
+    let mut items: List[iface.ContentItem] = list.new()
+    list.push(mut items, content("posts", Collection, "content/posts", "md", true, true, true,
+        true, None))
+    let mut roots: List[iface.MediaRoot] = list.new()
+    list.push(mut roots, media("images", "static", Some(strings("png", "jpg"))))
+    config_of(take items, take roots)
+}
+
+// ---- The policy model ------------------------------------------------------------------------
+// Upstream's documentation, restated by segments:
+//   * A path is canonical after dropping empty and `.` segments and applying `..`; a `..` that
+//     leaves the repository, or a control character, is rejected.
+//   * Containment compares whole path segments.
+//   * A collection owns the files strictly below its folder; a single file owns its one path.
+//   * An entry's extension is its content item's.
+//   * Separate-file localization: the docs give the path of each language for a canonical
+//     path (a filename prefix or suffix, or a folder at the root, after the collection folder,
+//     before the filename, or after a named ancestor). A path belongs to the item when it is
+//     that encoding of a canonical entry (which has the item's extension itself). With the default language omitted, a path that has a
+//     language's affix or folder at the insertion position is reserved for that language.
+//   * `operations` switch create, rename and delete; only a collection can rename.
+//   * A media root owns the files below its `input` folder with an allowed extension (any,
+//     when none is listed), compared without case.
+//   * Only a GitHub user with push access manages the repository.
+/// Canonical segments, or `None` for a path the docs reject.
+fn m_segments(path: String) -> Option[List[String]] {
+    let mut out: List[String] = list.new()
+    let mut piece = string.new()
+    let mut at = 0u64
+    let mut more = true
+    while more {
+        let mut ends = true
+        if let Some((c, next)) = string.next_scalar(path, at) {
+            at = next
+            if c < ' ' || c == '\u{7f}' {
+                return None
+            }
+            if c != '/' {
+                string.push_char(mut piece, c)
+                ends = false
+            }
+        } else {
+            more = false
+        }
+        if ends {
+            if piece == ".." {
+                if list.len(out) == 0 {
+                    return None
+                }
+                let _ = list.pop(mut out)
+            } else if piece != "" && piece != "." {
+                list.push(mut out, string.from(piece))
+            }
+            piece = string.new()
+        }
+    }
+    Some(take out)
+}
+
+fn m_same(a: List[String], b: List[String]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let mut i = 0u64
+    while i < list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether every segment of `root` is the segment of `path` at the same place.
+fn m_under(root: List[String], path: List[String]) -> bool {
+    if list.len(root) > list.len(path) {
+        return false
+    }
+    let mut i = 0u64
+    while i < list.len(root) {
+        if root[i] != path[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn m_text(segs: List[String]) -> String {
+    let mut out = string.new()
+    let mut i = 0u64
+    while i < list.len(segs) {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, segs[i])
+        i += 1
+    }
+    take out
+}
+
+/// A file name cut before its last dot, unless that dot is its first character.
+fn m_cut(name: String) -> (String, String) {
+    let mut dot: Option[u64] = None
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(name, at) {
+        if c == '.' && at > 0 {
+            dot = Some(at)
+        }
+        at = next
+    }
+    match dot {
+        Some(d) => (string.from(string.slice(name, 0, d)), string.from(string.slice(name, d,
+            string.byte_len(name)))),
+        None => (string.from(name), string.new()),
+    }
+}
+
+fn m_extension(segs: List[String]) -> String {
+    if list.len(segs) == 0 {
+        return string.new()
+    }
+    let (_, tail) = m_cut(segs[list.len(segs) - 1])
+    if tail == "" {
+        return string.new()
+    }
+    string.to_lower(string.slice(tail, 1, string.byte_len(tail)))
+}
+
+fn m_owns(item: iface.ContentItem, root: List[String], path: List[String]) -> bool {
+    match item.kind {
+        File => m_same(root, path),
+        Collection => list.len(path) > list.len(root) && m_under(root, path),
+    }
+}
+
+fn m_default(i18n: iface.ContentI18n) -> String {
+    match view i18n.default {
+        Some(code) => string.from(code),
+        None => string.from(i18n.locales[0].code),
+    }
+}
+
+fn m_omits(rule: iface.I18nPath) -> bool {
+    let chosen = match rule {
+        Filename(f) => f.default,
+        Folder(f) => f.default,
+    }
+    match chosen {
+        Some(Omit) => true,
+        _ => false,
+    }
+}
+
+fn m_insert(segs: List[String], at: u64, piece: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while i < list.len(segs) {
+        if i == at {
+            list.push(mut out, string.from(piece))
+        }
+        list.push(mut out, string.from(segs[i]))
+        i += 1
+    }
+    take out
+}
+
+/// The path that carries `locale` for a canonical path, as the docs' examples and table give
+/// it. `strict` also requires a named ancestor to be an ancestor.
+fn m_encode(rule: iface.I18nPath, root: List[String], canonical: List[String], locale: String,
+    strict: bool) -> Option[List[String]] {
+    let n = list.len(canonical)
+    if n == 0 {
+        return None
+    }
+    match rule {
+        Filename(f) => {
+            let sep = match view f.separator {
+                Some(s) => string.from(s),
+                None => string.from("."),
+            }
+            let (stem, tail) = m_cut(canonical[n - 1])
+            let mut name = string.new()
+            match f.position {
+                Prefix => {
+                    string.push(mut name, locale)
+                    string.push(mut name, sep)
+                    string.push(mut name, stem)
+                },
+                Suffix => {
+                    string.push(mut name, stem)
+                    string.push(mut name, sep)
+                    string.push(mut name, locale)
+                },
+            }
+            string.push(mut name, tail)
+            let mut out: List[String] = list.new()
+            let mut i = 0u64
+            while i + 1 < n {
+                list.push(mut out, string.from(canonical[i]))
+                i += 1
+            }
+            list.push(mut out, take name)
+            Some(take out)
+        },
+        Folder(f) => match f.position {
+            Root => Some(m_insert(canonical, 0, locale)),
+            Parent => Some(m_insert(canonical, n - 1, locale)),
+            Collection => if list.len(root) < n {
+                Some(m_insert(canonical, list.len(root), locale))
+            } else {
+                None
+            },
+            Custom => {
+                let Some(after) = view f.after else {
+                    return None
+                }
+                let Some(anchor) = m_segments(after) else {
+                    return None
+                }
+                if list.len(anchor) >= n || strict && !m_under(anchor, canonical) {
+                    return None
+                }
+                Some(m_insert(canonical, list.len(anchor), locale))
+            },
+        },
+    }
+}
+
+/// Every path one edit away from `path` that could be its canonical form: `path` without one
+/// of its folders, or with one occurrence of a locale code and separator cut from its file
+/// name. Which of them is the canonical form is decided by encoding it again.
+fn m_candidates(i18n: iface.ContentI18n, rule: iface.I18nPath, path: List[String]) -> List[List[
+    String]] {
+    let mut out: List[List[String]] = list.new()
+    let n = list.len(path)
+    let mut skip = 0u64
+    while skip + 1 < n {
+        let mut one: List[String] = list.new()
+        let mut i = 0u64
+        while i < n {
+            if i != skip {
+                list.push(mut one, string.from(path[i]))
+            }
+            i += 1
+        }
+        list.push(mut out, take one)
+        skip += 1
+    }
+    if n == 0 {
+        return take out
+    }
+    if let Filename(f) = rule {
+        let sep = match view f.separator {
+            Some(s) => string.from(s),
+            None => string.from("."),
+        }
+        let name = view path[n - 1]
+        let mut k = 0u64
+        while k < list.len(i18n.locales) {
+            let code = view i18n.locales[k].code
+            k += 1
+            let mut shapes: List[String] = list.new()
+            let mut before = string.from(code)
+            string.push(mut before, sep)
+            list.push(mut shapes, take before)
+            let mut after = string.from(sep)
+            string.push(mut after, code)
+            list.push(mut shapes, take after)
+            while let Some(take shape) = list.pop(mut shapes) {
+                let mut from = 0u64
+                while let Some(hit) = string.find(name, from, shape) {
+                    from = hit + 1
+                    let mut cut = string.from(string.slice(name, 0, hit))
+                    string.push(mut cut, string.slice(name, hit + string.byte_len(shape),
+                        string.byte_len(name)))
+                    if cut == "" {
+                        continue
+                    }
+                    let mut one: List[String] = list.new()
+                    let mut i = 0u64
+                    while i + 1 < n {
+                        list.push(mut one, string.from(path[i]))
+                        i += 1
+                    }
+                    list.push(mut one, take cut)
+                    list.push(mut out, take one)
+                }
+            }
+        }
+    }
+    take out
+}
+
+/// The locale of an entry path of a localized item, or `None` when the item does not own it.
+fn m_locale(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nPath, root: List[
+    String], path: List[String]) -> Option[String] {
+    let candidates = m_candidates(i18n, rule, path)
+    let omitted = m_omits(rule)
+    let fallback = m_default(i18n)
+    let mut reserved = false
+    let mut found: Option[String] = None
+    let mut c = 0u64
+    while c < list.len(candidates) {
+        let mut k = 0u64
+        while k < list.len(i18n.locales) {
+            let code = view i18n.locales[k].code
+            k += 1
+            if let Some(shape) = m_encode(rule, root, candidates[c], code, false) {
+                if m_same(shape, path) {
+                    reserved = true
+                }
+            }
+            if omitted && code == fallback {
+                continue
+            }
+            if !m_owns(item, root, candidates[c]) || m_extension(candidates[c]) != item.extension {
+                continue
+            }
+            if let Some(shape) = m_encode(rule, root, candidates[c], code, true) {
+                if m_same(shape, path) {
+                    found = Some(string.from(code))
+                }
+            }
+        }
+        c += 1
+    }
+    if let Some(code) = view found {
+        return Some(string.from(code))
+    }
+    if omitted && !reserved && m_owns(item, root, path) {
+        return Some(take fallback)
+    }
+    None
+}
+
+/// The canonical path and locale (`""` without separate files) of an entry path the item owns.
+fn m_entry(item: iface.ContentItem, raw: String) -> Option[(String, String)] {
+    let path = m_segments(raw)?
+    let root = m_segments(item.path)?
+    let mut locale = string.new()
+    let mut plain = true
+    if let Some(i18n) = view item.i18n {
+        if let Files = i18n.scheme {
+            if let Some(rule) = view i18n.path {
+                plain = false
+                locale = m_locale(item, i18n, rule, root, path)?
+            }
+        }
+    }
+    if plain && !m_owns(item, root, path) {
+        return None
+    }
+    if m_extension(path) != item.extension {
+        return None
+    }
+    Some((m_text(path), take locale))
+}
+
+fn m_item(config: iface.Config, name: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(config.content) {
+        if config.content[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn m_collection(config: iface.Config, name: String) -> Option[u64] {
+    let at = m_item(config, name)?
+    match config.content[at].kind {
+        Collection => Some(at),
+        File => None,
+    }
+}
+
+fn m_root(config: iface.Config, name: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(config.media) {
+        if config.media[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// A collection folder: its root (also for an empty request), or a folder below it when the
+/// collection has subfolders.
+fn m_folder(item: iface.ContentItem, raw: String) -> Option[List[String]] {
+    let root = m_segments(item.path)?
+    let path = m_segments(raw)?
+    if list.len(path) == 0 || m_same(root, path) {
+        return Some(take root)
+    }
+    if !m_under(root, path) || !item.subfolders {
+        return None
+    }
+    Some(take path)
+}
+
+/// A new folder's segments: at least one, none of them the placeholder file's name.
+fn m_new_folder(raw: String) -> Option[List[String]] {
+    let segs = m_segments(raw)?
+    if list.len(segs) == 0 {
+        return None
+    }
+    let mut i = 0u64
+    while i < list.len(segs) {
+        if segs[i] == ".gitkeep" {
+            return None
+        }
+        i += 1
+    }
+    Some(take segs)
+}
+
+fn m_append(take base: List[String], more: List[String]) -> List[String] {
+    let mut out = take base
+    let mut i = 0u64
+    while i < list.len(more) {
+        list.push(mut out, string.from(more[i]))
+        i += 1
+    }
+    take out
+}
+
+/// A path at or below a media root; an empty request is the root.
+fn m_media_path(root: iface.MediaRoot, raw: String) -> Option[(List[String], bool)] {
+    let base = m_segments(root.input)?
+    let path = m_segments(raw)?
+    if list.len(path) == 0 || m_same(base, path) {
+        return Some((take base, true))
+    }
+    if !m_under(base, path) {
+        return None
+    }
+    Some((take path, false))
+}
+
+fn m_media_file(root: iface.MediaRoot, raw: String) -> Option[String] {
+    let (path, is_root) = m_media_path(root, raw)?
+    if is_root {
+        return None
+    }
+    if let Some(allowed) = view root.extensions {
+        if list.len(allowed) > 0 {
+            let ext = m_extension(path)
+            let mut listed = false
+            let mut i = 0u64
+            while i < list.len(allowed) {
+                if string.to_lower(allowed[i]) == ext {
+                    listed = true
+                }
+                i += 1
+            }
+            if !listed {
+                return None
+            }
+        }
+    }
+    Some(m_text(path))
+}
+
+fn m_one(take path: String) -> Option[String] {
+    let mut out = take path
+    string.push(mut out, "|")
+    Some(take out)
+}
+
+fn m_two(take path: String, dest: String) -> Option[String] {
+    let mut out = take path
+    string.push(mut out, "|")
+    string.push(mut out, dest)
+    Some(take out)
+}
+
+/// The model's answer: `None` refused, else the allowed path, `|`, and a move's destination.
+fn model(config: Option[iface.Config], source: iface.Source, what: repo_kernel.Ask) -> Option[
+    String] {
+    match what {
+        Open => return m_one(string.new()),
+        Manage => return match source {
+            User => m_one(string.new()),
+            Installation => None,
+        },
+        _ => {},
+    }
+    let Some(cfg) = view config else {
+        return None
+    }
+    match what {
+        Listing(name, folder) => m_one(m_text(m_folder(cfg.content[m_collection(cfg, name)?],
+            folder)?)),
+        Entry(verb, name, path) => {
+            let item = view cfg.content[m_item(cfg, name)?]
+            let able = match verb {
+                Create => item.operations.create,
+                Delete => item.operations.delete,
+                _ => true,
+            }
+            if !able {
+                return None
+            }
+            let (take owned, _) = m_entry(item, path)?
+            m_one(take owned)
+        },
+        EntryMove(name, from, to) => {
+            let item = view cfg.content[m_collection(cfg, name)?]
+            if !item.operations.rename {
+                return None
+            }
+            let (take source_path, source_locale) = m_entry(item, from)?
+            let (target_path, target_locale) = m_entry(item, to)?
+            if source_locale != target_locale || source_path == target_path {
+                return None
+            }
+            m_two(take source_path, target_path)
+        },
+        Folder(name, parent, folder) => {
+            let item = view cfg.content[m_collection(cfg, name)?]
+            if !item.operations.create || !item.subfolders {
+                return None
+            }
+            let base = m_folder(item, parent)?
+            m_one(m_text(m_append(take base, m_new_folder(folder)?)))
+        },
+        Media(_, name, path) => m_one(m_media_file(cfg.media[m_root(cfg, name)?], path)?),
+        MediaMove(name, from, to) => {
+            let root = view cfg.media[m_root(cfg, name)?]
+            let source_path = m_media_file(root, from)?
+            let target_path = m_media_file(root, to)?
+            if source_path == target_path {
+                return None
+            }
+            m_two(take source_path, target_path)
+        },
+        MediaFolder(name, parent, folder) => {
+            let root = view cfg.media[m_root(cfg, name)?]
+            let (take base, _) = m_media_path(root, parent)?
+            m_one(m_text(m_append(take base, m_new_folder(folder)?)))
+        },
+        _ => None,
+    }
+}

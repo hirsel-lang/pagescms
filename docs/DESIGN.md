@@ -261,7 +261,9 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `identity` | cell | `repo_id` (from the seed at genesis), `facts?` (`owner_id`, `owner`, `name`, `default_branch`, `version`; absent until the first `identify`), `state` (`Live`/`Purged`) | — |
 | `directory_keys` | cell | Directory issuer, Ed25519 verification keys, version (genesis from `Seed`) | — |
 | `admissions` | `uid` | `name`, `image`, `email`, `email_verified`, `github_login?`, `source` (`User`/`Installation`), `version`, `good_until_ms` | — |
-| `collaborators` | lowercased email | `uid?`, `name?`, `invited_by`, `created_at`, `installation_id`, `owner_id` | `by_uid` |
+| `admission_floor` | `uid` | The highest `version` an `admit` or `revoke` of this user carried, so an older `admit` arriving late grants nothing; `forget` leaves the maximum | — |
+| `access_seq` | cell | Counter for `activity` ids and `Membership` notice versions | — |
+| `collaborators` | lowercased email | `uid?`, `name?`, `invited_by`, `created_at`, `installation_id`, `owner_id` | — (`forget` scans; a Repo has few members) |
 | `branches` | branch | `head_sha`, `protected?`, `sync` (`Fresh(sha)`/`Syncing(target)`/`Failed(err)`), `synced_at` | — |
 | `configs` | branch | `sha`, `version`, `config: Option[Config]`, `errors`, `checked_at`. The YAML text is not copied here: it is the `file_parts` of `.pages.yml` (area `Config`) | — |
 | `tree` | `(branch, path)` | `sha`, `size`, `kind` (`File`/`Dir`), `area` (`Content(collection)`/`File(name)`/`Media(name)`/`Config`/`Other`), `parts` (number of `file_parts` rows; 0 when the text is not held) | `by_parent (branch, parent_path, name)` |
