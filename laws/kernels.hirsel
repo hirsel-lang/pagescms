@@ -3,9 +3,10 @@
 // transaction. An input no kernel serves yet answers `Unlanded`, which every cross law
 // reports as its failure.
 //
-// Nothing is mapped yet. `kernel/directory` has no entry points (K1, K2). `kernel/repo` has
-// the access half (`admit`, `revoke`, `caller`: K4) and lacks genesis, the queue's `claim`,
-// `complete` and `release`, `ingest` and the browser calls (K3, K5). A lane that lands an
+// `kernel/directory` has no entry points (K1, K2). `kernel/repo` maps the mirror entries
+// (`Ingest`, `MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4); its access half
+// (`admit`, `revoke`, `caller`: K3) is not mapped yet, and it lacks genesis, the queue's
+// `claim`, `complete` and `release` and the browser calls (K5). A lane that lands an
 // entry replaces the matching arm here, adds its tables to `DirTables` or `RepoTables`, and
 // declares them in `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
@@ -31,19 +32,54 @@ pub fn dir_step(mut _tx: store.Tx, _t: DirTables, _now_ms: u64, input: DirIn) ->
 }
 
 pub type RepoTables: shareable + send {
-    declared: bool
+    access: repo_kernel.AccessTables,
+    mirror: repo_kernel.MirrorTables
 }
 
-pub fn repo_declare(mut _d: store.Declare) -> Result[RepoTables, store.Error] {
-    Ok(RepoTables(declared: true))
+pub fn repo_declare(mut d: store.Declare) -> Result[RepoTables, store.Error] {
+    let access = repo_kernel.declare_access(mut d)?
+    let mirror = repo_kernel.declare_mirror(mut d)?
+    Ok(RepoTables(access: access, mirror: mirror))
 }
 
-pub fn repo_step(mut _tx: store.Tx, _t: RepoTables, _now_ms: u64, input: RepoIn) -> Result[RepoOut,
+fn rm_port(take r: Result[repo_kernel.Out[iface.RepoReply], repo_kernel.Fault]) -> Result[RepoOut,
     PortError] {
-    Error(Unlanded(match input {
-        Start(_) => "kernel/repo has no start entry",
-        Entry(_) => "kernel/repo has no Directory-call entry",
-        Browser(_, _) => "kernel/repo has no browser-call entry",
-        Tick => "kernel/repo has no wake entry",
-    }))
+    match take r {
+        Ok(out) => Ok(RepoOut(reply: Some(clone(out.reply)), effects: clone(out.effects))),
+        Error(Refused(take why)) => Error(Refused(take why)),
+        Error(Store(take e)) => Error(Store(take e)),
+    }
+}
+
+/// The mirror half of the Directory-only entries (K4). `Ingest` hands a workflow run to the
+/// actions half, which has not landed: the sim drops it.
+fn rm_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) -> Result[RepoOut,
+    PortError] {
+    match call {
+        Ingest(delivery, event) => match repo_kernel.ingest(mut tx, t.mirror, t.access, delivery,
+            clone(event)) {
+            Ok(done) => Ok(RepoOut(reply: Some(clone(done.reply)), effects: clone(done.effects))),
+            Error(Refused(take why)) => Error(Refused(take why)),
+            Error(Store(take e)) => Error(Store(take e)),
+        },
+        MirrorApply(batch) => rm_port(repo_kernel.mirror_apply(mut tx, t.mirror, clone(batch),
+            repo_kernel.json_fields)),
+        MirrorSeal(branch, target) => rm_port(repo_kernel.mirror_seal(mut tx, t.mirror, now_ms,
+            branch, clone(target), repo_kernel.json_fields)),
+        BranchesPut(heads, version) => rm_port(repo_kernel.branches_put(mut tx, t.mirror, clone(
+            heads), version)),
+        ConfigPut(put) => rm_port(repo_kernel.config_put(mut tx, t.mirror, now_ms, clone(put),
+            repo_kernel.json_fields)),
+        _ => Error(Unlanded("kernel/repo has no entry for this Directory call")),
+    }
+}
+
+pub fn repo_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: RepoIn) -> Result[RepoOut,
+    PortError] {
+    match input {
+        Start(_) => Error(Unlanded("kernel/repo has no start entry")),
+        Entry(call) => rm_entry(mut tx, t, now_ms, call),
+        Browser(_, _) => Error(Unlanded("kernel/repo has no browser-call entry")),
+        Tick => Error(Unlanded("kernel/repo has no wake entry")),
+    }
 }

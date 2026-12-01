@@ -1,0 +1,1263 @@
+// The mirror of one repository (docs/DESIGN.md §2.5, D8): `branches`, `configs`, `tree`,
+// `file_parts`, `entries`, `dir_meta` and the staging tables of a sync. Lane K4.
+//
+// A sync is `MirrorApply` batches in `Stage` mode followed by one `MirrorSeal`: staged rows
+// are invisible until the seal, which makes them the branch's tree in one commit. A `Patch`
+// batch replaces the live rows of the paths it names at once.
+//
+// Areas, and with them which text the mirror holds and which files are entries, follow the
+// branch's typed `Config`. A branch with no typed config holds only the text of `.pages.yml`.
+//
+// Entry fields come from `extract`, a function every deriving transition takes: `index/` (K6)
+// is its end state and `json_fields` in `extract_json.hirsel` stands in until K6 lands.
+/// A refusal that crosses the wire, or the Store's own error.
+pub type Fault = Refused(iface.Refusal) | Store(store.Error)
+
+/// What a transition with a wire reply returns: the reply and the effects of the same commit.
+pub type Out[R] {
+    reply: R,
+    effects: List[iface.RepoEffect]
+}
+
+pkg fn st[T](take r: Result[T, store.Error]) -> Result[T, Fault] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+/// A path longer than this is not mirrored (§2.10): it bounds a row of every paged view.
+pub const PATH_MAX: u64 = 1024
+
+/// Bytes of the `parse_error` an `entries` row keeps.
+pub const PARSE_ERROR_MAX: u64 = 200
+
+/// Bytes of text the configured default sort compares (`entry_order`).
+pub const SORT_TEXT_MAX: u64 = 128
+
+pub fn config_path() -> String {
+    ".pages.yml"
+}
+
+/// `stage[branch]`: the sync being staged. `next_seq` is the next batch's `seq`.
+pub type StageRow: codec + send {
+    target: iface.Sha,
+    next_seq: u32
+}
+
+/// `stage_tree[(branch, path)]`. `got` of `of` text parts are in `stage_parts`.
+pub type StageNode: codec + send {
+    sha: iface.Sha,
+    size: u64,
+    kind: iface.NodeKind,
+    got: u32,
+    of: u32
+}
+
+/// `entry_order` is the `by_sort` of §2.5: one row per `entries` row, keyed `(branch,
+/// collection, parent_path, sort_key, path)` for the collection's default sort. It is a table
+/// the kernel keeps, not a Store index, because an index extractor sees one row and the sort
+/// field is named by the config. `dir_meta` is keyed `(branch, area_key, parent_path)`.
+pub type MirrorTables: shareable + send {
+    branches: store.Table[String, iface.BranchRow],
+    branches_version: store.Cell[u64],
+    configs: store.Table[String, iface.ConfigRow],
+    tree: store.Table[(String, String), iface.TreeRow],
+    by_parent: store.Index[(String, String, String), (String, String), iface.TreeRow, ()],
+    file_parts: store.Table[(String, String, u32), Bytes],
+    entries: store.Table[(String, String, String), iface.EntryRow],
+    entry_order: store.Table[(String, String, String, Bytes, String), u8],
+    dir_meta: store.Table[(String, String, String), iface.DirMetaRow],
+    stage: store.Table[String, StageRow],
+    stage_tree: store.Table[(String, String), StageNode],
+    stage_parts: store.Table[(String, String, u32), Bytes]
+}
+
+pub fn parent_of(path: String) -> String {
+    match std.string.rsplit_once(path, "/") {
+        Some((dir, _)) => string.from(dir),
+        None => string.new(),
+    }
+}
+
+pub fn name_of(path: String) -> String {
+    match std.string.rsplit_once(path, "/") {
+        Some((_, leaf)) => string.from(leaf),
+        None => string.from(path),
+    }
+}
+
+fn parent_key(k: (String, String), _v: iface.TreeRow) -> Result[List[(String, String, String)],
+    Capacity] {
+    let mut out: List[(String, String, String)] = list.new()
+    list.push(mut out, (string.from(k.0), parent_of(k.1), name_of(k.1)))
+    Ok(take out)
+}
+
+pub fn declare_mirror(mut d: store.Declare) -> Result[MirrorTables, store.Error] {
+    let pair = (std.codec.key_of() : std.codec.Key[(String, String)])
+    let branches_decl = store.declare_table(mut d, "branches", std.codec.key_string(), (
+        std.codec.of() : std.codec.Codec[iface.BranchRow]))?
+    let branches = store.finish(mut d, take branches_decl)?
+    let branches_version = store.declare_cell(mut d, "branches_version", std.codec.of_u64())?
+    let configs_decl = store.declare_table(mut d, "configs", std.codec.key_string(), (
+        std.codec.of() : std.codec.Codec[iface.ConfigRow]))?
+    let configs = store.finish(mut d, take configs_decl)?
+    let mut tree_decl = store.declare_table(mut d, "tree", take pair, (std.codec.of() :
+        std.codec.Codec[iface.TreeRow]))?
+    let by_parent = store.index(mut d, mut tree_decl, "by_parent", Many, code.describe(
+        parent_key), (std.codec.key_of() : std.codec.Key[(String, String, String)]))?
+    let tree = store.finish(mut d, take tree_decl)?
+    let parts_decl = store.declare_table(mut d, "file_parts", (std.codec.key_of() :
+        std.codec.Key[(String, String, u32)]), std.codec.of_bytes())?
+    let file_parts = store.finish(mut d, take parts_decl)?
+    let entries_decl = store.declare_table(mut d, "entries", (std.codec.key_of() :
+        std.codec.Key[(String, String, String)]), (std.codec.of() : std.codec.Codec[
+        iface.EntryRow]))?
+    let entries = store.finish(mut d, take entries_decl)?
+    let order_decl = store.declare_table(mut d, "entry_order", (std.codec.key_of() :
+        std.codec.Key[(String, String, String, Bytes, String)]), std.codec.of_u8())?
+    let entry_order = store.finish(mut d, take order_decl)?
+    let meta_decl = store.declare_table(mut d, "dir_meta", (std.codec.key_of() : std.codec.Key[(
+        String, String, String)]), (std.codec.of() : std.codec.Codec[iface.DirMetaRow]))?
+    let dir_meta = store.finish(mut d, take meta_decl)?
+    let stage_decl = store.declare_table(mut d, "stage", std.codec.key_string(), (
+        std.codec.of() : std.codec.Codec[StageRow]))?
+    let stage = store.finish(mut d, take stage_decl)?
+    let stage_tree_decl = store.declare_table(mut d, "stage_tree", (std.codec.key_of() :
+        std.codec.Key[(String, String)]), (std.codec.of() : std.codec.Codec[StageNode]))?
+    let stage_tree = store.finish(mut d, take stage_tree_decl)?
+    let stage_parts_decl = store.declare_table(mut d, "stage_parts", (std.codec.key_of() :
+        std.codec.Key[(String, String, u32)]), std.codec.of_bytes())?
+    let stage_parts = store.finish(mut d, take stage_parts_decl)?
+    Ok(MirrorTables(branches: take branches, branches_version: take
+        branches_version, configs: take configs, tree: take tree, by_parent: take by_parent,
+        file_parts: take file_parts, entries: take entries, entry_order: take entry_order,
+        dir_meta: take dir_meta, stage: take stage, stage_tree: take stage_tree, stage_parts: take
+        stage_parts))
+}
+
+// ---- Areas -------------------------------------------------------------------------------------
+/// Whether `path` is `root` or below it. The repository root is `""`.
+pub fn is_under(path: String, root: String) -> bool {
+    if string.byte_len(root) == 0 || path == root {
+        return true
+    }
+    string.byte_len(path) > string.byte_len(root) && std.string.starts_with(path, root) && string.as_bytes(
+        path)[string.byte_len(root)] == 47u8
+}
+
+fn listed(names: List[String], name: String) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a segment of `path` below `root` is `.gitkeep` or one of `exclude`.
+fn hidden_below(path: String, root: String, exclude: List[String]) -> bool {
+    let from: u64 = if string.byte_len(root) == 0 {
+        0
+    } else {
+        string.byte_len(root) + 1
+    }
+    let raw = string.as_bytes(path)
+    let mut at = from
+    let mut i = from
+    while i <= list.len(raw) {
+        if i == list.len(raw) || raw[i] == 47u8 {
+            let segment = string.slice(path, at, i)
+            if segment == ".gitkeep" || listed(exclude, segment) {
+                return true
+            }
+            at = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the file at `path` is an entry of the collection `item`: below its folder (directly
+/// when `subfolders` is off), with its extension, and not excluded by name.
+pub fn in_collection(item: iface.ContentItem, path: String) -> bool {
+    match item.kind {
+        File => {
+            return false
+        },
+        Collection => {},
+    }
+    if path == item.path || !is_under(path, item.path) {
+        return false
+    }
+    if !item.subfolders && parent_of(path) != item.path {
+        return false
+    }
+    if string.byte_len(item.extension) > 0 {
+        let mut suffix = string.from(".")
+        string.push(mut suffix, item.extension)
+        if !std.string.ends_with(path, suffix) {
+            return false
+        }
+    }
+    !hidden_below(path, item.path, item.exclude)
+}
+
+pub fn text_area(a: iface.Area) -> bool {
+    match a {
+        Content(_) => true,
+        File(_) => true,
+        Config => true,
+        Media(_) => false,
+        Other => false,
+    }
+}
+
+pub fn area_key(a: iface.Area) -> String {
+    match a {
+        Content(n) => "c:\(n)",
+        File(n) => "f:\(n)",
+        Media(n) => "m:\(n)",
+        Config => "config",
+        Other => "other",
+    }
+}
+
+fn is_file(kind: iface.NodeKind) -> bool {
+    match kind {
+        File => true,
+        Dir => false,
+    }
+}
+
+/// The area of a path under `cfg`: `.pages.yml`, then the first content item that has it, then
+/// the first media root. A file may be an entry of more collections than the one named here.
+pub fn area_of(cfg: Option[iface.Config], path: String, kind: iface.NodeKind) -> iface.Area {
+    let file = is_file(kind)
+    if file && path == config_path() {
+        return Config
+    }
+    if let Some(c) = cfg {
+        for item in c.content {
+            let hit = match item.kind {
+                File => file && path == item.path,
+                Collection => if file {
+                    in_collection(item, path)
+                } else {
+                    path == item.path || (item.subfolders && is_under(path, item.path) &&
+                        !hidden_below(path, item.path, item.exclude))
+                },
+            }
+            if hit {
+                return match item.kind {
+                    File => File(string.from(item.name)),
+                    Collection => Content(string.from(item.name)),
+                }
+            }
+        }
+        for m in c.media {
+            if is_under(path, m.input) {
+                return Media(string.from(m.name))
+            }
+        }
+    }
+    Other
+}
+
+pkg fn load_config(tx: store.Tx, t: MirrorTables, branch: String) -> Result[Option[iface.Config],
+    Fault] {
+    match st(store.fetch(tx, t.configs, string.from(branch)))? {
+        Some(take row) => {
+            let mut r = take row
+            Ok(replace(mut r.config, None))
+        },
+        None => Ok(None),
+    }
+}
+
+// ---- Entry fields ------------------------------------------------------------------------------
+fn add_name(mut out: List[String], name: String) {
+    if string.byte_len(name) > 0 && !listed(out, name) {
+        list.push(mut out, string.from(name))
+    }
+}
+
+/// The fields an `entries` row keeps for a collection: its columns, then `primary`, the search
+/// and sort fields and the default sort. With no `listing.fields` the columns are the
+/// collection's own fields that are not objects or blocks.
+pub fn kept_names(item: iface.ContentItem) -> List[String] {
+    let mut out: List[String] = list.new()
+    if list.len(item.listing.fields) > 0 {
+        for n in item.listing.fields {
+            add_name(mut out, n)
+        }
+    } else {
+        for f in item.fields {
+            let scalar = match f.kind {
+                Object => false,
+                Block => false,
+                _ => true,
+            }
+            if scalar {
+                add_name(mut out, f.name)
+            }
+        }
+    }
+    if let Some(p) = item.listing.primary {
+        add_name(mut out, p)
+    }
+    for n in item.listing.search {
+        add_name(mut out, n)
+    }
+    for n in item.listing.sort {
+        add_name(mut out, n)
+    }
+    if let Some(s) = item.listing.default_sort {
+        add_name(mut out, s)
+    }
+    take out
+}
+
+/// The title of an entry whose text is `text`: its `primary` field, or `title` when the view
+/// names none, read through the extraction seam. For a view that lists text the mirror does
+/// not hold as an `entries` row, such as a draft.
+pub fn entry_title(item: iface.ContentItem, text: Bytes, extract: fn(iface.ContentItem, List[
+    String], Bytes) -> Result[List[iface.FieldCell], String]) -> Option[String] {
+    let name: String = match item.listing.primary {
+        Some(p) => string.from(p),
+        None => "title",
+    }
+    let mut names: List[String] = list.new()
+    list.push(mut names, string.from(name))
+    match extract(item, names, text) {
+        Ok(cells) => {
+            for c in cells {
+                if let Text(s) = c.value {
+                    return Some(string.from(s))
+                }
+            }
+            None
+        },
+        Error(_) => None,
+    }
+}
+
+/// The field a listing is sorted by when the view names none.
+pub fn default_sort(item: iface.ContentItem) -> String {
+    if let Some(s) = item.listing.default_sort {
+        return string.from(s)
+    }
+    if list.len(item.listing.sort) > 0 {
+        return string.from(item.listing.sort[0])
+    }
+    if let Some(p) = item.listing.primary {
+        return string.from(p)
+    }
+    "name"
+}
+
+/// The value of field `name` of an entry: the stored cell, else the file name for `name` and
+/// the path for `path`.
+pub fn field_value(path: String, fields: List[iface.FieldCell], name: String) -> Option[
+    iface.Value] {
+    for c in fields {
+        if c.name == name {
+            let v: iface.Value = clone(c.value)
+            return Some(take v)
+        }
+    }
+    if name == "name" {
+        return Some(Text(name_of(path)))
+    }
+    if name == "path" {
+        return Some(Text(string.from(path)))
+    }
+    None
+}
+
+fn push_be64(mut out: Bytes, x: u64) {
+    let mut shift: u64 = 64
+    while shift > 0 {
+        shift -= 8
+        list.push(mut out, int.narrow((x >> shift) & 255))
+    }
+}
+
+fn number_key(x: f64) -> Bytes {
+    let bits = float.to_bits64(x)
+    let ordered: u64 = if bits >> 63 == 0 {
+        bits | 9223372036854775808
+    } else {
+        bits ^ 18446744073709551615
+    }
+    let mut out: Bytes = list.new()
+    list.push(mut out, 32u8)
+    push_be64(mut out, ordered)
+    take out
+}
+
+/// The order of a listing as bytes. A missing or null value is `[0]`. Then booleans, then
+/// numbers compared as `f64`, then text compared by its first `SORT_TEXT_MAX` bytes with ASCII
+/// letters lowercased. A list sorts as its first element.
+pub fn sort_key(v: Option[iface.Value]) -> Bytes {
+    let mut out: Bytes = list.new()
+    match v {
+        None => list.push(mut out, 0u8),
+        Some(value) => match value {
+            Null => list.push(mut out, 0u8),
+            Bool(b) => {
+                list.push(mut out, 16u8)
+                list.push(mut out, if b {
+                    1u8
+                } else {
+                    0u8
+                })
+            },
+            Int(i) => {
+                return number_key(float.from_int(i))
+            },
+            Float(f) => {
+                return number_key(f)
+            },
+            Text(s) => {
+                list.push(mut out, 48u8)
+                let raw = string.as_bytes(s)
+                let mut i: u64 = 0
+                while i < list.len(raw) && i < SORT_TEXT_MAX {
+                    list.push(mut out, std.int.to_ascii_lower(raw[i]))
+                    i += 1
+                }
+            },
+            Many(xs) => {
+                if list.len(xs) == 0 {
+                    list.push(mut out, 0u8)
+                } else {
+                    let first: iface.Value = clone(xs[0])
+                    return sort_key(Some(take first))
+                }
+            },
+        },
+    }
+    take out
+}
+
+fn encoded_len(cells: List[iface.FieldCell]) -> u64 {
+    let mut out: Bytes = list.new()
+    match std.codec.encode((std.codec.of() : std.codec.Codec[List[iface.FieldCell]]), cells, mut
+        out) {
+        Ok(_) => list.len(out),
+        Error(_) => iface.ENTRY_FIELDS_MAX + 1,
+    }
+}
+
+/// Keeps the leading cells whose encoding fits `ENTRY_FIELDS_MAX`. The first cell that does not
+/// fit is kept shortened when it is text, and every later cell is dropped.
+pub fn clamp_fields(take cells: List[iface.FieldCell]) -> List[iface.FieldCell] {
+    if encoded_len(cells) <= iface.ENTRY_FIELDS_MAX {
+        return take cells
+    }
+    let mut kept: List[iface.FieldCell] = list.new()
+    for c in cells {
+        let whole: iface.FieldCell = clone(c)
+        list.push(mut kept, take whole)
+        let size = encoded_len(kept)
+        if size <= iface.ENTRY_FIELDS_MAX {
+            continue
+        }
+        let _ = list.pop(mut kept)
+        if let Text(s) = c.value {
+            let over = size - iface.ENTRY_FIELDS_MAX
+            if string.byte_len(s) > over {
+                let raw = string.as_bytes(s)
+                let mut cut = string.byte_len(s) - over
+                while cut > 0 && (raw[cut] & 192) == 128 {
+                    cut -= 1
+                }
+                if cut > 0 {
+                    list.push(mut kept, iface.FieldCell(name: string.from(c.name), value: Text(
+                        string.from(string.slice(s, 0, cut)))))
+                }
+            }
+        }
+        break
+    }
+    take kept
+}
+
+fn clip(s: String, max: u64) -> String {
+    if string.byte_len(s) <= max {
+        return string.from(s)
+    }
+    let raw = string.as_bytes(s)
+    let mut cut = max
+    while cut > 0 && (raw[cut] & 192) == 128 {
+        cut -= 1
+    }
+    string.from(string.slice(s, 0, cut))
+}
+
+// ---- Rows --------------------------------------------------------------------------------------
+pub fn read_parts(tx: store.Tx, t: MirrorTables, branch: String, path: String, parts: u32) ->
+    Result[List[Bytes], Fault] {
+    let mut out: List[Bytes] = list.new()
+    for n in 0u32 .. parts {
+        match st(store.fetch(tx, t.file_parts, (string.from(branch), string.from(path), n)))? {
+            Some(take part) => list.push(mut out, take part),
+            None => list.push(mut out, list.new()),
+        }
+    }
+    Ok(take out)
+}
+
+fn read_text(tx: store.Tx, t: MirrorTables, branch: String, path: String, parts: u32) -> Result[
+    Bytes, Fault] {
+    let mut out: Bytes = list.new()
+    for part in read_parts(tx, t, branch, path, parts)? {
+        list.append(mut out, part)
+    }
+    Ok(take out)
+}
+
+fn drop_parts(mut tx: store.Tx, t: MirrorTables, branch: String, path: String, from: u32, to: u32)
+    -> Result[(), Fault] {
+    for n in from .. to {
+        let _ = st(store.delete(mut tx, t.file_parts, (string.from(branch), string.from(path),
+            n)))?
+    }
+    Ok(())
+}
+
+fn order_key(item: iface.ContentItem, branch: String, path: String, row: iface.EntryRow) -> (
+    String, String, String, Bytes, String) {
+    let by = default_sort(item)
+    (string.from(branch), string.from(item.name), parent_of(path), sort_key(field_value(path,
+        row.fields, by)), string.from(path))
+}
+
+fn drop_entry(mut tx: store.Tx, t: MirrorTables, item: iface.ContentItem, branch: String,
+    path: String) -> Result[(), Fault] {
+    let key = (string.from(branch), string.from(item.name), string.from(path))
+    if let Some(old) = st(store.fetch(tx, t.entries, key))? {
+        let _ = st(store.delete(mut tx, t.entry_order, order_key(item, branch, path, old)))?
+        let _ = st(store.delete(mut tx, t.entries, key))?
+    }
+    Ok(())
+}
+
+/// Writes the `entries` row of `path` in every collection that has it and removes it from the
+/// others. The fields are empty while the text is not held.
+fn derive(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    path: String, row: iface.TreeRow, extract: fn(iface.ContentItem, List[String], Bytes) ->
+    Result[List[iface.FieldCell], String]) -> Result[(), Fault] {
+    let c = match cfg {
+        Some(c) => c,
+        None => {
+            return Ok(())
+        },
+    }
+    let held = row.parts > 0 || row.size == 0
+    let mut text: Bytes = list.new()
+    let mut loaded = false
+    for item in c.content {
+        if !is_file(row.kind) || !in_collection(item, path) {
+            drop_entry(mut tx, t, item, branch, path)?
+            continue
+        }
+        let mut fields: List[iface.FieldCell] = list.new()
+        let mut parse_error: Option[String] = None
+        if held {
+            if !loaded {
+                text = read_text(tx, t, branch, path, row.parts)?
+                loaded = true
+            }
+            match extract(item, kept_names(item), text) {
+                Ok(take cells) => {
+                    fields = clamp_fields(take cells)
+                },
+                Error(why) => {
+                    parse_error = Some(clip(why, PARSE_ERROR_MAX))
+                },
+            }
+        }
+        drop_entry(mut tx, t, item, branch, path)?
+        let entry = iface.EntryRow(sha: iface.Sha(hex: string.from(row.sha.hex)), fields: take
+            fields, parse_error: take parse_error, commit_ms: None)
+        st(store.put(mut tx, t.entry_order, order_key(item, branch, path, entry), 0u8))?
+        st(store.put(mut tx, t.entries, (string.from(branch), string.from(item.name),
+            string.from(path)), take entry))?
+    }
+    Ok(())
+}
+
+fn drop_entries(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    path: String) -> Result[(), Fault] {
+    if let Some(c) = cfg {
+        for item in c.content {
+            drop_entry(mut tx, t, item, branch, path)?
+        }
+    }
+    Ok(())
+}
+
+/// Removes a path from the live mirror: its tree row, text and entries.
+pub fn remove_path(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    path: String) -> Result[(), Fault] {
+    let key = (string.from(branch), string.from(path))
+    if let Some(old) = st(store.fetch(tx, t.tree, key))? {
+        drop_parts(mut tx, t, branch, path, 0, old.parts)?
+        let _ = st(store.delete(mut tx, t.tree, key))?
+    }
+    drop_entries(mut tx, t, cfg, branch, path)
+}
+
+fn same_sha(a: iface.Sha, b: iface.Sha) -> bool {
+    a.hex == b.hex
+}
+
+fn sha_of(s: iface.Sha) -> iface.Sha {
+    iface.Sha(hex: string.from(s.hex))
+}
+
+fn part_count(size: u64) -> u32 {
+    int.narrow((size + iface.PART_MAX - 1) / iface.PART_MAX)
+}
+
+/// Whether the mirror wants the text of a node it was just told about.
+fn wanted(tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    node: iface.TreeNode) -> Result[bool, Fault] {
+    if !is_file(node.kind) || node.size == 0 || node.size > iface.FILE_MAX {
+        return Ok(false)
+    }
+    if !text_area(area_of(cfg, node.path, node.kind)) {
+        return Ok(false)
+    }
+    match st(store.fetch(tx, t.tree, (string.from(branch), string.from(node.path))))? {
+        Some(live) => Ok(!(same_sha(live.sha, node.sha) && live.parts > 0)),
+        None => Ok(true),
+    }
+}
+
+fn part_ok(part: iface.TextPart, size: u64) -> bool {
+    part.of == part_count(size) && part.n < part.of && list.len(part.data) <= iface.PART_MAX
+        && list.len(part.data) > 0
+}
+
+// ---- Roots and `dir_meta` ----------------------------------------------------------------------
+fn put_meta(mut tx: store.Tx, t: MirrorTables, branch: String, area: iface.Area, parent: String,
+    take commit: Option[iface.Sha], now_ms: u64, take status: iface.DirStatus) -> Result[(), Fault] {
+    st(store.put(mut tx, t.dir_meta, (string.from(branch), area_key(area), string.from(parent)),
+        iface.DirMetaRow(commit_sha: take commit, refreshed_ms: now_ms, status: take status,
+        error: None)))
+}
+
+fn meta_keys(tx: store.Tx, t: MirrorTables, branch: String) -> Result[List[(String, String,
+    String)], Fault] {
+    let mut keys: List[(String, String, String)] = list.new()
+    let mut rows = store.range_prefix(tx, t.dir_meta, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut keys, take k)
+    }
+    Ok(take keys)
+}
+
+/// One `dir_meta` row per root the config names: each collection's folder, each single file's
+/// folder, each media root, and the repository root for `.pages.yml`.
+fn write_meta(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    commit: iface.Sha, now_ms: u64, status: iface.DirStatus) -> Result[(), Fault] {
+    for k in meta_keys(tx, t, branch)? {
+        let _ = st(store.delete(mut tx, t.dir_meta, k))?
+    }
+    put_meta(mut tx, t, branch, Config, "", Some(sha_of(commit)), now_ms, clone(status))?
+    if let Some(c) = cfg {
+        for item in c.content {
+            match item.kind {
+                Collection => put_meta(mut tx, t, branch, Content(string.from(item.name)),
+                    item.path, Some(sha_of(commit)), now_ms, clone(status))?,
+                File => put_meta(mut tx, t, branch, File(string.from(item.name)), parent_of(
+                    item.path), Some(sha_of(commit)), now_ms, clone(status))?,
+            }
+        }
+        for m in c.media {
+            put_meta(mut tx, t, branch, Media(string.from(m.name)), m.input, Some(sha_of(commit)),
+                now_ms, clone(status))?
+        }
+    }
+    Ok(())
+}
+
+fn mark_meta(mut tx: store.Tx, t: MirrorTables, branch: String, status: iface.DirStatus,
+    error: Option[String]) -> Result[(), Fault] {
+    for k in meta_keys(tx, t, branch)? {
+        if let Some(take row) = st(store.fetch(tx, t.dir_meta, k))? {
+            let mut next = take row
+            next.status = clone(status)
+            next.error = clone(error)
+            st(store.put(mut tx, t.dir_meta, k, take next))?
+        }
+    }
+    Ok(())
+}
+
+// ---- Whole-branch walks ------------------------------------------------------------------------
+fn tree_paths(tx: store.Tx, t: MirrorTables, branch: String) -> Result[List[String], Fault] {
+    let mut out: List[String] = list.new()
+    let mut rows = store.range_prefix(tx, t.tree, string.from(branch), std.codec.key_string())
+        ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut rows))? {
+        let mut key = take k
+        list.push(mut out, replace(mut key.1, string.new()))
+    }
+    Ok(take out)
+}
+
+fn wipe_entries(mut tx: store.Tx, t: MirrorTables, branch: String) -> Result[(), Fault] {
+    let mut keys: List[(String, String, String)] = list.new()
+    { let mut rows = store.range_prefix(tx, t.entries, string.from(branch), std.codec.key_string())
+        ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut keys, take k)
+    } }
+    for k in keys {
+        let _ = st(store.delete(mut tx, t.entries, k))?
+    }
+    let mut order: List[(String, String, String, Bytes, String)] = list.new()
+    { let mut sorted = store.range_prefix(tx, t.entry_order, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut sorted))? {
+        list.push(mut order, take k)
+    } }
+    for k in order {
+        let _ = st(store.delete(mut tx, t.entry_order, k))?
+    }
+    Ok(())
+}
+
+fn wipe_stage(mut tx: store.Tx, t: MirrorTables, branch: String) -> Result[(), Fault] {
+    let _ = st(store.delete(mut tx, t.stage, string.from(branch)))?
+    let mut nodes: List[(String, String)] = list.new()
+    { let mut rows = store.range_prefix(tx, t.stage_tree, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut rows))? {
+        list.push(mut nodes, take k)
+    } }
+    for k in nodes {
+        let _ = st(store.delete(mut tx, t.stage_tree, k))?
+    }
+    let mut parts: List[(String, String, u32)] = list.new()
+    { let mut texts = store.range_prefix(tx, t.stage_parts, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, _)) = st(store.next_in(tx, mut texts))? {
+        list.push(mut parts, take k)
+    } }
+    for k in parts {
+        let _ = st(store.delete(mut tx, t.stage_parts, k))?
+    }
+    Ok(())
+}
+
+/// Gives every tree row of the branch its area under `cfg`, drops the text of rows that left
+/// the text areas, and derives every entry again. Answers whether a text-area file now lacks
+/// its text.
+fn reclassify(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell],
+    String]) -> Result[bool, Fault] {
+    wipe_entries(mut tx, t, branch)?
+    let mut lacking = false
+    for path in tree_paths(tx, t, branch)? {
+        let key = (string.from(branch), string.from(path))
+        let mut row = match st(store.fetch(tx, t.tree, key))? {
+            Some(take r) => take r,
+            None => continue,
+        }
+        row.area = area_of(cfg, path, row.kind)
+        if text_area(row.area) {
+            if is_file(row.kind) && row.parts == 0 && row.size > 0 && row.size <=
+                iface.FILE_MAX {
+                lacking = true
+            }
+        } else if row.parts > 0 {
+            drop_parts(mut tx, t, branch, path, 0, row.parts)?
+            row.parts = 0
+        }
+        derive(mut tx, t, cfg, branch, path, row, extract)?
+        st(store.put(mut tx, t.tree, key, take row))?
+    }
+    Ok(lacking)
+}
+
+// ---- Transitions -------------------------------------------------------------------------------
+fn refuse[T](why: iface.Refusal) -> Result[T, Fault] {
+    let r: iface.Refusal = clone(why)
+    Error(Refused(take r))
+}
+
+fn done(take effects: List[iface.RepoEffect]) -> Out[iface.RepoReply] {
+    Out(reply: Done, effects: take effects)
+}
+
+fn replay(take reply: iface.RepoReply) -> Out[iface.RepoReply] {
+    Out(reply: take reply, effects: list.new())
+}
+
+fn stage_node(mut tx: store.Tx, t: MirrorTables, branch: String, node: iface.TreeNode) -> Result[
+    (), Fault] {
+    let key = (string.from(branch), string.from(node.path))
+    if let Some(old) = st(store.fetch(tx, t.stage_tree, key))? {
+        if same_sha(old.sha, node.sha) {
+            return Ok(())
+        }
+        for n in 0u32 .. old.of {
+            let _ = st(store.delete(mut tx, t.stage_parts, (string.from(branch), string.from(
+                node.path), n)))?
+        }
+    }
+    st(store.put(mut tx, t.stage_tree, key, StageNode(sha: sha_of(node.sha), size: node.size,
+        kind: clone(node.kind), got: 0, of: 0)))
+}
+
+fn stage_text(mut tx: store.Tx, t: MirrorTables, branch: String, part: iface.TextPart) -> Result[
+    (), Fault] {
+    let key = (string.from(branch), string.from(part.path))
+    let mut node = match st(store.fetch(tx, t.stage_tree, key))? {
+        Some(take n) => take n,
+        None => {
+            return Ok(())
+        },
+    }
+    if !same_sha(node.sha, part.sha) || !part_ok(part, node.size) {
+        return Ok(())
+    }
+    let at = (string.from(branch), string.from(part.path), part.n)
+    if let Some(_) = st(store.fetch(tx, t.stage_parts, at))? {
+        return Ok(())
+    }
+    let data: Bytes = clone(part.data)
+    st(store.put(mut tx, t.stage_parts, at, take data))?
+    node.got += 1
+    node.of = part.of
+    st(store.put(mut tx, t.stage_tree, key, take node))
+}
+
+/// Replaces the live row of `node.path`. The text is kept when the blob is the same.
+fn patch_node(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    node: iface.TreeNode, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[(), Fault] {
+    let key = (string.from(branch), string.from(node.path))
+    let area = area_of(cfg, node.path, node.kind)
+    let mut parts: u32 = 0
+    if let Some(old) = st(store.fetch(tx, t.tree, key))? {
+        if same_sha(old.sha, node.sha) && text_area(area) {
+            parts = old.parts
+        } else {
+            drop_parts(mut tx, t, branch, node.path, 0, old.parts)?
+        }
+    }
+    let row = iface.TreeRow(sha: sha_of(node.sha), size: node.size, kind: clone(node.kind),
+        area: take area, parts: parts)
+    derive(mut tx, t, cfg, branch, node.path, row, extract)?
+    st(store.put(mut tx, t.tree, key, take row))
+}
+
+/// Writes one part of a live file's text. The row counts its parts once all of them are there.
+/// Answers whether this part completed the text.
+fn patch_text(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    part: iface.TextPart, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[bool, Fault] {
+    let key = (string.from(branch), string.from(part.path))
+    let mut row = match st(store.fetch(tx, t.tree, key))? {
+        Some(take r) => take r,
+        None => {
+            return Ok(false)
+        },
+    }
+    if !same_sha(row.sha, part.sha) || !part_ok(part, row.size) || row.parts > 0 || !text_area(
+        row.area) || row.size > iface.FILE_MAX {
+        return Ok(false)
+    }
+    let data: Bytes = clone(part.data)
+    st(store.put(mut tx, t.file_parts, (string.from(branch), string.from(part.path), part.n),
+        take data))?
+    let have = st(store.count(tx, t.file_parts, Included((string.from(branch), string.from(
+        part.path), 0u32)), Excluded((string.from(branch), string.from(part.path), part.of))))?
+    if have < int.widen(part.of) {
+        return Ok(false)
+    }
+    row.parts = part.of
+    derive(mut tx, t, cfg, branch, part.path, row, extract)?
+    st(store.put(mut tx, t.tree, key, take row))?
+    Ok(true)
+}
+
+/// `MirrorApply` (§2.5). The reply lists the positions of the nodes whose text is wanted.
+/// `seq` 0 of a `Stage` batch starts a sync and discards whatever was staged. A later batch
+/// must be for the staged target and carry its next `seq`, or repeat the last one: applying a
+/// batch twice changes nothing and answers the same. A node whose path is longer than
+/// `PATH_MAX` or whose sha is longer than 64 bytes is not mirrored.
+pub fn mirror_apply(mut tx: store.Tx, t: MirrorTables, batch: iface.MirrorBatch, extract: fn(
+    iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[
+    Out[iface.RepoReply], Fault] {
+    let cfg = load_config(tx, t, batch.branch)?
+    let staging = match batch.mode {
+        Stage => true,
+        Patch => false,
+    }
+    if staging {
+        let mut stage_seq = batch.seq + 1
+        if batch.seq == 0 {
+            wipe_stage(mut tx, t, batch.branch)?
+        } else {
+            match st(store.fetch(tx, t.stage, string.from(batch.branch)))? {
+                Some(s) => {
+                    if !same_sha(s.target, batch.target) {
+                        return refuse(Conflict("This sync was replaced by a newer one."))
+                    }
+                    if batch.seq + 1 == s.next_seq {
+                        stage_seq = s.next_seq
+                    } else if batch.seq != s.next_seq {
+                        return refuse(Invalid("The sync batch is out of order."))
+                    }
+                },
+                None => {
+                    return refuse(Conflict("This sync was replaced by a newer one."))
+                },
+            }
+        }
+        st(store.put(mut tx, t.stage, string.from(batch.branch), StageRow(target: sha_of(
+            batch.target), next_seq: stage_seq)))?
+    }
+    let mut want: List[u32] = list.new()
+    let mut effects: List[iface.RepoEffect] = list.new()
+    let mut at: u32 = 0
+    for item in batch.items {
+        match item {
+            Node(node) => {
+                if string.byte_len(node.path) > 0 && string.byte_len(node.path) <= PATH_MAX &&
+                    string.byte_len(node.sha.hex) <= 64 {
+                    if wanted(tx, t, cfg, batch.branch, node)? {
+                        list.push(mut want, at)
+                    }
+                    if staging {
+                        stage_node(mut tx, t, batch.branch, node)?
+                    } else {
+                        patch_node(mut tx, t, cfg, batch.branch, node, extract)?
+                    }
+                }
+            },
+            Text(part) => {
+                if staging {
+                    stage_text(mut tx, t, batch.branch, part)?
+                } else if patch_text(mut tx, t, cfg, batch.branch, part, extract)? && part.path ==
+                    config_path() {
+                    list.push(mut effects, Queue(ParseConfig(string.from(batch.branch), sha_of(
+                        part.sha))))
+                }
+            },
+        }
+        at += 1
+    }
+    let reply: iface.RepoReply = Want(take want)
+    Ok(Out(reply: take reply, effects: take effects))
+}
+
+/// `MirrorSeal` (§2.5): the staged tree becomes the branch's tree. A row the stage does not
+/// name is deleted, a file whose blob did not change keeps its text, the entries of every path
+/// that changed are derived again, and the branch's head moves to `target`. A changed
+/// `.pages.yml` queues `ParseConfig`; a removed one removes the typed config.
+pub fn mirror_seal(mut tx: store.Tx, t: MirrorTables, now_ms: u64, branch: String,
+    target: iface.Sha, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[Out[iface.RepoReply], Fault] {
+    let live = st(store.fetch(tx, t.branches, string.from(branch)))?
+    let staged = match st(store.fetch(tx, t.stage, string.from(branch)))? {
+        Some(s) => same_sha(s.target, target),
+        None => false,
+    }
+    if !staged {
+        if let Some(b) = live {
+            if let Fresh(at) = b.sync {
+                if same_sha(at, target) {
+                    return Ok(done(list.new()))
+                }
+            }
+            if same_sha(b.head, target) && b.synced_ms > 0 {
+                return Ok(done(list.new()))
+            }
+        }
+        return refuse(Conflict("Nothing is staged for this commit."))
+    }
+    let mut cfg = load_config(tx, t, branch)?
+    let mut effects: List[iface.RepoEffect] = list.new()
+    let mut dropped_config = false
+    for path in tree_paths(tx, t, branch)? {
+        if let None = st(store.fetch(tx, t.stage_tree, (string.from(branch), string.from(
+            path))))? {
+            remove_path(mut tx, t, cfg, branch, path)?
+            if path == config_path() {
+                dropped_config = true
+            }
+        }
+    }
+    let mut nodes: List[(String, StageNode)] = list.new()
+    { let mut rows = store.range_prefix(tx, t.stage_tree, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, take node)) = st(store.next_in(tx, mut rows))? {
+        let mut key = take k
+        list.push(mut nodes, (replace(mut key.1, string.new()), take node))
+    } }
+    for staged_node in nodes {
+        let path = staged_node.0
+        let node = staged_node.1
+        let key = (string.from(branch), string.from(path))
+        let area = area_of(cfg, path, node.kind)
+        let old = st(store.fetch(tx, t.tree, key))?
+        let mut parts: u32 = 0
+        let mut changed = true
+        let complete = node.of > 0 && node.got == node.of
+        if let Some(o) = old {
+            if same_sha(o.sha, node.sha) && !complete {
+                parts = o.parts
+                changed = false
+            } else {
+                drop_parts(mut tx, t, branch, path, 0, o.parts)?
+            }
+        }
+        if complete && text_area(area) {
+            for n in 0u32 .. node.of {
+                if let Some(take data) = st(store.fetch(tx, t.stage_parts, (string.from(branch),
+                    string.from(path), n)))? {
+                    st(store.put(mut tx, t.file_parts, (string.from(branch), string.from(path),
+                        n), take data))?
+                }
+            }
+            parts = node.of
+        }
+        if !text_area(area) && parts > 0 {
+            drop_parts(mut tx, t, branch, path, 0, parts)?
+            parts = 0
+            changed = true
+        }
+        let row = iface.TreeRow(sha: sha_of(node.sha), size: node.size, kind: clone(node.kind),
+            area: take area, parts: parts)
+        if changed {
+            derive(mut tx, t, cfg, branch, path, row, extract)?
+        }
+        if path == config_path() && (parts > 0 || node.size == 0) {
+            let parsed = match st(store.fetch(tx, t.configs, string.from(branch)))? {
+                Some(c) => same_sha(c.sha, node.sha),
+                None => false,
+            }
+            if !parsed {
+                list.push(mut effects, Queue(ParseConfig(string.from(branch), sha_of(node.sha))))
+            }
+        }
+        st(store.put(mut tx, t.tree, key, take row))?
+    }
+    if dropped_config {
+        let _ = st(store.delete(mut tx, t.configs, string.from(branch)))?
+        cfg = None
+        let _ = reclassify(mut tx, t, cfg, branch, extract)?
+    }
+    wipe_stage(mut tx, t, branch)?
+    // A sync seals GitHub's head at the time it ran, whatever head asked for it. A sync that
+    // is still queued seals again.
+    let protected: Option[bool] = match live {
+        Some(b) => b.protected,
+        None => None,
+    }
+    st(store.put(mut tx, t.branches, string.from(branch), iface.BranchRow(head: sha_of(target),
+        protected: protected, sync: Fresh(sha_of(target)), synced_ms: now_ms)))?
+    write_meta(mut tx, t, cfg, branch, target, now_ms, Fresh)?
+    Ok(done(take effects))
+}
+
+/// `ConfigPut` (§2.5): the typed config of the `.pages.yml` blob the mirror holds. A put for
+/// another blob answers `Superseded`. Areas and entries follow the new config at once; when a
+/// file that is now in a text area has no text, the branch is synced again to fetch it.
+pub fn config_put(mut tx: store.Tx, t: MirrorTables, now_ms: u64, put: iface.ConfigPut,
+    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell],
+    String]) -> Result[Out[iface.RepoReply], Fault] {
+    let current = match st(store.fetch(tx, t.tree, (string.from(put.branch), config_path())))? {
+        Some(row) => same_sha(row.sha, put.sha),
+        None => false,
+    }
+    if !current {
+        return Ok(replay(Superseded))
+    }
+    let version: u64 = match st(store.fetch(tx, t.configs, string.from(put.branch)))? {
+        Some(old) => {
+            if same_sha(old.sha, put.sha) {
+                return Ok(done(list.new()))
+            }
+            old.version + 1
+        },
+        None => 1,
+    }
+    let cfg: Option[iface.Config] = clone(put.config)
+    let errors: List[iface.ConfigError] = clone(put.errors)
+    let stored: Option[iface.Config] = clone(put.config)
+    st(store.put(mut tx, t.configs, string.from(put.branch), iface.ConfigRow(sha: sha_of(put.sha),
+        version: version, config: take stored, errors: take errors, checked_ms: now_ms)))?
+    let lacking = reclassify(mut tx, t, cfg, put.branch, extract)?
+    let mut effects: List[iface.RepoEffect] = list.new()
+    if let Some(take b) = st(store.fetch(tx, t.branches, string.from(put.branch)))? {
+        let mut row = take b
+        let idle = match row.sync {
+            Fresh(_) => true,
+            _ => false,
+        }
+        if lacking && idle {
+            row.sync = Syncing(sha_of(row.head))
+            list.push(mut effects, Queue(Sync(string.from(put.branch), Refresh(Content))))
+        }
+        write_meta(mut tx, t, cfg, put.branch, row.head, now_ms, if lacking {
+            Refreshing
+        } else {
+            Fresh
+        })?
+        st(store.put(mut tx, t.branches, string.from(put.branch), take row))?
+    }
+    Ok(done(take effects))
+}
+
+/// Removes every row of a branch: its tree, text, entries, config, `dir_meta` and stage.
+pub fn remove_branch(mut tx: store.Tx, t: MirrorTables, branch: String) -> Result[(), Fault] {
+    wipe_stage(mut tx, t, branch)?
+    wipe_entries(mut tx, t, branch)?
+    for path in tree_paths(tx, t, branch)? {
+        remove_path(mut tx, t, None, branch, path)?
+    }
+    for k in meta_keys(tx, t, branch)? {
+        let _ = st(store.delete(mut tx, t.dir_meta, k))?
+    }
+    let _ = st(store.delete(mut tx, t.configs, string.from(branch)))?
+    let _ = st(store.delete(mut tx, t.branches, string.from(branch)))?
+    Ok(())
+}
+
+/// Marks a branch as syncing towards `head` and queues the sync, unless one for that head is
+/// already on its way. A branch the mirror has never seen gets its row here.
+pub fn request_sync(mut tx: store.Tx, t: MirrorTables, branch: String, head: iface.Sha,
+    reason: iface.SyncReason, mut effects: List[iface.RepoEffect]) -> Result[(), Fault] {
+    let mut row = match st(store.fetch(tx, t.branches, string.from(branch)))? {
+        Some(take b) => take b,
+        None => iface.BranchRow(head: sha_of(head), protected: None, sync: Failed(string.new()),
+            synced_ms: 0),
+    }
+    if let Syncing(at) = row.sync {
+        if same_sha(at, head) {
+            return Ok(())
+        }
+    }
+    row.sync = Syncing(sha_of(head))
+    st(store.put(mut tx, t.branches, string.from(branch), take row))?
+    mark_meta(mut tx, t, branch, Refreshing, None)?
+    let why: iface.SyncReason = clone(reason)
+    list.push(mut effects, Queue(Sync(string.from(branch), take why)))
+    Ok(())
+}
+
+/// Records that a sync of `branch` ended without a seal. For the queue lane (K5), when a
+/// `Sync` item dies.
+pub fn sync_failed(mut tx: store.Tx, t: MirrorTables, branch: String, error: String) -> Result[
+    (), Fault] {
+    if let Some(take b) = st(store.fetch(tx, t.branches, string.from(branch)))? {
+        let mut row = take b
+        row.sync = Failed(string.from(error))
+        st(store.put(mut tx, t.branches, string.from(branch), take row))?
+        mark_meta(mut tx, t, branch, Failed, Some(string.from(error)))?
+    }
+    Ok(())
+}
+
+/// What `ingest` did. `run` is a `workflow_run` delivery seen for the first time: `action_runs`
+/// belongs to the queue lane (K5), which applies it in the same commit.
+pub type Ingested {
+    reply: iface.RepoReply,
+    effects: List[iface.RepoEffect],
+    run: Option[iface.WorkflowRunEvent]
+}
+
+/// `Ingest` (§2.8). A delivery id is applied once: a second one changes nothing and has no
+/// effects. A push whose head the mirror does not have queues a sync; a branch delete removes
+/// the branch's rows.
+pub fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, delivery: String,
+    event: iface.RepoEvent) -> Result[Ingested, Fault] {
+    if let Some(take reply) = st(seen_get(tx, access, Delivery, delivery))? {
+        return Ok(Ingested(reply: take reply, effects: list.new(), run: None))
+    }
+    let mut effects: List[iface.RepoEffect] = list.new()
+    let mut run: Option[iface.WorkflowRunEvent] = None
+    match event {
+        Push(push) => {
+            if let Some(after) = push.after {
+                let known = match st(store.fetch(tx, t.branches, string.from(push.branch)))? {
+                    Some(b) => same_sha(b.head, after) && b.synced_ms > 0,
+                    None => false,
+                }
+                if !known {
+                    request_sync(mut tx, t, push.branch, after, Pushed, mut effects)?
+                }
+            }
+        },
+        BranchDelete(gone) => {
+            remove_branch(mut tx, t, gone.branch)?
+        },
+        WorkflowRun(w) => {
+            let event_copy: iface.WorkflowRunEvent = clone(w)
+            run = Some(take event_copy)
+        },
+    }
+    st(seen_put(mut tx, access, Delivery, delivery, Done))?
+    Ok(Ingested(reply: Done, effects: take effects, run: take run))
+}
+
+/// `BranchesPut` (§2.5): the branch list is GitHub's. A branch GitHub no longer has loses its
+/// rows. A mirrored branch whose head moved without a push delivery is synced again. A branch
+/// the mirror has not synced gets a row and no sync: `request_sync` starts one when it is
+/// opened.
+pub fn branches_put(mut tx: store.Tx, t: MirrorTables, heads: List[iface.BranchHead],
+    version: u64) -> Result[Out[iface.RepoReply], Fault] {
+    if let Some(at) = st(store.cell_fetch(tx, t.branches_version))? {
+        if version <= at {
+            return Ok(replay(Superseded))
+        }
+    }
+    st(store.cell_set(mut tx, t.branches_version, version))?
+    let mut gone: List[String] = list.new()
+    { let mut rows = store.range(tx, t.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((take name, _)) = st(store.next_in(tx, mut rows))? {
+        let mut kept = false
+        for h in heads {
+            if h.branch == name {
+                kept = true
+            }
+        }
+        if !kept {
+            list.push(mut gone, take name)
+        }
+    } }
+    for name in gone {
+        remove_branch(mut tx, t, name)?
+    }
+    let mut effects: List[iface.RepoEffect] = list.new()
+    for h in heads {
+        match st(store.fetch(tx, t.branches, string.from(h.branch)))? {
+            Some(take b) => {
+                let mut row = take b
+                row.protected = h.protected
+                let moved = !same_sha(row.head, h.head) && row.synced_ms > 0
+                st(store.put(mut tx, t.branches, string.from(h.branch), take row))?
+                if moved {
+                    request_sync(mut tx, t, h.branch, h.head, Retry, mut effects)?
+                }
+            },
+            None => {
+                st(store.put(mut tx, t.branches, string.from(h.branch), iface.BranchRow(
+                    head: sha_of(h.head), protected: h.protected, sync: Failed(string.new()),
+                    synced_ms: 0)))?
+            },
+        }
+    }
+    Ok(done(take effects))
+}

@@ -1,0 +1,552 @@
+// The paged views over the mirror (docs/DESIGN.md §2.5, §5.3). Lane K4.
+//
+// A view's first image must fit one frame (§7.3), so every view here takes `image_max`, the
+// bytes one image may take, and refuses a page that could exceed it in the worst case. The
+// shell derives `image_max` from the session's `socket.max_frame` with `image_max_of`.
+//
+// None of these checks the caller: the membership check of a view is K3's and runs first.
+/// The outcome reserve of a frame: five outcomes of 8,192 bytes with a 48-byte header each.
+pub const OUTCOME_RESERVE: u64 = 41200
+
+/// The envelope of an image and its group headers.
+pub const IMAGE_OVERHEAD: u64 = 40
+
+/// The bytes a view's first image may take under a session's `socket.max_frame`.
+pub fn image_max_of(max_frame: u64) -> u64 {
+    if max_frame <= OUTCOME_RESERVE + IMAGE_OVERHEAD {
+        return 0
+    }
+    max_frame - OUTCOME_RESERVE - IMAGE_OVERHEAD
+}
+
+/// The largest page a view may ask for whatever the frame (§5.3).
+pub const PAGE_SIZE_MAX: u32 = 100
+
+/// The bytes a page takes besides its items.
+pub const PAGE_HEAD_MAX: u64 = 64
+
+/// Worst-case encoded bytes of one `CollectionItem`: a path of `PATH_MAX`, a sha, fields of
+/// `ENTRY_FIELDS_MAX`, a parse error of `PARSE_ERROR_MAX`, and the framing of each.
+pub const ENTRY_ITEM_MAX: u64 = 3584
+
+/// Worst-case encoded bytes of one `MediaItem`.
+pub const MEDIA_ITEM_MAX: u64 = 1280
+
+/// Worst-case encoded bytes of one `BranchItem`: git limits a ref name to 255 bytes.
+pub const BRANCH_ITEM_MAX: u64 = 640
+
+/// Worst-case encoded bytes of one `CacheItem`.
+pub const CACHE_ITEM_MAX: u64 = 2560
+
+/// Rows of one `references` page.
+pub const REFERENCES_SIZE: u32 = 25
+
+/// The most rows of `item_max` bytes a page may hold under `image_max`.
+pub fn page_rows_max(image_max: u64, item_max: u64) -> u32 {
+    if image_max <= PAGE_HEAD_MAX {
+        return 0
+    }
+    let fit = (image_max - PAGE_HEAD_MAX) / item_max
+    if fit > to_u64(PAGE_SIZE_MAX) {
+        PAGE_SIZE_MAX
+    } else {
+        int.narrow(fit)
+    }
+}
+
+fn to_u64(x: u32) -> u64 {
+    int.widen(x)
+}
+
+fn check_size(image_max: u64, item_max: u64, size: u32) -> Result[(), Fault] {
+    if size == 0 || size > page_rows_max(image_max, item_max) {
+        return Error(Refused(Invalid("The page size is out of range.")))
+    }
+    Ok(())
+}
+
+/// `page` counts from 0. `sort` empty is the collection's default sort, and `folder` empty is
+/// the collection's own folder.
+pub type CollectionArgs: codec + send {
+    branch: String,
+    name: String,
+    folder: String,
+    search: String,
+    sort: String,
+    dir: iface.Order,
+    page: u32,
+    size: u32
+}
+
+pub type CollectionItem: codec + send = Dir(String) | Entry(String, iface.EntryRow)
+
+/// `total` counts every item that matches, on every page.
+pub type CollectionPage: codec + send {
+    items: List[CollectionItem],
+    total: u64
+}
+
+pub type MediaArgs: codec + send {
+    branch: String,
+    name: String,
+    folder: String,
+    page: u32,
+    size: u32
+}
+
+pub type MediaItem: codec + send {
+    path: String,
+    sha: iface.Sha,
+    size: u64,
+    kind: iface.NodeKind
+}
+
+pub type MediaPage: codec + send {
+    items: List[MediaItem],
+    total: u64
+}
+
+pub type BranchItem: codec + send {
+    name: String,
+    row: iface.BranchRow
+}
+
+pub type BranchPage: codec + send {
+    items: List[BranchItem],
+    total: u64
+}
+
+pub type CacheItem: codec + send {
+    area: String,
+    parent: String,
+    row: iface.DirMetaRow
+}
+
+pub type CachePage: codec + send {
+    items: List[CacheItem],
+    total: u64
+}
+
+fn find_collection(cfg: Option[iface.Config], name: String) -> Result[iface.ContentItem, Fault] {
+    if let Some(c) = cfg {
+        for item in c.content {
+            let is_collection = match item.kind {
+                Collection => true,
+                File => false,
+            }
+            if is_collection && item.name == name {
+                let found: iface.ContentItem = clone(item)
+                return Ok(take found)
+            }
+        }
+    }
+    Error(Refused(NotFound("The collection was not found.")))
+}
+
+fn lower(s: String) -> String {
+    let mut out = string.from(s)
+    string.make_ascii_lower(mut out)
+    take out
+}
+
+fn push_text(mut hay: String, v: iface.Value) {
+    match v {
+        Text(s) => {
+            string.push(mut hay, "\n")
+            string.push(mut hay, s)
+        },
+        Many(xs) => {
+            for x in xs {
+                push_text(mut hay, x)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Whether an entry matches a search: `needle`, already lowercased, is in the file name, the
+/// path or the text of a search field, compared with ASCII letters lowercased.
+pub fn entry_matches(item: iface.ContentItem, path: String, row: iface.EntryRow, needle: String)
+    -> bool {
+    if string.byte_len(needle) == 0 {
+        return true
+    }
+    let mut hay = string.from(path)
+    for name in item.listing.search {
+        if let Some(v) = field_value(path, row.fields, name) {
+            push_text(mut hay, v)
+        }
+    }
+    std.string.contains(lower(hay), needle)
+}
+
+type Sorted {
+    key: Bytes,
+    path: String,
+    row: iface.EntryRow
+}
+
+fn by_key(a: Sorted, b: Sorted) -> Order {
+    let first = list.compare_bytes(a.key, b.key)
+    if first != Equal {
+        return first
+    }
+    order.compare(a.path, b.path)
+}
+
+/// The sub-folders a collection's folder listing shows: the directories directly in `parent`
+/// that are in the collection's area, by path.
+fn child_dirs(tx: store.Tx, t: MirrorTables, item: iface.ContentItem, branch: String,
+    parent: String) -> Result[List[String], Fault] {
+    let mut out: List[String] = list.new()
+    if !item.subfolders {
+        return Ok(take out)
+    }
+    let mut rows = store.lookup_prefix(tx, t.by_parent, (string.from(branch), string.from(
+        parent)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
+    while let Some((k, row)) = st(store.next_indexed(mut rows))? {
+        let is_dir = match row.kind {
+            Dir => true,
+            File => false,
+        }
+        let here = match row.area {
+            Content(n) => n == item.name,
+            _ => false,
+        }
+        if is_dir && here {
+            list.push(mut out, string.from(k.1))
+        }
+    }
+    list.sort_ordered(mut out)
+    Ok(take out)
+}
+
+fn order_bounds(branch: String, name: String, parent: String) -> ((String, String, String, Bytes,
+    String), (String, String, String, Bytes, String)) {
+    let lo: Bytes = list.new()
+    let mut hi: Bytes = list.new()
+    list.push(mut hi, 255u8)
+    ((string.from(branch), string.from(name), string.from(parent), take lo, string.new()), (
+        string.from(branch), string.from(name), string.from(parent), take hi, string.new()))
+}
+
+fn entry_at(tx: store.Tx, t: MirrorTables, branch: String, name: String, path: String) -> Result[
+    Option[CollectionItem], Fault] {
+    match st(store.fetch(tx, t.entries, (string.from(branch), string.from(name), string.from(
+        path))))? {
+        Some(take row) => Ok(Some(Entry(string.from(path), take row))),
+        None => Ok(None),
+    }
+}
+
+/// `collection` (§2.5): one page of a collection folder. Folders come first when the view says
+/// `folders_first` and last otherwise; they are ordered by path. Entries are ordered by
+/// `sort_key` of the sort field, then by path. `Desc` is the exact reverse of each group.
+/// The default sort with no search reads `entry_order`; any other sort or a search scans the
+/// collection.
+pub fn collection_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: CollectionArgs) ->
+    Result[CollectionPage, Fault] {
+    check_size(image_max, ENTRY_ITEM_MAX, args.size)?
+    let cfg = load_config(tx, t, args.branch)?
+    let item = find_collection(cfg, args.name)?
+    let parent: String = if string.byte_len(args.folder) == 0 {
+        string.from(item.path)
+    } else {
+        string.from(args.folder)
+    }
+    if !is_under(parent, item.path) {
+        return Error(Refused(NotFound("The folder was not found.")))
+    }
+    let needle = lower(args.search)
+    let by: String = if string.byte_len(args.sort) == 0 {
+        default_sort(item)
+    } else {
+        string.from(args.sort)
+    }
+    let descending = match args.dir {
+        Desc => true,
+        Asc => false,
+    }
+    let folders_first = match item.listing.folders_first {
+        Some(b) => b,
+        None => false,
+    }
+    let mut dirs: List[String] = list.new()
+    for d in child_dirs(tx, t, item, args.branch, parent)? {
+        if string.byte_len(needle) == 0 || std.string.contains(lower(d), needle) {
+            list.push(mut dirs, string.from(d))
+        }
+    }
+    let from: u64 = to_u64(args.page) * to_u64(args.size)
+    let to: u64 = from + to_u64(args.size)
+    let n_dirs = list.len(dirs)
+    let indexed_sort = string.byte_len(needle) == 0 && by == default_sort(item)
+    let mut files: List[Sorted] = list.new()
+    let mut n_files: u64 = 0
+    // The slice of the file group this page shows: [file_from, file_to).
+    let mut file_from: u64 = 0
+    let mut file_to: u64 = 0
+    if !indexed_sort {
+        {
+            let mut rows = store.range_prefix(tx, t.entries, (string.from(args.branch),
+                string.from(args.name)), (std.codec.key_of() : std.codec.Key[(String,
+                String)])) ?=> |e| Store(take e)
+            while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
+                if parent_of(k.2) != parent || !entry_matches(item, k.2, row, needle) {
+                    continue
+                }
+                let mut key = take k
+                let path = replace(mut key.2, string.new())
+                list.push(mut files, Sorted(key: sort_key(field_value(path, row.fields, by)),
+                    path: take path, row: take row))
+            }
+        }
+        list.sort(mut files, by_key)
+        n_files = list.len(files)
+    } else {
+        let bounds = order_bounds(args.branch, args.name, parent)
+        n_files = st(store.count(tx, t.entry_order, Included(clone(bounds.0)), Included(clone(
+            bounds.1))))?
+    }
+    let total = n_dirs + n_files
+    let files_start: u64 = if folders_first {
+        n_dirs
+    } else {
+        0
+    }
+    let dirs_start: u64 = if folders_first {
+        0
+    } else {
+        n_files
+    }
+    if to > files_start && from < files_start + n_files {
+        file_from = if from > files_start {
+            from - files_start
+        } else {
+            0
+        }
+        file_to = if to - files_start < n_files {
+            to - files_start
+        } else {
+            n_files
+        }
+    }
+    let mut file_items: List[CollectionItem] = list.new()
+    if file_to > file_from {
+        if indexed_sort {
+            let bounds = order_bounds(args.branch, args.name, parent)
+            let mut paths: List[String] = list.new()
+            {
+                let mut rows = if descending {
+                    store.range_reverse(tx, t.entry_order, Included(clone(bounds.0)), Included(
+                        clone(bounds.1))) ?=> |e| Store(take e)
+                } else {
+                    store.range(tx, t.entry_order, Included(clone(bounds.0)), Included(clone(
+                        bounds.1))) ?=> |e| Store(take e)
+                }
+                let mut at: u64 = 0
+                while at < file_to {
+                    match st(store.next_in(tx, mut rows))? {
+                        Some((k, _)) => {
+                            if at >= file_from {
+                                list.push(mut paths, string.from(k.4))
+                            }
+                        },
+                        None => break,
+                    }
+                    at += 1
+                }
+            }
+            for path in paths {
+                if let Some(take found) = entry_at(tx, t, args.branch, args.name, path)? {
+                    list.push(mut file_items, take found)
+                }
+            }
+        } else {
+            let mut at = file_from
+            while at < file_to {
+                let i = if descending {
+                    n_files - 1 - at
+                } else {
+                    at
+                }
+                let row: iface.EntryRow = clone(files[i].row)
+                list.push(mut file_items, Entry(string.from(files[i].path), take row))
+                at += 1
+            }
+        }
+    }
+    let mut dir_items: List[CollectionItem] = list.new()
+    if to > dirs_start && from < dirs_start + n_dirs {
+        let mut at: u64 = if from > dirs_start {
+            from - dirs_start
+        } else {
+            0
+        }
+        let end: u64 = if to - dirs_start < n_dirs {
+            to - dirs_start
+        } else {
+            n_dirs
+        }
+        while at < end {
+            let i = if descending {
+                n_dirs - 1 - at
+            } else {
+                at
+            }
+            list.push(mut dir_items, Dir(string.from(dirs[i])))
+            at += 1
+        }
+    }
+    let mut items: List[CollectionItem] = list.new()
+    if folders_first {
+        for d in dir_items {
+            let moved: CollectionItem = clone(d)
+            list.push(mut items, take moved)
+        }
+    }
+    for f in file_items {
+        let moved: CollectionItem = clone(f)
+        list.push(mut items, take moved)
+    }
+    if !folders_first {
+        for d in dir_items {
+            let moved: CollectionItem = clone(d)
+            list.push(mut items, take moved)
+        }
+    }
+    Ok(CollectionPage(items: take items, total: total))
+}
+
+/// `references` (§2.5): the entries of a collection in every folder that match `search`, by
+/// path, `REFERENCES_SIZE` to a page.
+pub fn references_page(tx: store.Tx, t: MirrorTables, image_max: u64, branch: String,
+    collection: String, search: String, page: u32) -> Result[CollectionPage, Fault] {
+    check_size(image_max, ENTRY_ITEM_MAX, REFERENCES_SIZE)?
+    let cfg = load_config(tx, t, branch)?
+    let item = find_collection(cfg, collection)?
+    let needle = lower(search)
+    let from: u64 = to_u64(page) * to_u64(REFERENCES_SIZE)
+    let to: u64 = from + to_u64(REFERENCES_SIZE)
+    let mut items: List[CollectionItem] = list.new()
+    let mut total: u64 = 0
+    let mut rows = store.range_prefix(tx, t.entries, (string.from(branch), string.from(
+        collection)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take
+        e)
+    while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
+        if !entry_matches(item, k.2, row, needle) {
+            continue
+        }
+        if total >= from && total < to {
+            list.push(mut items, Entry(string.from(k.2), take row))
+        }
+        total += 1
+    }
+    Ok(CollectionPage(items: take items, total: total))
+}
+
+fn media_root(cfg: Option[iface.Config], name: String) -> Result[String, Fault] {
+    if let Some(c) = cfg {
+        for m in c.media {
+            if m.name == name {
+                return Ok(string.from(m.input))
+            }
+        }
+    }
+    Error(Refused(NotFound("The media folder was not found.")))
+}
+
+/// `media` (§2.5): one page of the rows directly in a folder of a media root. Folders come
+/// first, then files, each by path. `.gitkeep` is not listed.
+pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs) -> Result[
+    MediaPage, Fault] {
+    check_size(image_max, MEDIA_ITEM_MAX, args.size)?
+    let cfg = load_config(tx, t, args.branch)?
+    let root = media_root(cfg, args.name)?
+    let parent: String = if string.byte_len(args.folder) == 0 {
+        string.from(root)
+    } else {
+        string.from(args.folder)
+    }
+    if !is_under(parent, root) {
+        return Error(Refused(NotFound("The folder was not found.")))
+    }
+    let mut dirs: List[MediaItem] = list.new()
+    let mut files: List[MediaItem] = list.new()
+    let mut rows = store.lookup_prefix(tx, t.by_parent, (string.from(args.branch), string.from(
+        parent)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
+    while let Some((k, row)) = st(store.next_indexed(mut rows))? {
+        if name_of(k.1) == ".gitkeep" {
+            continue
+        }
+        let entry = MediaItem(path: string.from(k.1), sha: iface.Sha(hex: string.from(
+            row.sha.hex)), size: row.size, kind: clone(row.kind))
+        match row.kind {
+            Dir => list.push(mut dirs, take entry),
+            File => list.push(mut files, take entry),
+        }
+    }
+    let before = fn(a: MediaItem, b: MediaItem) -> Order { order.compare(a.path, b.path) }
+    list.sort(mut dirs, before)
+    list.sort(mut files, before)
+    let total = list.len(dirs) + list.len(files)
+    let from: u64 = to_u64(args.page) * to_u64(args.size)
+    let to: u64 = from + to_u64(args.size)
+    let mut items: List[MediaItem] = list.new()
+    let mut at: u64 = from
+    while at < to && at < total {
+        let picked: MediaItem = if at < list.len(dirs) {
+            clone(dirs[at])
+        } else {
+            clone(files[at - list.len(dirs)])
+        }
+        list.push(mut items, take picked)
+        at += 1
+    }
+    Ok(MediaPage(items: take items, total: total))
+}
+
+/// One page of the branch list, by name.
+pub fn branches_page(tx: store.Tx, t: MirrorTables, image_max: u64, page: u32, size: u32) ->
+    Result[BranchPage, Fault] {
+    check_size(image_max, BRANCH_ITEM_MAX, size)?
+    let total = st(store.count(tx, t.branches, Unbounded, Unbounded))?
+    let from: u64 = to_u64(page) * to_u64(size)
+    let to: u64 = from + to_u64(size)
+    let mut items: List[BranchItem] = list.new()
+    let mut rows = store.range(tx, t.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
+    let mut at: u64 = 0
+    while at < to {
+        match st(store.next_in(tx, mut rows))? {
+            Some((take name, take row)) => {
+                if at >= from {
+                    list.push(mut items, BranchItem(name: take name, row: take row))
+                }
+            },
+            None => break,
+        }
+        at += 1
+    }
+    Ok(BranchPage(items: take items, total: total))
+}
+
+/// `cache_status` (§2.5): one page of a branch's `dir_meta` rows, by area and folder.
+pub fn cache_page(tx: store.Tx, t: MirrorTables, image_max: u64, branch: String, page: u32,
+    size: u32) -> Result[CachePage, Fault] {
+    check_size(image_max, CACHE_ITEM_MAX, size)?
+    let from: u64 = to_u64(page) * to_u64(size)
+    let to: u64 = from + to_u64(size)
+    let mut items: List[CacheItem] = list.new()
+    let mut total: u64 = 0
+    let mut rows = store.range_prefix(tx, t.dir_meta, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
+    while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
+        if total >= from && total < to {
+            let mut key = take k
+            list.push(mut items, CacheItem(area: replace(mut key.1, string.new()),
+                parent: replace(mut key.2, string.new()), row: take row))
+        }
+        total += 1
+    }
+    Ok(CachePage(items: take items, total: total))
+}

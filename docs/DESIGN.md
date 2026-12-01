@@ -270,7 +270,7 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `configs` | branch | `sha`, `version`, `config: Option[Config]`, `errors`, `checked_at`. The YAML text is not copied here: it is the `file_parts` of `.pages.yml` (area `Config`) | — |
 | `tree` | `(branch, path)` | `sha`, `size`, `kind` (`File`/`Dir`), `area` (`Content(collection)`/`File(name)`/`Media(name)`/`Config`/`Other`), `parts` (number of `file_parts` rows; 0 when the text is not held) | `by_parent (branch, parent_path, name)` |
 | `file_parts` | `(branch, path, n)` | ≤ 32 KiB of file text (`PART_MAX`); only for `Content`, `File` and `Config` areas, and only when the file is ≤ `FILE_MAX` | — |
-| `entries` | `(branch, collection, path)` | `sha`, `fields` (the listing, sort and search fields the config names, as `(name, value)` pairs, ≤ 2 KiB), `parse_error?`, `commit_at?` | `by_sort (branch, collection, sort_key, path)` for the configured default sort |
+| `entries` | `(branch, collection, path)` | `sha`, `fields` (the listing, sort and search fields the config names, as `(name, value)` pairs, ≤ 2 KiB), `parse_error?`, `commit_at?` | table `entry_order (branch, collection, parent, sort_key, path)`, kept by hand for the configured default sort (a declared index cannot key on a value read through the config) |
 | `dir_meta` | `(branch, area, parent_path)` | `commit_sha`, `refreshed_at`, `status`, `error?` | — |
 | `drafts` | `(uid, branch, entry_id)`; `entry_id` is `Entry(collection, path)`, `File(name)`, `New(collection, ulid)` or `Config` | `base_sha?`, `rev`, `state` (`Editing`/`Saving(op, rev)`/`Conflict(latest_sha)`), `updated_at`, `size`, and the number of parts in each slot | `by_user_recent (uid, branch, updated_at)` |
 | `draft_parts` | `(uid, branch, entry_id, slot, n)`; slot ∈ `Base`, `Local`, `Latest` | ≤ 32 KiB | — |
@@ -281,6 +281,8 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `activity` | `(branch, occurred_at, id)`; branch `""` is repo-wide | `kind`, `area`, `subject` (upstream's `resource`, a reserved word in Hirsel), `path`, `previous_path?`, `actor`, `actor_image`, `actor_id`, `title`, `commit_sha?`, `origin` | — |
 | `action_runs` | run key | `ref`, `workflow`, `workflow_run_id?`, `action_name`, context, `status`, `conclusion?`, `html_url?`, `triggered_by`, `failure?`, timestamps | `by_run_id` unique; `by_context` |
 | `seen` | `(kind, key)` | The committed reply of a Directory entry, returned to a retry: delivery ids, `(uid, version)`, mirror batch ids, leases | — |
+
+Mirror notes (K4): a tree node whose path is over 1,024 bytes or whose sha is over 64 hex characters is not mirrored. A mirror batch is idempotent by `(target, seq)` against the staged row and takes no `seen` row. `MirrorSeal` always leaves the branch `Fresh(target)`; a newer head re-queues a sync through `ingest`.
 
 `FILE_MAX` = 512 KiB (D-limit, §2.10). Upstream's `collaborator_invite` token table has
 no successor: a 3.x invite is membership by email, and the invitee signs in with a code
@@ -1012,12 +1014,13 @@ Non-auth endpoints (auth endpoints are in §3.2):
 
 Rules that keep every view inside the Runner's defaults (§2.10):
 
-1. **A view returns a page, never a collection.** Page size ≤ 100, row ≤ 2 KiB, so a page
-   is ≤ 200 KiB against a 1 MiB session budget.
+1. **A view returns a page, never a collection.** Page size ≤ 100, and no more rows than fit
+   the first image (§7.3): `page_rows_max(image_max_of(socket.max_frame), item_max)`, which is
+   61 entry rows at the default frame. `collection`'s `page` counts from 0.
 2. **The page number, sort and search are view arguments.** Changing them is a new
    subscription key; the 80 ms grace in `@hirsel/react` [V README] covers the hand-over.
    A table shows at most the current page plus the one being fetched.
-3. **Sort by the configured default uses the `by_sort` index.** Any other sort or a
+3. **Sort by the configured default reads the `entry_order` table.** Any other sort or a
    search scans the collection's key span inside the 2³⁰-step bound. A collection of
    10,000 entries × 2 KiB is a 20 MiB scan [E]; spike S2 measures the steps and sets the
    size above which the UI offers only the indexed sort.

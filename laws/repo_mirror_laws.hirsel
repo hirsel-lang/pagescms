@@ -1,0 +1,1800 @@
+// Laws of the Repo mirror and its paged views (docs/DESIGN.md §2.5, §5.3, §6.4 row K4).
+//
+// The harness plays the Directory's executor against the kernel in a memory Store: it holds a
+// pretend GitHub, sends it as `MirrorApply` batches and a `MirrorSeal`, and answers the effects
+// the kernel queues (`ParseConfig`, `Sync`). The oracle is a model written from the design: what
+// a file's text is, which collections have it, which fields an entry keeps and how a listing is
+// ordered are all stated here by hand, and never read from the kernel.
+//
+// entries_follow_mirror  catches a mirror whose `entries` drift from its files: an entry that
+//                        outlives its file, its collection or its config; fields kept from an
+//                        older blob; staged rows that show before the seal.
+// ingest_duplicate_is_inert  catches a delivery applied twice: a second sync queued, or a
+//                        branch that was synced again deleted by the replay of an old delete.
+// page_is_stable         catches a page that is not the model's sort and slice (the indexed
+//                        default sort disagreeing with the scan, a wrong total, folders out of
+//                        place) and a page that outgrows one frame.
+const BRANCHES: u64 = 2
+
+type Tables: shareable + send {
+    mirror: repo_kernel.MirrorTables,
+    access: repo_kernel.AccessTables
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let access = repo_kernel.declare_access(mut d)?
+    let mirror = repo_kernel.declare_mirror(mut d)?
+    Ok(Tables(mirror: take mirror, access: take access))
+}
+
+// ---- The model: files ------------------------------------------------------------------------
+/// One file of the pretend GitHub. Its text is a function of `ver` and its extension.
+type GhFile {
+    path: String,
+    ver: u64
+}
+
+type Shape = Good | Empty | Huge | Bad | NoFront | Fat
+
+const FAT: u64 = 1000000
+
+fn ends(path: String, suffix: String) -> bool {
+    std.string.ends_with(path, suffix)
+}
+
+fn shape_of(path: String, ver: u64) -> Shape {
+    if ver >= FAT {
+        return Fat
+    }
+    if ver % 19 == 0 {
+        return Empty
+    }
+    if ver % 17 == 0 {
+        return Huge
+    }
+    if ver % 11 == 0 {
+        return Bad
+    }
+    if ver % 6 == 0 && ends(path, ".md") {
+        return NoFront
+    }
+    Good
+}
+
+fn title_of(ver: u64) -> Option[String] {
+    if ver >= FAT {
+        let mut long = std.string.repeat("F", 150)
+        string.push_u64(mut long, ver % 3)
+        return Some(take long)
+    }
+    if ver % 5 == 0 {
+        return None
+    }
+    let mut out: String = if ver % 2 == 0 {
+        "Title "
+    } else {
+        "TITLE "
+    }
+    string.push_u64(mut out, ver % 4)
+    Some(take out)
+}
+
+fn n_of(ver: u64) -> Option[iface.Value] {
+    if ver % 3 == 0 {
+        let i: i64 = int.narrow(ver)
+        return Some(Int(i - 5))
+    }
+    if ver % 3 == 1 {
+        let half: f64 = float.from_int(ver / 2)
+        return Some(Float(half + 0.5))
+    }
+    None
+}
+
+fn tags_of(ver: u64) -> Option[iface.Value] {
+    if ver % 4 != 1 {
+        return None
+    }
+    let mut xs: List[iface.Value] = list.new()
+    list.push(mut xs, Text("a"))
+    let mut b = string.from("b")
+    string.push_u64(mut b, ver)
+    list.push(mut xs, Text(take b))
+    Some(Many(take xs))
+}
+
+fn k_of(ver: u64) -> String {
+    let mut out = string.from("v")
+    string.push_u64(mut out, ver)
+    take out
+}
+
+/// The value of a field of a `Good` or `Fat` document.
+fn doc_value(ver: u64, name: String) -> Option[iface.Value] {
+    if name == "title" {
+        return match title_of(ver) {
+            Some(take t) => Some(Text(take t)),
+            None => None,
+        }
+    }
+    if name == "n" {
+        return n_of(ver)
+    }
+    if name == "draft" {
+        return Some(Bool(ver % 2 == 0))
+    }
+    if name == "tags" {
+        return tags_of(ver)
+    }
+    if name == "meta.k" {
+        return Some(Text(k_of(ver)))
+    }
+    if name == "body" && ver >= FAT {
+        return Some(Text(std.string.repeat("b", 3000)))
+    }
+    None
+}
+
+fn json_of(ver: u64, pad: u64) -> String {
+    let mut out = string.from("{")
+    if let Some(t) = title_of(ver) {
+        string.push(mut out, "\"title\":\"")
+        string.push(mut out, t)
+        string.push(mut out, "\",")
+    }
+    if ver % 3 == 0 {
+        let i: i64 = int.narrow(ver)
+        string.push(mut out, "\"n\":")
+        std.string.push_i64(mut out, i - 5)
+        string.push(mut out, ",")
+    }
+    if ver % 3 == 1 {
+        string.push(mut out, "\"n\":")
+        string.push_u64(mut out, ver / 2)
+        string.push(mut out, ".5,")
+    }
+    if ver % 4 == 1 {
+        string.push(mut out, "\"tags\":[\"a\",\"b")
+        string.push_u64(mut out, ver)
+        string.push(mut out, "\"],")
+    }
+    if ver >= FAT {
+        string.push(mut out, "\"body\":\"")
+        string.push(mut out, std.string.repeat("b", 3000))
+        string.push(mut out, "\",")
+    }
+    if pad > 0 {
+        string.push(mut out, "\"pad\":\"")
+        string.push(mut out, std.string.repeat("x", pad))
+        string.push(mut out, "\",")
+    }
+    string.push(mut out, "\"meta\":{\"k\":\"")
+    string.push(mut out, k_of(ver))
+    string.push(mut out, "\"},\"draft\":")
+    string.push(mut out, if ver % 2 == 0 {
+        "true"
+    } else {
+        "false"
+    })
+    string.push(mut out, "}")
+    take out
+}
+
+/// The text of a file. `.pages.yml` and files that are neither JSON nor Markdown have a short
+/// text that names their version.
+fn text_of(path: String, ver: u64) -> String {
+    if !ends(path, ".json") && !ends(path, ".md") {
+        let mut out = string.from("v ")
+        string.push_u64(mut out, ver)
+        return take out
+    }
+    let inner: String = match shape_of(path, ver) {
+        Empty => {
+            return string.new()
+        },
+        NoFront => {
+            return "Just words.\n"
+        },
+        Bad => "{\"title\": oops",
+        Huge => json_of(ver, 530000),
+        Good => json_of(ver, if ver % 13 == 0 {
+            40000
+        } else {
+            0
+        }),
+        Fat => json_of(ver, 0),
+    }
+    if ends(path, ".json") {
+        return take inner
+    }
+    let mut out = string.from("---\n")
+    string.push(mut out, inner)
+    string.push(mut out, "\n---\nBody.\n")
+    take out
+}
+
+fn sha_text(prefix: String, n: u64) -> String {
+    let mut digits = string.new()
+    string.push_u64(mut digits, n)
+    let mut out = string.from(prefix)
+    string.push(mut out, std.string.repeat("0", 39 - string.byte_len(digits)))
+    string.push(mut out, digits)
+    take out
+}
+
+fn file_sha(ver: u64) -> iface.Sha {
+    iface.Sha(hex: sha_text("f", ver))
+}
+
+fn commit_sha(n: u64) -> iface.Sha {
+    iface.Sha(hex: sha_text("c", n))
+}
+
+// ---- The model: configs ----------------------------------------------------------------------
+/// A collection as the model sees it. `kept` and `sort` are written out by hand for each
+/// config below: they are what §2.5 says the mirror keeps and sorts by.
+type MColl {
+    name: String,
+    path: String,
+    ext: String,
+    subfolders: bool,
+    exclude: List[String],
+    kept: List[String],
+    sort: String,
+    folders_first: bool,
+    search: List[String]
+}
+
+fn add(mut out: List[String], s: String) {
+    if string.byte_len(s) > 0 {
+        list.push(mut out, string.from(s))
+    }
+}
+
+fn strings(a: String, b: String, c: String, d: String, e: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    add(mut out, a)
+    add(mut out, b)
+    add(mut out, c)
+    add(mut out, d)
+    add(mut out, e)
+    take out
+}
+
+/// The collections of config variant `v`, or `None` for a `.pages.yml` that does not parse.
+/// Variant 3 is the listing config of `page_is_stable`.
+fn model_config(v: u64) -> Option[List[MColl]] {
+    let mut out: List[MColl] = list.new()
+    if v == 0 {
+        list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: true,
+            exclude: strings("drafts", "", "", "", ""), kept: strings("title", "n", "draft",
+            "tags", "meta.k"), sort: "n", folders_first: true, search: strings("title", "", "",
+            "", "")))
+        list.push(mut out, MColl(name: "docs", path: "docs", ext: "md", subfolders: false,
+            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "name",
+            folders_first: false, search: list.new()))
+        return Some(take out)
+    }
+    if v == 1 {
+        list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: false,
+            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "title",
+            folders_first: false, search: list.new()))
+        list.push(mut out, MColl(name: "all", path: "", ext: "json", subfolders: true,
+            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "title",
+            folders_first: false, search: list.new()))
+        return Some(take out)
+    }
+    if v == 3 {
+        list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: true,
+            exclude: list.new(), kept: strings("title", "n", "body", "draft", ""), sort: "n",
+            folders_first: true, search: strings("title", "", "", "", "")))
+        list.push(mut out, MColl(name: "notes", path: "notes", ext: "md", subfolders: true,
+            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "name",
+            folders_first: false, search: list.new()))
+        return Some(take out)
+    }
+    None
+}
+
+fn listing_of(take fields: List[String], primary: Option[String], take sort: List[String], take
+    search: List[String], default_sort: Option[String], folders_first: Option[bool]) ->
+    iface.View {
+    iface.View(layout: None, folders_first: folders_first, node: None, fields: take fields,
+        primary: clone(primary), sort: take sort, search: take search, default_search: None,
+        default_sort: clone(default_sort), default_order: None)
+}
+
+fn no_commit() -> iface.Commit {
+    iface.Commit(templates: iface.CommitTemplates(create: None, update: None, delete: None,
+        rename: None), allow_custom_message: None, identity: None)
+}
+
+fn field(name: String, take kind: iface.FieldKind) -> iface.Field {
+    iface.Field(name: string.from(name), kind: take kind, list: false, required: false,
+        localized: false, fields: list.new(), blocks: list.new(), block_key: None)
+}
+
+fn collection(name: String, path: String, take format: iface.Format, ext: String,
+    subfolders: bool, take exclude: List[String], take listing: iface.View, take fields: List[
+    iface.Field]) -> iface.ContentItem {
+    iface.ContentItem(name: string.from(name), label: string.from(name), icon: None,
+        kind: Collection, path: string.from(path), format: take format, extension: string.from(
+        ext), delimiters: None, filename: None, filename_field: None, subfolders: subfolders,
+        exclude: take exclude, large: false, operations: iface.Operations(create: true,
+        rename: true, delete: true), listing: take listing, fields: take fields, list: false,
+        i18n: None, commit: no_commit(), actions: list.new())
+}
+
+/// The typed config the pretend Directory parses out of variant `v`: the same collections as
+/// `model_config`, in the words of `.pages.yml`.
+fn typed_config(v: u64) -> Option[iface.Config] {
+    let mut content: List[iface.ContentItem] = list.new()
+    if v == 0 {
+        list.push(mut content, collection("posts", "posts", Json, "json", true, strings("drafts",
+            "", "", "", ""), listing_of(strings("title", "n", "draft", "tags", "meta.k"), Some("title"),
+            strings("title", "n", "", "", ""), strings("title", "", "", "", ""), Some("n"), Some(
+            true)), list.new()))
+        let mut fields: List[iface.Field] = list.new()
+        list.push(mut fields, field("title", Str))
+        list.push(mut fields, field("body", Object))
+        list.push(mut content, collection("docs", "docs", JsonFrontmatter, "md", false,
+            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+        list.push(mut content, iface.ContentItem(name: "site", label: "site", icon: None,
+            kind: File, path: "data/site.json", format: Json, extension: "json", delimiters: None,
+            filename: None, filename_field: None, subfolders: false, exclude: list.new(),
+            large: false, operations: iface.Operations(create: true, rename: true, delete: true),
+            listing: listing_of(list.new(), None, list.new(), list.new(), None, None),
+            fields: list.new(), list: false, i18n: None, commit: no_commit(),
+            actions: list.new()))
+    } else if v == 1 {
+        list.push(mut content, collection("posts", "posts", Json, "json", false, list.new(),
+            listing_of(strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None,
+            None), list.new()))
+        list.push(mut content, collection("all", "", Json, "json", true, list.new(), listing_of(
+            strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None, None),
+            list.new()))
+    } else if v == 3 {
+        list.push(mut content, collection("posts", "posts", Json, "json", true, list.new(), listing_of(
+            strings("title", "n", "body", "", ""), Some("title"), strings("title", "n", "draft",
+            "", ""), strings("title", "", "", "", ""), Some("n"), Some(true)), list.new()))
+        let mut fields: List[iface.Field] = list.new()
+        list.push(mut fields, field("title", Str))
+        list.push(mut content, collection("notes", "notes", JsonFrontmatter, "md", true,
+            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+    } else {
+        return None
+    }
+    let mut media: List[iface.MediaRoot] = list.new()
+    list.push(mut media, iface.MediaRoot(name: "media", label: "media", icon: None,
+        input: "media", output: "/media", path: None, extensions: None, rename: Keep,
+        commit: no_commit(), actions: list.new()))
+    Some(iface.Config(content: take content, media: take media, actions: list.new(),
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: no_commit()),
+        i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new())))
+}
+
+/// Which config a `.pages.yml` of version `ver` holds.
+fn variant_of(ver: u64) -> u64 {
+    if ver >= 900 {
+        3
+    } else {
+        ver % 3
+    }
+}
+
+fn segments(path: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut rest = string.from(path)
+    while let Some(at) = std.string.find(rest, 0, "/") {
+        list.push(mut out, string.from(string.slice(rest, 0, at)))
+        rest = string.from(string.slice(rest, at + 1, string.byte_len(rest)))
+    }
+    list.push(mut out, take rest)
+    take out
+}
+
+fn dir_of(path: String) -> String {
+    let parts = segments(path)
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) - 1 {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+fn leaf_of(path: String) -> String {
+    let parts = segments(path)
+    string.from(parts[list.len(parts) - 1])
+}
+
+/// The segments of `path` below the collection's folder, or `None` when it is not below it.
+fn below(c: MColl, path: String) -> Option[List[String]] {
+    let root: List[String] = if string.byte_len(c.path) == 0 {
+        list.new()
+    } else {
+        segments(c.path)
+    }
+    let parts = segments(path)
+    if list.len(parts) <= list.len(root) {
+        return None
+    }
+    for i in 0u64 .. list.len(root) {
+        if parts[i] != root[i] {
+            return None
+        }
+    }
+    let mut out: List[String] = list.new()
+    for i in list.len(root) .. list.len(parts) {
+        list.push(mut out, string.from(parts[i]))
+    }
+    Some(take out)
+}
+
+fn has(names: List[String], name: String) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Upstream's rule for which files a collection lists: below its folder, directly in it unless
+/// `subfolders`, with its extension, and no segment that is excluded or `.gitkeep`.
+fn member(c: MColl, path: String) -> bool {
+    let rest = match below(c, path) {
+        Some(take r) => take r,
+        None => {
+            return false
+        },
+    }
+    if !c.subfolders && list.len(rest) != 1 {
+        return false
+    }
+    for s in rest {
+        if s == ".gitkeep" || has(c.exclude, s) {
+            return false
+        }
+    }
+    let mut suffix = string.from(".")
+    string.push(mut suffix, c.ext)
+    ends(path, suffix)
+}
+
+/// The fields and whether there is a parse error, for a file the collection `c` has.
+fn expected_fields(c: MColl, f: GhFile) -> (List[iface.FieldCell], bool) {
+    let mut cells: List[iface.FieldCell] = list.new()
+    let json = c.ext == "json"
+    match shape_of(f.path, f.ver) {
+        Empty => (take cells, json),
+        Huge => (take cells, false),
+        Bad => (take cells, true),
+        NoFront => (take cells, false),
+        _ => {
+            for name in c.kept {
+                if let Some(take v) = doc_value(f.ver, name) {
+                    list.push(mut cells, iface.FieldCell(name: string.from(name), value: take v))
+                }
+            }
+            (take cells, false)
+        },
+    }
+}
+
+fn show_value(mut out: String, v: iface.Value) {
+    match v {
+        Null => string.push(mut out, "null"),
+        Bool(b) => string.push(mut out, if b {
+            "yes"
+        } else {
+            "no"
+        }),
+        Int(i) => {
+            string.push(mut out, "i")
+            std.string.push_i64(mut out, i)
+        },
+        Float(f) => {
+            string.push(mut out, "f")
+            string.push_u64(mut out, float.to_bits64(f))
+        },
+        Text(s) => {
+            string.push(mut out, "'")
+            string.push(mut out, s)
+            string.push(mut out, "'")
+        },
+        Many(xs) => {
+            string.push(mut out, "[")
+            for x in xs {
+                show_value(mut out, x)
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "]")
+        },
+    }
+}
+
+fn entry_line(branch: String, coll: String, path: String, sha: String, cells: List[
+    iface.FieldCell], failed: bool) -> String {
+    let mut out = string.from(branch)
+    string.push(mut out, " | ")
+    string.push(mut out, coll)
+    string.push(mut out, " | ")
+    string.push(mut out, path)
+    string.push(mut out, " | ")
+    string.push(mut out, sha)
+    string.push(mut out, if failed {
+        " | error |"
+    } else {
+        " | ok |"
+    })
+    for c in cells {
+        string.push(mut out, " ")
+        string.push(mut out, c.name)
+        string.push(mut out, "=")
+        show_value(mut out, c.value)
+    }
+    take out
+}
+
+// ---- The harness -----------------------------------------------------------------------------
+type Call: send = Apply(iface.MirrorBatch) | Seal(String, iface.Sha) | Config(iface.ConfigPut)
+    | Ingest(String, iface.RepoEvent) | Look | Page(repo_kernel.CollectionArgs, u64)
+
+type Reply: send {
+    reply: iface.RepoReply,
+    effects: List[iface.RepoEffect],
+    run: bool,
+    entries: List[String],
+    tree: List[String],
+    state: Bytes,
+    page: Option[repo_kernel.CollectionPage]
+}
+
+type Env: send {
+    t: Tables,
+    now: u64,
+    call: Call
+}
+
+type World {
+    t: Tables,
+    rng: std.rand.Pcg,
+    now: u64,
+    gh: List[List[GhFile]],
+    commits: List[u64],
+    snap: List[List[GhFile]],
+    mirrored: List[bool],
+    head: List[u64],
+    next_ver: u64,
+    next_commit: u64,
+    last: Reply,
+    refused: bool,
+    seals: u64,
+    patches: u64,
+    abandoned: u64,
+    configs: u64,
+    resyncs: u64,
+    replays: u64,
+    deletes: u64
+}
+
+fn wide(x: u32) -> u64 {
+    int.widen(x)
+}
+
+fn branch_name(b: u64) -> String {
+    if b == 0 {
+        "main"
+    } else {
+        "main2"
+    }
+}
+
+fn branch_index(name: String) -> u64 {
+    if name == "main" {
+        0
+    } else {
+        1
+    }
+}
+
+fn empty_reply() -> Reply {
+    Reply(reply: Done, effects: list.new(), run: false, entries: list.new(), tree: list.new(),
+        state: list.new(), page: None)
+}
+
+fn put_s(mut out: Bytes, s: String) {
+    list.append(mut out, string.as_bytes(s))
+    list.push(mut out, 0u8)
+}
+
+fn put_v[V: codec](mut out: Bytes, v: V) -> Result[(), repo_kernel.Fault] {
+    match std.codec.encode((std.codec.of() : std.codec.Codec[V]), v, mut out) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(Refused(Capacity)),
+    }
+}
+
+fn up[T](take r: Result[T, store.Error]) -> Result[T, repo_kernel.Fault] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+/// Everything the mirror holds, as lines for the model and as bytes for "nothing changed".
+fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
+    repo_kernel.Fault] {
+    {
+        let mut rows = store.range(tx, t.entries, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            let failed = match row.parse_error {
+                Some(_) => true,
+                None => false,
+            }
+            list.push(mut out.entries, entry_line(k.0, k.1, k.2, row.sha.hex, row.fields, failed))
+            put_s(mut out.state, k.0)
+            put_s(mut out.state, k.1)
+            put_s(mut out.state, k.2)
+            put_v(mut out.state, row)?
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.tree, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            let mut line = string.from(k.0)
+            string.push(mut line, " | ")
+            string.push(mut line, k.1)
+            string.push(mut line, " | ")
+            string.push(mut line, row.sha.hex)
+            list.push(mut out.tree, take line)
+            put_s(mut out.state, k.0)
+            put_s(mut out.state, k.1)
+            put_v(mut out.state, row)?
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            put_s(mut out.state, k)
+            put_v(mut out.state, row)?
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.configs, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            put_s(mut out.state, k)
+            put_v(mut out.state, row)?
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.dir_meta, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            put_s(mut out.state, k.0)
+            put_s(mut out.state, k.1)
+            put_s(mut out.state, k.2)
+            put_v(mut out.state, row)?
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.file_parts, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+            put_s(mut out.state, k.0)
+            put_s(mut out.state, k.1)
+            list.push(mut out.state, int.narrow(k.2))
+            list.append(mut out.state, row)
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.entry_order, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((k, _)) = up(store.next_in(tx, mut rows))? {
+            put_s(mut out.state, k.0)
+            put_s(mut out.state, k.1)
+            put_s(mut out.state, k.2)
+            list.append(mut out.state, k.3)
+            put_s(mut out.state, k.4)
+        }
+    }
+    Ok(())
+}
+
+fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
+    let mut out = empty_reply()
+    match e.call {
+        Apply(batch) => {
+            let mut done = repo_kernel.mirror_apply(mut tx, e.t.mirror, batch, repo_kernel.json_fields)?
+            out.reply = replace(mut done.reply, Done)
+            out.effects = replace(mut done.effects, list.new())
+        },
+        Seal(branch, target) => {
+            let mut done = repo_kernel.mirror_seal(mut tx, e.t.mirror, e.now, branch, target,
+                repo_kernel.json_fields)?
+            out.reply = replace(mut done.reply, Done)
+            out.effects = replace(mut done.effects, list.new())
+        },
+        Config(put) => {
+            let mut done = repo_kernel.config_put(mut tx, e.t.mirror, e.now, put,
+                repo_kernel.json_fields)?
+            out.reply = replace(mut done.reply, Done)
+            out.effects = replace(mut done.effects, list.new())
+        },
+        Ingest(delivery, event) => {
+            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, delivery, event)?
+            out.reply = replace(mut done.reply, Done)
+            out.effects = replace(mut done.effects, list.new())
+            out.run = match done.run {
+                Some(_) => true,
+                None => false,
+            }
+        },
+        Look => {},
+        Page(args, image_max) => {
+            out.page = Some(repo_kernel.collection_page(tx, e.t.mirror, image_max, args)?)
+            return Ok(take out)
+        },
+    }
+    look(tx, e.t.mirror, mut out)?
+    Ok(take out)
+}
+
+/// Runs one call as one commit and keeps its reply. A kernel refusal aborts the commit.
+fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] waits {
+    w.now += 1000
+    let env = Env(t: store.copy_env(w.t), now: w.now, call: take call)
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply,
+        repo_kernel.Fault] {
+        transact(mut tx, e)
+    }) ?=> |_| string.from("harness: store.run failed")
+    match take outcome {
+        Committed(take done) => {
+            let mut d = take done
+            w.refused = false
+            w.last = replace(mut d.value, empty_reply())
+            Ok(())
+        },
+        Aborted(_) => {
+            w.refused = true
+            Ok(())
+        },
+        _ => Error(string.from("harness: the store refused a commit")),
+    }
+}
+
+fn must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result[(), String]
+    waits {
+    act(mut db, mut w, take call)?
+    if w.refused {
+        let mut m = string.from("the kernel refused ")
+        string.push(mut m, what)
+        return Error(take m)
+    }
+    Ok(())
+}
+
+fn open(c: Clock, r: Random, seed: u64) -> Result[(store.Db, World), String] waits {
+    let mut db = store.memory(c, r, store.writer_opening(Memory, 268435456,
+        store.default_settings())) ?=> |_| string.from("harness: no memory store")
+    let t = store.bind_declaration(mut db, Migrate, schema) ?=> |_| string.from(
+        "harness: schema refused")
+    let mut gh: List[List[GhFile]] = list.new()
+    let mut snap: List[List[GhFile]] = list.new()
+    let mut commits: List[u64] = list.new()
+    let mut mirrored: List[bool] = list.new()
+    let mut head: List[u64] = list.new()
+    for _ in 0u64 .. BRANCHES {
+        list.push(mut gh, list.new())
+        list.push(mut snap, list.new())
+        list.push(mut commits, 0)
+        list.push(mut mirrored, false)
+        list.push(mut head, 0)
+    }
+    let w = World(t: take t, rng: std.rand.new(seed, 54), now: 1700000000000, gh: take gh,
+        commits: take commits, snap: take snap, mirrored: take mirrored, head: take head,
+        next_ver: 1, next_commit: 1, last: empty_reply(), refused: false, seals: 0, patches: 0,
+        abandoned: 0, configs: 0, resyncs: 0, replays: 0, deletes: 0)
+    Ok((take db, take w))
+}
+
+fn copy_files(files: List[GhFile]) -> List[GhFile] {
+    let mut out: List[GhFile] = list.new()
+    for f in files {
+        list.push(mut out, GhFile(path: string.from(f.path), ver: f.ver))
+    }
+    take out
+}
+
+fn find_file(files: List[GhFile], path: String) -> Option[u64] {
+    for i in 0u64 .. list.len(files) {
+        if files[i].path == path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The directories that hold `files`, each once.
+fn dirs_of(files: List[GhFile]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for f in files {
+        let mut d = dir_of(f.path)
+        while string.byte_len(d) > 0 {
+            if !has(out, d) {
+                list.push(mut out, string.from(d))
+            }
+            d = dir_of(d)
+        }
+    }
+    take out
+}
+
+fn nodes_of(files: List[GhFile]) -> List[iface.TreeNode] {
+    let mut out: List[iface.TreeNode] = list.new()
+    for d in dirs_of(files) {
+        list.push(mut out, iface.TreeNode(path: string.from(d), sha: iface.Sha(hex: sha_text("d",
+            7)), size: 0, kind: Dir))
+    }
+    for f in files {
+        list.push(mut out, iface.TreeNode(path: string.from(f.path), sha: file_sha(f.ver),
+            size: string.byte_len(text_of(f.path, f.ver)), kind: File))
+    }
+    take out
+}
+
+fn parts_of(f: GhFile) -> List[iface.TextPart] {
+    let text = text_of(f.path, f.ver)
+    let raw = string.as_bytes(text)
+    let size = list.len(raw)
+    let of: u32 = int.narrow((size + iface.PART_MAX - 1) / iface.PART_MAX)
+    let mut out: List[iface.TextPart] = list.new()
+    let mut n: u32 = 0
+    let mut at: u64 = 0
+    while at < size {
+        let end = if at + iface.PART_MAX < size {
+            at + iface.PART_MAX
+        } else {
+            size
+        }
+        let mut data: Bytes = list.new()
+        list.append(mut data, list.slice(raw, at, end))
+        list.push(mut out, iface.TextPart(path: string.from(f.path), sha: file_sha(f.ver), n: n,
+            of: of, data: take data))
+        n += 1
+        at = end
+    }
+    take out
+}
+
+fn wanted_of(reply: iface.RepoReply) -> Result[List[u32], String] {
+    match reply {
+        Want(ps) => {
+            let mut out: List[u32] = list.new()
+            for p in ps {
+                list.push(mut out, p)
+            }
+            Ok(take out)
+        },
+        _ => Error(string.from("a mirror batch was not answered with Want")),
+    }
+}
+
+fn same_reply(a: iface.RepoReply, b: iface.RepoReply) -> bool {
+    let mut x: Bytes = list.new()
+    let mut y: Bytes = list.new()
+    let codec = (std.codec.of() : std.codec.Codec[iface.RepoReply])
+    let _ = std.codec.encode(codec, a, mut x)
+    let _ = std.codec.encode(codec, b, mut y)
+    list.compare_bytes(x, y) == Equal
+}
+
+/// Sends one batch. One time in six the Directory did not hear the reply and sends it again:
+/// the second reply must be the first.
+fn send(mut db: store.Db, mut w: World, b: u64, target: iface.Sha, seq: u32, take
+    mode: iface.MirrorMode, take items: List[iface.MirrorItem]) -> Result[List[u32], String]
+    waits {
+    let again: iface.MirrorBatch = iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
+        hex: string.from(target.hex)), seq: seq, mode: clone(mode), by: None, items: clone(
+        items))
+    must(mut db, mut w, Apply(iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
+        hex: string.from(target.hex)), seq: seq, mode: take mode, by: None, items: take items)),
+        "a mirror batch")?
+    let first: iface.RepoReply = clone(w.last.reply)
+    if std.rand.below(mut w.rng, 6) == 0 {
+        must(mut db, mut w, Apply(take again), "a repeated mirror batch")?
+        if !same_reply(first, w.last.reply) {
+            return Error(string.from("a repeated mirror batch was answered differently"))
+        }
+    }
+    wanted_of(first)
+}
+
+/// What the model says the mirror shows: one line per entry and one per tree row.
+fn expected_entries(w: World) -> List[String] {
+    let mut out: List[String] = list.new()
+    for b in 0u64 .. BRANCHES {
+        let files = w.snap[b]
+        let colls = match find_file(files, ".pages.yml") {
+            Some(i) => match model_config(variant_of(files[i].ver)) {
+                Some(take cs) => take cs,
+                None => continue,
+            },
+            None => continue,
+        }
+        for c in colls {
+            for f in files {
+                if member(c, f.path) {
+                    let want = expected_fields(c, f)
+                    list.push(mut out, entry_line(branch_name(b), c.name, f.path, file_sha(
+                        f.ver).hex, want.0, want.1))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+fn expected_tree(w: World) -> List[String] {
+    let mut out: List[String] = list.new()
+    for b in 0u64 .. BRANCHES {
+        for n in nodes_of(w.snap[b]) {
+            let mut line = branch_name(b)
+            string.push(mut line, " | ")
+            string.push(mut line, n.path)
+            string.push(mut line, " | ")
+            string.push(mut line, n.sha.hex)
+            list.push(mut out, take line)
+        }
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+fn same_lines(law: String, what: String, take got: List[String], want: List[String]) -> Result[
+    (), String] {
+    let mut mine = take got
+    list.sort_ordered(mut mine)
+    let mut i: u64 = 0
+    while i < list.len(mine) || i < list.len(want) {
+        let g: String = if i < list.len(mine) {
+            string.from(mine[i])
+        } else {
+            "(nothing)"
+        }
+        let m: String = if i < list.len(want) {
+            string.from(want[i])
+        } else {
+            "(nothing)"
+        }
+        if g != m {
+            return Error("\(law): \(what): the mirror has [\(g)] where the model has [\(m)]")
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+/// entries_follow_mirror, checked against whatever the last call left in `w.last`.
+fn check_mirror(w: World, what: String) -> Result[(), String] {
+    same_lines("entries_follow_mirror", what, clone(w.last.entries), expected_entries(w))
+}
+
+fn check_tree(w: World, what: String) -> Result[(), String] {
+    same_lines("entries_follow_mirror (tree)", what, clone(w.last.tree), expected_tree(w))
+}
+
+/// Answers the effects of the last commit as the Directory's executor would.
+fn follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) -> Result[(),
+    String] waits {
+    for effect in effects {
+        match effect {
+            Queue(item) => match item {
+                ParseConfig(branch, sha) => {
+                    let b = branch_index(branch)
+                    let ver = match find_file(w.snap[b], ".pages.yml") {
+                        Some(i) => w.snap[b][i].ver,
+                        None => continue,
+                    }
+                    if file_sha(ver).hex != sha.hex {
+                        continue
+                    }
+                    let mut errors: List[iface.ConfigError] = list.new()
+                    if variant_of(ver) == 2 {
+                        list.push(mut errors, iface.ConfigError(path: string.new(),
+                            message: "bad"))
+                    }
+                    for round in 0u64 .. 2 {
+                        if round == 1 && std.rand.below(mut w.rng, 4) != 0 {
+                            break
+                        }
+                        must(mut db, mut w, Config(iface.ConfigPut(branch: string.from(branch),
+                            sha: file_sha(ver), config: typed_config(variant_of(ver)), errors: clone(
+                            errors))), "a config put")?
+                        w.configs += 1
+                        let next: List[iface.RepoEffect] = clone(w.last.effects)
+                        follow(mut db, mut w, take next)?
+                    }
+                },
+                Sync(branch, _) => {
+                    w.resyncs += 1
+                    let _ = sync(mut db, mut w, branch_index(branch), false)?
+                },
+                _ => {},
+            },
+            Wake(_) => {},
+        }
+    }
+    Ok(())
+}
+
+/// One whole sync of branch `b` to GitHub's head: the tree in `Stage` batches, the text the
+/// mirror wants, then the seal. With `chaos` it may stop before the seal. Answers whether it
+/// sealed.
+fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, String] waits {
+    let files = copy_files(w.gh[b])
+    let target = commit_sha(w.commits[b])
+    let mut nodes = nodes_of(files)
+    must(mut db, mut w, Look, "a look")?
+    let mut shown: List[String] = clone(w.last.entries)
+    list.sort_ordered(mut shown)
+    std.rand.shuffle(mut w.rng, mut nodes)
+    let stop_at: u64 = if chaos && std.rand.below(mut w.rng, 5) == 0 {
+        std.rand.below(mut w.rng, list.len(nodes) + 2)
+    } else {
+        1000000
+    }
+    let mut seq: u32 = 0
+    let mut texts: List[String] = list.new()
+    let mut at: u64 = 0
+    let mut sent: u64 = 0
+    while at < list.len(nodes) || seq == 0 {
+        if sent >= stop_at {
+            w.abandoned += 1
+            return Ok(false)
+        }
+        let n = 1 + std.rand.below(mut w.rng, 6)
+        let mut items: List[iface.MirrorItem] = list.new()
+        let mut paths: List[String] = list.new()
+        while at < list.len(nodes) && list.len(items) < n {
+            list.push(mut paths, string.from(nodes[at].path))
+            let node: iface.TreeNode = clone(nodes[at])
+            list.push(mut items, Node(take node))
+            at += 1
+        }
+        for p in send(mut db, mut w, b, target, seq, Stage, take items)? {
+            list.push(mut texts, string.from(paths[wide(p)]))
+        }
+        seq += 1
+        sent += 1
+    }
+    for path in texts {
+        let i = match find_file(files, path) {
+            Some(i) => i,
+            None => {
+                return Error(string.from("the mirror wants the text of a directory"))
+            },
+        }
+        let mut items: List[iface.MirrorItem] = list.new()
+        for part in parts_of(files[i]) {
+            let p: iface.TextPart = clone(part)
+            list.push(mut items, Text(take p))
+            if list.len(items) == 3 {
+                let _ = send(mut db, mut w, b, target, seq, Stage, replace(mut items,
+                    list.new()))?
+                seq += 1
+            }
+        }
+        if list.len(items) > 0 {
+            let _ = send(mut db, mut w, b, target, seq, Stage, take items)?
+            seq += 1
+        }
+    }
+    same_lines("entries_follow_mirror", "staged rows showed before the seal", clone(
+        w.last.entries), shown)?
+    if sent + 1 == stop_at {
+        w.abandoned += 1
+        return Ok(false)
+    }
+    let sealed = commit_sha(w.commits[b])
+    must(mut db, mut w, Seal(branch_name(b), take sealed), "a seal")?
+    w.seals += 1
+    w.snap[b] = take files
+    w.mirrored[b] = true
+    w.head[b] = w.commits[b]
+    let effects: List[iface.RepoEffect] = clone(w.last.effects)
+    follow(mut db, mut w, take effects)?
+    Ok(true)
+}
+
+const POOL: u64 = 16
+
+fn pool(i: u64) -> String {
+    let paths = ["posts/a.json", "posts/b.json", "posts/c.json", "posts/sub/d.json",
+        "posts/sub/deep/e.json", "posts/drafts/f.json", "posts/x.md", "posts/.gitkeep",
+        "docs/g.md", "docs/h.md", "docs/sub/i.md", "data/site.json", "media/p.png", "readme.txt",
+        "top.json", ".pages.yml"]
+    string.from(paths[i])
+}
+
+/// GitHub moves: a file of branch `b` is added, changed or removed in a new commit. Answers the
+/// path.
+fn commit(mut w: World, b: u64) -> String {
+    let path = pool(std.rand.below(mut w.rng, POOL))
+    w.commits[b] = w.next_commit
+    w.next_commit += 1
+    match find_file(w.gh[b], path) {
+        Some(i) => {
+            if std.rand.below(mut w.rng, 3) == 0 {
+                let last = list.len(w.gh[b]) - 1
+                list.swap(mut w.gh[b], i, last)
+                let _ = list.pop(mut w.gh[b])
+            } else {
+                w.gh[b][i].ver = w.next_ver
+                w.next_ver += 1
+            }
+        },
+        None => {
+            list.push(mut w.gh[b], GhFile(path: string.from(path), ver: w.next_ver))
+            w.next_ver += 1
+        },
+    }
+    take path
+}
+
+/// The Directory patches one path of a mirrored branch after a commit of its own: the node,
+/// then the text the mirror wants.
+fn patch(mut db: store.Db, mut w: World, b: u64) -> Result[(), String] waits {
+    let path = commit(mut w, b)
+    let i = match find_file(w.gh[b], path) {
+        Some(i) => i,
+        None => {
+            // The commit removed the path. Removals reach the mirror in a sync.
+            let _ = sync(mut db, mut w, b, false)?
+            return Ok(())
+        },
+    }
+    let f = GhFile(path: string.from(path), ver: w.gh[b][i].ver)
+    let target = commit_sha(w.commits[b])
+    let mut items: List[iface.MirrorItem] = list.new()
+    let mut alone: List[GhFile] = list.new()
+    list.push(mut alone, GhFile(path: string.from(path), ver: f.ver))
+    for n in nodes_of(alone) {
+        let node: iface.TreeNode = clone(n)
+        list.push(mut items, Node(take node))
+    }
+    let last = list.len(items) - 1
+    let want = send(mut db, mut w, b, target, 0, Patch, take items)?
+    match find_file(w.snap[b], path) {
+        Some(j) => {
+            w.snap[b][j].ver = f.ver
+        },
+        None => list.push(mut w.snap[b], GhFile(path: string.from(path), ver: f.ver)),
+    }
+    let mut effects: List[iface.RepoEffect] = list.new()
+    for p in want {
+        if wide(p) != last {
+            return Error(string.from("the mirror wants the text of a directory"))
+        }
+        for part in parts_of(f) {
+            let one: iface.TextPart = clone(part)
+            let mut text: List[iface.MirrorItem] = list.new()
+            list.push(mut text, Text(take one))
+            let _ = send(mut db, mut w, b, target, 0, Patch, take text)?
+            for e in w.last.effects {
+                let kept: iface.RepoEffect = clone(e)
+                list.push(mut effects, take kept)
+            }
+        }
+    }
+    w.patches += 1
+    follow(mut db, mut w, take effects)
+}
+
+// ---- entries_follow_mirror -------------------------------------------------------------------
+fn mirror_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, String] waits {
+    let (take db0, take w0) = open(c, r, seed)?
+    let mut db = take db0
+    let mut w = take w0
+    for _ in 0u64 .. turns {
+        let b = std.rand.below(mut w.rng, BRANCHES)
+        let op = std.rand.below(mut w.rng, 10)
+        if op < 4 {
+            let _ = commit(mut w, b)
+        } else if op < 8 || !w.mirrored[b] {
+            let _ = sync(mut db, mut w, b, true)?
+        } else {
+            patch(mut db, mut w, b)?
+        }
+        must(mut db, mut w, Look, "a look")?
+        check_mirror(w, "after a turn")?
+        check_tree(w, "after a turn")?
+    }
+    Ok(take w)
+}
+
+/// After any sequence of batches and a seal, `entries` is the model's extraction over the
+/// mirrored files under the mirrored config, and nothing staged shows before its seal.
+@test
+fn entries_follow_mirror(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut seals: u64 = 0
+    let mut patches: u64 = 0
+    let mut abandoned: u64 = 0
+    let mut configs: u64 = 0
+    let mut resyncs: u64 = 0
+    for seed in 1u64 .. 9 {
+        let w = mirror_schedule(c, r, seed, 150)?
+        seals += w.seals
+        patches += w.patches
+        abandoned += w.abandoned
+        configs += w.configs
+        resyncs += w.resyncs
+    }
+    if seals < 100 || patches < 20 || abandoned < 10 || configs < 20 || resyncs < 5 {
+        return Error(
+            "entries_follow_mirror: the schedules did not reach every case: \(seals) seals, \(patches) patches, \(abandoned) abandoned syncs, \(configs) config puts, \(resyncs) refresh syncs")
+    }
+    Ok(())
+}
+
+// ---- ingest_duplicate_is_inert ---------------------------------------------------------------
+fn repo_ref() -> iface.RepoRef {
+    iface.RepoRef(id: iface.RepoId(id: 7), owner_id: 1, owner: "o", name: "r")
+}
+
+fn random_event(mut w: World) -> iface.RepoEvent {
+    let b = std.rand.below(mut w.rng, BRANCHES)
+    let kind = std.rand.below(mut w.rng, 8)
+    if kind < 5 {
+        let after: u64 = if std.rand.below(mut w.rng, 3) == 0 {
+            w.head[b]
+        } else {
+            w.commits[b]
+        }
+        return Push(iface.PushEvent(repo: repo_ref(), branch: branch_name(b), before: None,
+            after: Some(commit_sha(after)), added: list.new(), modified: list.new(),
+            removed: list.new(), truncated: false))
+    }
+    if kind < 7 {
+        return BranchDelete(iface.BranchDeleteEvent(repo: repo_ref(), branch: branch_name(b)))
+    }
+    WorkflowRun(iface.WorkflowRunEvent(repo: repo_ref(), run_id: 5, workflow: "w.yml",
+        head_branch: branch_name(b), head_sha: commit_sha(w.commits[b]), status: Completed,
+        conclusion: None, html_url: "u", updated_ms: w.now))
+}
+
+fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, String] waits {
+    let (take db0, take w0) = open(c, r, seed)?
+    let mut db = take db0
+    let mut w = take w0
+    let mut seen: List[String] = list.new()
+    for _ in 0u64 .. turns {
+        let b = std.rand.below(mut w.rng, BRANCHES)
+        let op = std.rand.below(mut w.rng, 10)
+        if op < 2 {
+            let _ = commit(mut w, b)
+            continue
+        }
+        if op < 4 {
+            let _ = sync(mut db, mut w, b, false)?
+            continue
+        }
+        let mut id = string.from("delivery-")
+        string.push_u64(mut id, std.rand.below(mut w.rng, 40))
+        let event = random_event(mut w)
+        must(mut db, mut w, Look, "a look")?
+        let before: Bytes = clone(w.last.state)
+        let first = !has(seen, id)
+        let sent: iface.RepoEvent = clone(event)
+        must(mut db, mut w, Ingest(string.from(id), take sent), "a delivery")?
+        if !same_reply(w.last.reply, Done) {
+            return Error(string.from("ingest_duplicate_is_inert: a delivery was not answered Done"))
+        }
+        if !first {
+            w.replays += 1
+            if list.len(w.last.effects) > 0 || w.last.run {
+                return Error("ingest_duplicate_is_inert: the second delivery of \(id) had effects")
+            }
+            if list.compare_bytes(before, w.last.state) != Equal {
+                return Error("ingest_duplicate_is_inert: the second delivery of \(id) changed the mirror")
+            }
+            continue
+        }
+        list.push(mut seen, string.from(id))
+        // The first delivery does what the model says, so an ingest that does nothing at all
+        // does not pass for inert.
+        match event {
+            Push(push) => {
+                let pb = branch_index(push.branch)
+                let known = w.mirrored[pb] && match push.after {
+                    Some(a) => a.hex == commit_sha(w.head[pb]).hex,
+                    None => true,
+                }
+                let mut syncs: u64 = 0
+                for e in w.last.effects {
+                    if let Queue(Sync(name, Pushed)) = e {
+                        if name == push.branch {
+                            syncs += 1
+                        }
+                    }
+                }
+                if known && list.len(w.last.effects) > 0 {
+                    return Error(string.from(
+                        "ingest_duplicate_is_inert: a push of the mirrored head queued work"))
+                }
+                if !known && (syncs != 1 || list.len(w.last.effects) != 1) {
+                    return Error(string.from(
+                        "ingest_duplicate_is_inert: a push of a new head did not queue one sync"))
+                }
+                let effects: List[iface.RepoEffect] = clone(w.last.effects)
+                follow(mut db, mut w, take effects)?
+            },
+            BranchDelete(gone) => {
+                let gb = branch_index(gone.branch)
+                w.deletes += 1
+                w.snap[gb] = list.new()
+                w.mirrored[gb] = false
+                w.head[gb] = 0
+                if list.len(w.last.effects) > 0 {
+                    return Error(string.from(
+                        "ingest_duplicate_is_inert: a branch delete had effects"))
+                }
+            },
+            WorkflowRun(_) => {
+                if !w.last.run || list.len(w.last.effects) > 0 {
+                    return Error(string.from(
+                        "ingest_duplicate_is_inert: a workflow run was not handed on once"))
+                }
+            },
+        }
+        must(mut db, mut w, Look, "a look")?
+        same_lines("ingest_duplicate_is_inert", "after a first delivery", clone(w.last.entries),
+            expected_entries(w))?
+        same_lines("ingest_duplicate_is_inert (tree)", "after a first delivery", clone(
+            w.last.tree), expected_tree(w))?
+    }
+    Ok(take w)
+}
+
+/// A delivery id is applied once. Its second delivery, whatever it carries, queues nothing and
+/// leaves every row as it was; its first does what the model says.
+@test
+fn ingest_duplicate_is_inert(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut replays: u64 = 0
+    let mut deletes: u64 = 0
+    let mut seals: u64 = 0
+    for seed in 1u64 .. 7 {
+        let w = ingest_schedule(c, r, seed, 220)?
+        replays += w.replays
+        deletes += w.deletes
+        seals += w.seals
+    }
+    if replays < 200 || deletes < 20 || seals < 100 {
+        return Error(
+            "ingest_duplicate_is_inert: the schedules did not reach every case: \(replays) replays, \(deletes) deletes, \(seals) seals")
+    }
+    Ok(())
+}
+
+// ---- page_is_stable --------------------------------------------------------------------------
+/// The order §2.5 gives a listing: a missing or null value, then booleans, then numbers as
+/// `f64`, then text by its first 128 bytes with ASCII letters lowercased. A list sorts as its
+/// first element.
+fn class_of(v: Option[iface.Value]) -> u64 {
+    match v {
+        None => 0,
+        Some(x) => match x {
+            Null => 0,
+            Bool(_) => 1,
+            Int(_) => 2,
+            Float(_) => 2,
+            Text(_) => 3,
+            Many(xs) => if list.len(xs) == 0 {
+                0
+            } else {
+                let first: iface.Value = clone(xs[0])
+                class_of(Some(take first))
+            },
+        },
+    }
+}
+
+fn number_of(v: iface.Value) -> f64 {
+    match v {
+        Int(i) => float.from_int(i),
+        Float(f) => f,
+        Many(xs) => number_of(xs[0]),
+        _ => 0.0,
+    }
+}
+
+fn truth_of(v: iface.Value) -> bool {
+    match v {
+        Bool(b) => b,
+        Many(xs) => truth_of(xs[0]),
+        _ => false,
+    }
+}
+
+fn head_of(v: iface.Value) -> String {
+    match v {
+        Text(s) => {
+            let mut out = string.from(if string.byte_len(s) > 128 {
+                string.slice(s, 0, 128)
+            } else {
+                string.slice(s, 0, string.byte_len(s))
+            })
+            string.make_ascii_lower(mut out)
+            take out
+        },
+        Many(xs) => head_of(xs[0]),
+        _ => string.new(),
+    }
+}
+
+fn model_before(a: Option[iface.Value], b: Option[iface.Value]) -> Order {
+    let ca = class_of(a)
+    let cb = class_of(b)
+    if ca != cb {
+        return order.compare(ca, cb)
+    }
+    if let Some(x) = a {
+        if let Some(y) = b {
+            if ca == 1 {
+                return order.compare(truth_of(x), truth_of(y))
+            }
+            if ca == 2 {
+                let p = number_of(x)
+                let q = number_of(y)
+                if float.lt(p, q) {
+                    return Less
+                }
+                if float.lt(q, p) {
+                    return Greater
+                }
+                return Equal
+            }
+            if ca == 3 {
+                return order.compare(head_of(x), head_of(y))
+            }
+        }
+    }
+    Equal
+}
+
+type Listed {
+    path: String,
+    ver: u64,
+    value: Option[iface.Value]
+}
+
+/// The value the model sorts a file by: a kept field of a document that parsed, else the file
+/// name for `name` and the path for `path`.
+fn listed_value(c: MColl, f: GhFile, by: String) -> Option[iface.Value] {
+    let parsed = match shape_of(f.path, f.ver) {
+        Good => true,
+        Fat => true,
+        _ => false,
+    }
+    if parsed && has(c.kept, by) {
+        if let Some(take v) = doc_value(f.ver, by) {
+            return Some(take v)
+        }
+    }
+    if by == "name" {
+        return Some(Text(leaf_of(f.path)))
+    }
+    if by == "path" {
+        return Some(Text(string.from(f.path)))
+    }
+    None
+}
+
+fn lowered(s: String) -> String {
+    let mut out = string.from(s)
+    string.make_ascii_lower(mut out)
+    take out
+}
+
+fn model_matches(c: MColl, f: GhFile, search: String) -> bool {
+    if string.byte_len(search) == 0 {
+        return true
+    }
+    let needle = lowered(search)
+    if std.string.contains(lowered(f.path), needle) {
+        return true
+    }
+    for name in c.search {
+        if let Some(Text(s)) = listed_value(c, f, name) {
+            if std.string.contains(lowered(s), needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The whole listing of one folder, in order: one line per item.
+fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, sort: String,
+    descending: bool) -> List[String] {
+    let parent: String = if string.byte_len(folder) == 0 {
+        string.from(c.path)
+    } else {
+        string.from(folder)
+    }
+    let by: String = if string.byte_len(sort) == 0 {
+        string.from(c.sort)
+    } else {
+        string.from(sort)
+    }
+    let mut rows: List[Listed] = list.new()
+    for f in files {
+        if member(c, f.path) && dir_of(f.path) == parent && model_matches(c, f, search) {
+            list.push(mut rows, Listed(path: string.from(f.path), ver: f.ver, value: listed_value(
+                c, f, by)))
+        }
+    }
+    list.sort(mut rows, fn(a: Listed, b: Listed) -> Order {
+        let first = model_before(a.value, b.value)
+        if first != Equal {
+            return first
+        }
+        order.compare(a.path, b.path)
+    })
+    let mut dirs: List[String] = list.new()
+    if c.subfolders {
+        for d in dirs_of(files) {
+            if dir_of(d) == parent && (string.byte_len(search) == 0 || std.string.contains(
+                lowered(d), lowered(search))) {
+                if let Some(_) = below(c, d) {
+                    list.push(mut dirs, string.from(d))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut dirs)
+    let mut file_lines: List[String] = list.new()
+    for row in rows {
+        let mut line = string.from("entry ")
+        string.push(mut line, row.path)
+        string.push(mut line, " ")
+        string.push(mut line, file_sha(row.ver).hex)
+        list.push(mut file_lines, take line)
+    }
+    let mut dir_lines: List[String] = list.new()
+    for d in dirs {
+        let mut line = string.from("folder ")
+        string.push(mut line, d)
+        list.push(mut dir_lines, take line)
+    }
+    if descending {
+        list.reverse(mut file_lines)
+        list.reverse(mut dir_lines)
+    }
+    let mut out: List[String] = list.new()
+    if c.folders_first {
+        for l in dir_lines {
+            list.push(mut out, string.from(l))
+        }
+    }
+    for l in file_lines {
+        list.push(mut out, string.from(l))
+    }
+    if !c.folders_first {
+        for l in dir_lines {
+            list.push(mut out, string.from(l))
+        }
+    }
+    take out
+}
+
+fn page_lines(page: repo_kernel.CollectionPage) -> List[String] {
+    let mut out: List[String] = list.new()
+    for item in page.items {
+        match item {
+            Dir(path) => {
+                let mut line = string.from("folder ")
+                string.push(mut line, path)
+                list.push(mut out, take line)
+            },
+            Entry(path, row) => {
+                let mut line = string.from("entry ")
+                string.push(mut line, path)
+                string.push(mut line, " ")
+                string.push(mut line, row.sha.hex)
+                list.push(mut out, take line)
+            },
+        }
+    }
+    take out
+}
+
+fn encoded_len[V: codec](v: V) -> u64 {
+    let mut out: Bytes = list.new()
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[V]), v, mut out)
+    list.len(out)
+}
+
+/// Asks for one page and holds it against the model's slice and the frame bound.
+fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, folder: String,
+    search: String, sort: String, descending: bool, page: u32, size: u32) -> Result[(), String]
+    waits {
+    let args = repo_kernel.CollectionArgs(branch: branch_name(b), name: string.from(c.name),
+        folder: string.from(folder), search: string.from(search), sort: string.from(sort),
+        dir: if descending {
+            Desc
+        } else {
+            Asc
+        }, page: page, size: size)
+    must(mut db, mut w, Page(take args, image_max), "a page")?
+    let all = model_listing(c, w.snap[b], folder, search, sort, descending)
+    let from: u64 = wide(page) * wide(size)
+    let mut want: List[String] = list.new()
+    let mut at = from
+    while at < from + wide(size) && at < list.len(all) {
+        list.push(mut want, string.from(all[at]))
+        at += 1
+    }
+    let what = "\(c.name) folder [\(folder)] search [\(search)] sort [\(sort)] descending \(descending) page \(page) size \(size)"
+    let got = match w.last.page {
+        Some(p) => p,
+        None => {
+            return Error(string.from("harness: no page"))
+        },
+    }
+    if got.total != list.len(all) {
+        return Error("page_is_stable: \(what): total \(got.total), the model has \(list.len(all))")
+    }
+    let lines = page_lines(got)
+    let mut i: u64 = 0
+    while i < list.len(lines) || i < list.len(want) {
+        let g: String = if i < list.len(lines) {
+            string.from(lines[i])
+        } else {
+            "(nothing)"
+        }
+        let m: String = if i < list.len(want) {
+            string.from(want[i])
+        } else {
+            "(nothing)"
+        }
+        if g != m {
+            return Error("page_is_stable: \(what): row \(i) is [\(g)] where the model has [\(m)]")
+        }
+        i += 1
+    }
+    for item in got.items {
+        let one = encoded_len(item)
+        if one > repo_kernel.ENTRY_ITEM_MAX {
+            return Error("page_is_stable: \(what): one row takes \(one) bytes")
+        }
+    }
+    let taken = encoded_len(got)
+    if taken > image_max {
+        return Error("page_is_stable: \(what): the page takes \(taken) bytes, a frame holds \(image_max)")
+    }
+    Ok(())
+}
+
+/// A page's rows are the model's sort and slice for every sort, direction, search, folder and
+/// page, and a page of the largest size the view allows fits one frame with the fattest rows
+/// the mirror can hold.
+@test
+fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
+    // §7.3: 262,144 − 5 × (8,192 + 48) − 24 − 16 at the default `socket.max_frame`.
+    let image_max = repo_kernel.image_max_of(262144)
+    if image_max != 220904 {
+        return Error("page_is_stable: the frame bound is \(image_max), §7.3 says 220,904")
+    }
+    let (take db0, take w0) = open(c, r, 11)?
+    let mut db = take db0
+    let mut w = take w0
+    // Branch 0: two collections with folders, ties, missing values and files that do not parse.
+    list.push(mut w.gh[0], GhFile(path: ".pages.yml", ver: 900))
+    let mut ver: u64 = 20
+    for i in 0u64 .. 170 {
+        let mut path = string.from(if i % 6 == 5 {
+            "posts/sub/e"
+        } else if i % 29 == 7 {
+            "posts/zed/e"
+        } else {
+            "posts/e"
+        })
+        string.push_u64(mut path, (i * 37) % 170)
+        string.push(mut path, ".json")
+        if ver % 17 == 0 {
+            ver += 1
+        }
+        list.push(mut w.gh[0], GhFile(path: take path, ver: ver))
+        ver += 1
+    }
+    for i in 0u64 .. 45 {
+        let mut path = string.from(if i % 7 == 3 {
+            "notes/Alpha/n"
+        } else if i % 11 == 5 {
+            "notes/beta/N"
+        } else if i % 2 == 0 {
+            "notes/N"
+        } else {
+            "notes/n"
+        })
+        string.push_u64(mut path, i)
+        string.push(mut path, ".md")
+        list.push(mut w.gh[0], GhFile(path: take path, ver: ver))
+        ver += 2
+    }
+    // Branch 1: the fattest rows the mirror holds: long paths, fields over the limit, and
+    // sort text that ties in its first 128 bytes.
+    list.push(mut w.gh[1], GhFile(path: ".pages.yml", ver: 900))
+    for i in 0u64 .. 140 {
+        let mut path = string.from("posts/")
+        string.push(mut path, std.string.repeat("p", 1000))
+        string.push_u64(mut path, (i * 13) % 140)
+        string.push(mut path, ".json")
+        list.push(mut w.gh[1], GhFile(path: take path, ver: FAT + i))
+    }
+    w.commits[0] = 1
+    w.commits[1] = 2
+    for b in 0u64 .. BRANCHES {
+        if !sync(mut db, mut w, b, false)? {
+            return Error(string.from("harness: the sync did not seal"))
+        }
+    }
+    let colls = match model_config(3) {
+        Some(take cs) => take cs,
+        None => {
+            return Error(string.from("harness: no config"))
+        },
+    }
+    let largest = repo_kernel.page_rows_max(image_max, repo_kernel.ENTRY_ITEM_MAX)
+    let mut pages: u64 = 0
+    for ci in 0u64 .. 2 {
+        let coll = colls[ci]
+        let folders = if ci == 0 {
+            ["", "posts/sub"]
+        } else {
+            ["", "notes/Alpha"]
+        }
+        for folder in folders {
+            for sort in ["", "title", "n", "draft", "name", "nope"] {
+                for search in ["", "title 1", "E1", "zzz"] {
+                    for descending in [false, true] {
+                        let all = list.len(model_listing(coll, w.snap[0], folder, search, sort,
+                            descending))
+                        let last: u32 = int.narrow(all / 7)
+                        for page in [0u32, 1u32, last, last + 1u32] {
+                            check_page(mut db, mut w, image_max, coll, 0, folder, search, sort,
+                                descending, page, 7)?
+                            pages += 1
+                        }
+                        for page in 0u32 .. 4 {
+                            check_page(mut db, mut w, image_max, coll, 0, folder, search, sort,
+                                descending, page, largest)?
+                            pages += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for sort in ["", "title", "name"] {
+        for descending in [false, true] {
+            for page in 0u32 .. 3 {
+                check_page(mut db, mut w, image_max, colls[0], 1, "", "", sort, descending, page,
+                    largest)?
+            }
+        }
+    }
+    // One row more than fits is refused, not cut short.
+    act(mut db, mut w, Page(repo_kernel.CollectionArgs(branch: branch_name(1), name: "posts",
+        folder: string.new(), search: string.new(), sort: string.new(), dir: Asc, page: 0,
+        size: largest + 1), image_max))?
+    if !w.refused {
+        return Error(string.from("page_is_stable: a page larger than a frame was not refused"))
+    }
+    if pages < 1000 {
+        return Error(string.from("harness: too few pages"))
+    }
+    Ok(())
+}

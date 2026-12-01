@@ -1,0 +1,109 @@
+// The entry-field extractor the mirror uses until `index/` (K6) lands: JSON files and JSON
+// front matter. Every other format answers a parse error, so its entries list by file name.
+fn json_value(x: std.json.Json) -> Option[iface.Value] {
+    match x {
+        Null => Some(Null),
+        False => Some(Bool(false)),
+        True => Some(Bool(true)),
+        Num(_) => match std.json.as_i64(x) {
+            Some(i) => Some(Int(i)),
+            None => match std.json.as_f64(x) {
+                Some(f) => Some(Float(f)),
+                None => None,
+            },
+        },
+        Str(t) => Some(Text(string.from(text.as_string(t)))),
+        Arr(items) => {
+            let mut out: List[iface.Value] = list.new()
+            let mut i: u64 = 0
+            while let Some(item) = indexed.get(items, i) {
+                if let Some(take v) = json_value(item) {
+                    list.push(mut out, take v)
+                }
+                i += 1
+            }
+            Some(Many(take out))
+        },
+        Obj(_) => None,
+    }
+}
+
+/// The value named `name` in `x`: a member, or a member of a nested object named with dots.
+fn json_field(x: std.json.Json, name: String) -> Option[iface.Value] {
+    let members = match x {
+        Obj(ms) => ms,
+        _ => {
+            return None
+        },
+    }
+    if let Some(hit) = std.json.find(members, name) {
+        return json_value(hit)
+    }
+    let dot = std.string.find(name, 0, ".")?
+    let inner = std.json.find(members, string.slice(name, 0, dot))?
+    json_field(inner, string.slice(name, dot + 1, string.byte_len(name)))
+}
+
+fn json_cells(doc: String, names: List[String]) -> Result[List[iface.FieldCell], String] {
+    region r {
+        let parsed = match std.json.parse(r, doc) {
+            Ok(j) => j,
+            Error(_) => {
+                return Error("The file is not valid JSON.")
+            },
+        }
+        let mut out: List[iface.FieldCell] = list.new()
+        for name in names {
+            if let Some(take value) = json_field(parsed, name) {
+                list.push(mut out, iface.FieldCell(name: string.from(name), value: take value))
+            }
+        }
+        Ok(take out)
+    }
+}
+
+/// The text between the fences of a file's front matter, or `None` when it has none. A fence
+/// is a whole line.
+fn front_matter(text: String, open: String, close: String) -> Option[String] {
+    let mut head = string.from(open)
+    string.push(mut head, "\n")
+    if !std.string.starts_with(text, head) {
+        return None
+    }
+    let mut fence = string.from("\n")
+    string.push(mut fence, close)
+    let end = std.string.find(text, string.byte_len(open), fence)?
+    let after = end + string.byte_len(fence)
+    if after < string.byte_len(text) && string.as_bytes(text)[after] != 10u8 && string.as_bytes(
+        text)[after] != 13u8 {
+        return None
+    }
+    Some(string.from(string.slice(text, string.byte_len(head), end + 1)))
+}
+
+/// `names` of a `Json` file or of the front matter of a `JsonFrontmatter` file. A file with no
+/// front matter has no fields.
+pub fn json_fields(item: iface.ContentItem, names: List[String], text: Bytes) -> Result[List[
+    iface.FieldCell], String] {
+    let copy_of: Bytes = clone(text)
+    let doc = match string.from_utf8(take copy_of) {
+        Ok(take s) => take s,
+        Error(_) => {
+            return Error("The file is not UTF-8 text.")
+        },
+    }
+    match item.format {
+        Json => json_cells(doc, names),
+        JsonFrontmatter => {
+            let fences: (String, String) = match item.delimiters {
+                Some(d) => (string.from(d.0), string.from(d.1)),
+                None => ("---", "---"),
+            }
+            match front_matter(doc, fences.0, fences.1) {
+                Some(inner) => json_cells(inner, names),
+                None => Ok(list.new()),
+            }
+        },
+        _ => Error("This format is not indexed yet."),
+    }
+}
