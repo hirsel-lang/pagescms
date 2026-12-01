@@ -16,3 +16,17 @@ for m in $members; do
         "$hirsel" test "$m" --locked --test-timeout 300
     fi
 done
+
+# The M0 browser gate's dev Places (e2e/dev) build against copies of `iface` and `kernel/repo`,
+# made here as e2e/harness/stack.ts makes them, so a kernel change that breaks them fails here.
+dev=e2e/dev
+for m in iface kernel/repo; do
+    rm -rf "${dev:?}/$m"
+    mkdir -p "$(dirname "$dev/$m")"
+    cp -r "$m" "$dev/$m"
+    rm -rf "$dev/$m/.hirsel-core" "$dev/$m/.hirsel-dev"
+done
+for m in repo directory; do
+    echo "== check e2e/dev/$m"
+    (cd "$dev" && "$hirsel" check "$m" --locked)
+done
