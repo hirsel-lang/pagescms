@@ -935,16 +935,26 @@ pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, ent
 
 // ---- Structural ops and actions ----------------------------------------------------------------
 /// Enqueues one commit of several files: the structural content and media calls of §2.5.
-/// Whether `g` allows the change `f`: a write or removal of its path, a folder's `.gitkeep`, or
-/// the move of its path to its destination.
-fn ob_covers(g: Allowed, f: NewFile) -> bool {
+/// Whether `g` allows the change `f`: a write or removal of its path, a folder's `.gitkeep`, the
+/// move of its path to its destination, or one of the translation moves `carried` with it.
+fn ob_covers(g: Allowed, carried: List[RenameStep], f: NewFile) -> bool {
     let path = string.from(g.decision.path)
     if string.byte_len(path) == 0 {
         return false
     }
     match f.change {
         MoveFrom(old) => match view g.decision.dest {
-            Some(dest) => old == path && f.path == dest,
+            Some(dest) => {
+                if old == path && f.path == dest {
+                    return true
+                }
+                for step in carried {
+                    if step.path == old && step.new_path == f.path {
+                        return true
+                    }
+                }
+                false
+            },
             None => false,
         },
         Write(_) => match g.ask {
@@ -976,8 +986,21 @@ pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, ask: NewOp
     if list.len(ask.files) == 0 {
         return refuse(Invalid(string.from("The change names no file.")))
     }
+    // A move of an entry carries its translations (`entry_moves`); a commit moves all or none.
+    let carried: List[RenameStep] = match view g.ask {
+        EntryMove(collection, _, _) => match view g.decision.dest {
+            Some(dest) => tr_moves(tx, t, load_config(tx, t.deps.mirror, g.branch)?, g.branch,
+                collection, g.decision.path, dest)?,
+            None => list.new(),
+        },
+        _ => list.new(),
+    }
+    if list.len(carried) > 0 && list.len(ask.files) != list.len(carried) + 1 {
+        return refuse(Invalid(string.from(
+            "A rename moves the entry and its translations together.")))
+    }
     for f in ask.files {
-        if !ob_covers(g, f) {
+        if !ob_covers(g, carried, f) {
             return refuse(PermissionDenied(string.from(DENIED)))
         }
         ob_path_free(tx, t, g.branch, f.path)?

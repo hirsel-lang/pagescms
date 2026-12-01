@@ -120,9 +120,7 @@ pub type RenameStep: codec + send {
 }
 
 /// `entry.rename_plan`: the files a rename of the entry at `path` to `new_path` moves together,
-/// the entry first. In a collection with one file per locale the others are the entry's
-/// existing translations, in the config's locale order, each moved to the new path encoded for
-/// its own locale; a rename cannot change the entry's locale. Nothing is written.
+/// the entry first, then its translations (`tr_moves`). Nothing is written.
 pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch: String,
     collection: String, path: String, new_path: String) -> Result[List[RenameStep], Fault] {
     ob_live(tx, t)?
@@ -135,6 +133,44 @@ pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch:
     }
     let mut out: List[RenameStep] = list.new()
     list.push(mut out, RenameStep(path: string.from(allowed.path), new_path: string.from(target)))
+    for step in tr_moves(tx, t, cfg, branch, collection, allowed.path, target)? {
+        list.push(mut out, clone(step))
+    }
+    Ok(take out)
+}
+
+/// The files a rename or move of the entry `g` allows writes as one commit: the entry on `sha`,
+/// then its translations (`tr_moves`) on the blobs the mirror holds.
+pub fn entry_moves(tx: store.Tx, t: DraftTables, g: Allowed, sha: iface.Sha) -> Result[List[
+    NewFile], Fault] {
+    let EntryMove(collection, _, _) = view g.ask else {
+        return refuse(Invalid(string.from("The change moves no entry.")))
+    }
+    let Some(dest) = view g.decision.dest else {
+        return refuse(Invalid(string.from("The move names no destination")))
+    }
+    let mut out: List[NewFile] = list.new()
+    list.push(mut out, NewFile(path: string.from(dest), base: Some(clone(sha)), change: MoveFrom(
+        string.from(g.decision.path))))
+    let cfg = load_config(tx, t.deps.mirror, g.branch)?
+    for step in tr_moves(tx, t, cfg, g.branch, collection, g.decision.path, dest)? {
+        let Some(node) = st(store.fetch(tx, t.deps.mirror.tree, (string.from(g.branch), string.from(
+            step.path))))? else {
+            return refuse(Unavailable(string.from("A translation is missing.")))
+        }
+        list.push(mut out, NewFile(path: string.from(step.new_path), base: Some(clone(node.sha)),
+            change: MoveFrom(string.from(step.path))))
+    }
+    Ok(take out)
+}
+
+/// The translations a move of the entry at `path` to `target` carries along. In a collection
+/// with one file per locale they are the entry's existing translations, in the config's locale
+/// order, each moved to `target` encoded for its own locale; a move cannot change the entry's
+/// locale. Elsewhere there are none.
+fn tr_moves(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], branch: String,
+    collection: String, path: String, target: String) -> Result[List[RenameStep], Fault] {
+    let mut out: List[RenameStep] = list.new()
     let Some(c) = view cfg else {
         return Ok(take out)
     }
@@ -149,7 +185,7 @@ pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch:
         return Ok(take out)
     }
     let root = tr_ok(canon_path(item.path))?
-    let own = tr_ok(locale_of(item, i18n, rule, root, allowed.path))?
+    let own = tr_ok(locale_of(item, i18n, rule, root, path))?
     let next = tr_ok(locale_of(item, i18n, rule, root, target))?
     let Some(code) = view own else {
         return refuse(Invalid(string.from("Entry path does not match its configured locale path")))
@@ -161,7 +197,7 @@ pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch:
     if !same {
         return refuse(Invalid(string.from("A rename keeps the entry in its locale.")))
     }
-    let old_plain = tr_canonical(item, i18n, rule, root, allowed.path)?
+    let old_plain = tr_canonical(item, i18n, rule, root, path)?
     let new_plain = tr_canonical(item, i18n, rule, root, target)?
     for locale in i18n.locales {
         if locale.code == code {
