@@ -1,15 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
-import {
-  keepPreviousData,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
 import { Trans as UiTrans, useLingui } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import PlusIcon from '@hugeicons/core-free-icons/Add01Icon'
 import ArrowDownIcon from '@hugeicons/core-free-icons/ArrowDown01Icon'
-import { getSignInAllowlist, updateSignInAllowlist } from '#/client/api/admin'
-import { queryKeys } from '#/client/queries/keys'
+import { useDirectoryCall } from '#/place'
+import {
+  DirectoryCallError,
+  settled,
+} from '#/features/account/directory-session'
+import { useLastView } from './use-last-view'
 import {
   allowlistRuleSchema,
   parseAllowlistEmails,
@@ -58,7 +57,6 @@ import { AllowlistTable } from './allowlist-table'
 
 export function SignInAllowlist() {
   const { t } = useLingui()
-  const client = useQueryClient()
   const [search, setSearch] = useState('')
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(1)
@@ -78,29 +76,33 @@ export function SignInAllowlist() {
     }, 250)
     return () => clearTimeout(timer)
   }, [search])
-  const list = useQuery({
-    queryKey: [...queryKeys.admin(), 'allowlist', { query, page }],
-    queryFn: () => getSignInAllowlist({ query, page }),
-    placeholderData: keepPreviousData,
-    retry: false,
+  const list = useLastView('admin_allowlist', {
+    search: query,
+    page: BigInt(page),
   })
-  const lastData = useRef<typeof list.data>(undefined)
-  useEffect(() => {
-    if (list.data && !list.isPlaceholderData) lastData.current = list.data
-  }, [list.data, list.isPlaceholderData])
-  const data = list.data ?? lastData.current
+  const data = list.value
+  const add = useDirectoryCall('admin.allow_add')
+  const addEmails = useDirectoryCall('admin.allow_add_emails')
+  const removal = useDirectoryCall('admin.allow_remove')
   async function save() {
     if (pending || !dialogOpen) return
-    let action: unknown
-    let pattern: string | undefined
+    let run: () => Promise<unknown>
     if (dialog === 'add') {
       const parsed = allowlistRuleSchema.safeParse({ type, value })
       if (!parsed.success) {
         setError(t`Enter a valid rule.`)
         return
       }
-      action = { action: 'add', ...parsed.data }
-      if (parsed.data.type === 'pattern') pattern = parsed.data.value
+      const kind = {
+        tag:
+          parsed.data.type === 'email'
+            ? 'Address'
+            : parsed.data.type === 'domain'
+              ? 'Domain'
+              : 'Pattern',
+      } as const
+      run = async () =>
+        settled(await add.run({ kind, value: parsed.data.value }))
     } else {
       try {
         parseAllowlistEmails(value)
@@ -108,26 +110,22 @@ export function SignInAllowlist() {
         setError(t`Enter valid email addresses.`)
         return
       }
-      action = { action: 'import', emails: value }
+      run = async () => settled(await addEmails.run({ emails: value }))
     }
     setPending(true)
     setError('')
     try {
-      if (pattern) {
-        const { default: safeRegex } = await import('safe-regex2')
-        if (!safeRegex(pattern)) {
-          setError(t`Enter a valid rule.`)
-          return
-        }
-      }
-      await updateSignInAllowlist(action)
+      await run()
       setDialogOpen(false)
       setValue('')
-      await client.invalidateQueries({
-        queryKey: [...queryKeys.admin(), 'allowlist'],
-      })
     } catch (cause) {
-      notifyError(cause, t`Could not update sign-in rules.`)
+      // The Directory judges the rule (an unsafe pattern too, D11): its reason shows in the form.
+      if (
+        cause instanceof DirectoryCallError &&
+        cause.refusal?.tag === 'Invalid'
+      )
+        setError(cause.message)
+      else notifyError(cause, t`Could not update sign-in rules.`)
     } finally {
       setPending(false)
     }
@@ -136,11 +134,8 @@ export function SignInAllowlist() {
     if (!remove || pending) return
     setPending(true)
     try {
-      await updateSignInAllowlist({ action: 'remove', id: remove.id })
+      settled(await removal.run({ id: remove.id }))
       setRemove(null)
-      await client.invalidateQueries({
-        queryKey: [...queryKeys.admin(), 'allowlist'],
-      })
     } catch (cause) {
       notifyError(cause, t`Could not update sign-in rules.`)
     } finally {
@@ -211,31 +206,29 @@ export function SignInAllowlist() {
       <AllowlistTable
         rules={data?.rules}
         query={query}
-        loading={list.isFetching}
-        error={Boolean(list.error)}
+        loading={list.stale || !data}
+        error={Boolean(list.refusal)}
         errorMessage={
           data
-            ? data.query !== query
-              ? t`Could not filter results. Previous results are still shown.`
-              : t`Could not refresh sign-in rules. The displayed results may be out of date.`
+            ? t`Could not filter results. Previous results are still shown.`
             : undefined
         }
-        onRetry={() => void list.refetch()}
+        onRetry={() => window.location.reload()}
         onRemove={setRemove}
       />
-      {data && data.pages > 1 ? (
+      {data && data.pages > 1n ? (
         <div className="flex justify-end gap-2">
           <Button
             variant="outline"
-            disabled={data.page <= 1 || list.isFetching}
-            onClick={() => setPage(data.page - 1)}
+            disabled={data.page <= 1n || list.stale}
+            onClick={() => setPage(Number(data.page) - 1)}
           >
             <UiTrans>Previous</UiTrans>
           </Button>
           <Button
             variant="outline"
-            disabled={data.page >= data.pages || list.isFetching}
-            onClick={() => setPage(data.page + 1)}
+            disabled={data.page >= data.pages || list.stale}
+            onClick={() => setPage(Number(data.page) + 1)}
           >
             <UiTrans>Next</UiTrans>
           </Button>

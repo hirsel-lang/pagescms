@@ -51,27 +51,3 @@ export function parseAllowlistEmails(input: string) {
     throw new Error('Invalid email list')
   return values
 }
-
-export function isEmailAllowed(
-  emailAddress: string,
-  rules: readonly AllowlistRule[],
-  isPatternSafe: (pattern: string) => boolean,
-) {
-  const normalized = emailAddress.trim().toLowerCase()
-  if (!normalized) return false
-  if (!rules.length) return true
-  const domain = normalized.split('@')[1] ?? ''
-  return rules.some((rule) => {
-    if (rule.type === 'email') return rule.value.toLowerCase() === normalized
-    if (rule.type === 'domain')
-      return rule.value.toLowerCase().replace(/^@/, '') === domain
-    try {
-      return (
-        isPatternSafe(rule.value) &&
-        new RegExp(`^(?:${rule.value})$`, 'i').test(normalized)
-      )
-    } catch {
-      return false
-    }
-  })
-}

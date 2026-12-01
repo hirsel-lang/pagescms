@@ -6,7 +6,7 @@ import {
 import { notifyError } from '#/lib/notifications'
 import { Spinner } from '#/components/ui/spinner'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import type { CurrentUser } from '#/lib/authentication'
 import { Link, getRouteApi, useRouter } from '@tanstack/react-router'
 import { formatDistanceToNow } from '#/i18n/dates'
 import { Button } from '#/components/ui/button'
@@ -33,9 +33,16 @@ import { SettingsLayout } from '#/components/settings-layout'
 import { adminNavigation } from '#/features/settings/settings-navigation'
 import { adminColumns } from './admin-loading'
 import { SignInAllowlist } from './sign-in-allowlist'
-import { runAdminAction } from '#/client/api/admin'
-import { adminDashboardQueryOptions } from '#/client/queries/admin'
-import { queryKeys } from '#/client/queries/keys'
+import { AdminSkeleton } from './admin-loading'
+import { useLastView } from './use-last-view'
+import { refusalMessage, some, useDirectoryCall } from '#/place'
+import type { Frozen } from '#/place'
+import { ADMIN_PAGE_SIZE } from '#/place/directory-api'
+import type { AdminRepos, AdminUsers } from '#/place/directory-api'
+import {
+  settled,
+  useAuthentication,
+} from '#/features/account/directory-session'
 
 type CacheTarget = 'all' | 'content' | 'configuration'
 type PendingAction = {
@@ -48,36 +55,102 @@ type PendingAction = {
 const tableClass = 'scrollbar overflow-x-auto rounded-xl border bg-card'
 const cellClass = 'px-4 py-3'
 
+function isoOf(ms: bigint) {
+  return new Date(Number(ms)).toISOString()
+}
+
+/** The two admin views in the shape the page renders. */
+function dashboardFrom(users: Frozen<AdminUsers>, repos: Frozen<AdminRepos>) {
+  return {
+    users: users.users.map((user) => ({
+      id: user.id.ulid,
+      name: user.name,
+      email: user.email.lower,
+      githubLinked: user.github_linked,
+      githubUsername: some(user.github_login) ?? null,
+      createdAt: isoOf(user.created_ms),
+    })),
+    matchingUsers: Number(users.matching),
+    page: Number(users.page),
+    pages: Number(users.pages),
+    repositories: repos.repos.map((repo) => ({
+      source: 'github.com' as const,
+      owner: repo.owner,
+      repo: repo.name,
+      collaborators: Number(repo.collaborators),
+      lastOpenedAt:
+        repo.last_opened_ms.tag === 'Some'
+          ? isoOf(repo.last_opened_ms.value)
+          : null,
+    })),
+    matchingRepositories: Number(repos.matching),
+    repoPage: Number(repos.page),
+    repoPages: Number(repos.pages),
+    pageSize: ADMIN_PAGE_SIZE,
+  }
+}
+
 export function AdminPage() {
+  const deps = getRouteApi('/admin').useSearch()
+  const auth = useAuthentication()
+  const users = useLastView('admin_users', {
+    search: deps.query ?? '',
+    page: BigInt(deps.page ?? 1),
+  })
+  const repos = useLastView('admin_repos', {
+    search: deps.repoQuery ?? '',
+    page: BigInt(deps.repoPage ?? 1),
+  })
+  const refusal = users.refusal ?? repos.refusal
+  if (refusal && (!users.value || !repos.value))
+    throw new Error(refusalMessage(refusal))
+  if (!users.value || !repos.value || !auth.user) return <AdminSkeleton />
+  return (
+    <AdminDashboard
+      data={{
+        ...dashboardFrom(users.value, repos.value),
+        query: deps.query ?? '',
+        repoQuery: deps.repoQuery ?? '',
+        user: auth.user,
+      }}
+      filtering={{ query: users.stale, repoQuery: repos.stale }}
+      filterError={
+        users.refusal || repos.refusal
+          ? { query: Boolean(users.refusal), repoQuery: Boolean(repos.refusal) }
+          : null
+      }
+    />
+  )
+}
+
+function AdminDashboard({
+  data,
+  filtering,
+  filterError,
+}: {
+  data: ReturnType<typeof dashboardFrom> & {
+    query: string
+    repoQuery: string
+    user: CurrentUser
+  }
+  /** A search or page whose view has not answered yet: the previous rows stay. */
+  filtering: { query: boolean; repoQuery: boolean }
+  /** The Directory refused the current search; the previous rows stay. */
+  filterError: { query: boolean; repoQuery: boolean } | null
+}) {
   const { t: _t, i18n: columnsI18n } = useUiMessages()
   const { i18n: dateI18n } = useLingui()
-
-  const deps = getRouteApi('/admin').useLoaderDeps()
-  const { data } = useSuspenseQuery(adminDashboardQueryOptions(deps))
   const router = useRouter()
-  const queryClient = useQueryClient()
   const [query, setQuery] = useState(data.query)
   const [repoQuery, setRepoQuery] = useState(data.repoQuery)
   const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   )
-  const searchVersion = useRef(0)
-  const searchInFlight = useRef(false)
   const searchValues = useRef({ query: data.query, repoQuery: data.repoQuery })
-  const [filtering, setFiltering] = useState({ query: false, repoQuery: false })
-  const [filterError, setFilterError] = useState<{
-    query: boolean
-    repoQuery: boolean
-  } | null>(null)
-  useEffect(
-    () => () => {
-      clearTimeout(searchTimer.current)
-      searchVersion.current += 1
-    },
-    [],
-  )
+  const [typing, setTyping] = useState({ query: false, repoQuery: false })
+  useEffect(() => () => clearTimeout(searchTimer.current), [])
   useEffect(() => {
-    if (!searchTimer.current && !searchInFlight.current) {
+    if (!searchTimer.current) {
       setQuery(data.query)
       setRepoQuery(data.repoQuery)
       searchValues.current = { query: data.query, repoQuery: data.repoQuery }
@@ -87,17 +160,15 @@ export function AdminPage() {
     if (name === 'query') setQuery(value)
     else setRepoQuery(value)
     searchValues.current[name] = value
-    const version = ++searchVersion.current
-    setFiltering((previous) => ({ ...previous, [name]: true }))
-    setFilterError(null)
+    setTyping((previous) => ({ ...previous, [name]: true }))
     clearTimeout(searchTimer.current)
     searchTimer.current = setTimeout(() => {
       searchTimer.current = undefined
-      void applyFilter(version)
+      setTyping({ query: false, repoQuery: false })
+      applyFilter()
     }, 250)
   }
-  async function applyFilter(version: number) {
-    searchInFlight.current = true
+  function applyFilter() {
     const values = { ...searchValues.current }
     const next = {
       query: values.query.trim(),
@@ -105,44 +176,30 @@ export function AdminPage() {
       page: values.query.trim() === data.query ? data.page : 1,
       repoPage: values.repoQuery.trim() === data.repoQuery ? data.repoPage : 1,
     }
-    try {
-      // Fill the destination cache before navigation so filtering never replaces rows with a route skeleton.
-      await queryClient.fetchQuery(adminDashboardQueryOptions(next))
-      if (version !== searchVersion.current) return
-      await router.navigate({
-        to: '/admin',
-        hash: (previous) => previous ?? '',
-        replace: true,
-        resetScroll: false,
-        search: {
-          query: next.query || undefined,
-          repoQuery: next.repoQuery || undefined,
-          page: next.page > 1 ? next.page : undefined,
-          repoPage: next.repoPage > 1 ? next.repoPage : undefined,
-        },
-      })
-      if (version === searchVersion.current) setFilterError(null)
-    } catch {
-      if (version === searchVersion.current) {
-        const queryChanged = next.query !== data.query
-        const repoQueryChanged = next.repoQuery !== data.repoQuery
-        setFilterError({
-          query: queryChanged || !repoQueryChanged,
-          repoQuery: repoQueryChanged || !queryChanged,
-        })
-      }
-    } finally {
-      if (version === searchVersion.current) {
-        searchInFlight.current = false
-        setFiltering({ query: false, repoQuery: false })
-      }
-    }
+    void router.navigate({
+      to: '/admin',
+      hash: (previous) => previous ?? '',
+      replace: true,
+      resetScroll: false,
+      search: {
+        query: next.query || undefined,
+        repoQuery: next.repoQuery || undefined,
+        page: next.page > 1 ? next.page : undefined,
+        repoPage: next.repoPage > 1 ? next.repoPage : undefined,
+      },
+    })
   }
+  // A refused search is asked again by reopening the page's views.
   function retryFilter() {
-    if (!filterError) return
-    setFiltering(filterError)
-    void applyFilter(++searchVersion.current)
+    window.location.reload()
   }
+  const searching = {
+    query: typing.query || filtering.query,
+    repoQuery: typing.repoQuery || filtering.repoQuery,
+  }
+  const revokeUser = useDirectoryCall('admin.revoke_user')
+  const revokeAll = useDirectoryCall('admin.revoke_all')
+  const resetCache = useDirectoryCall('admin.reset_cache')
   const [pending, setPending] = useState<PendingAction | null>(null)
   const [running, setRunning] = useState<string | null>(null)
   const search = {
@@ -155,14 +212,38 @@ export function AdminPage() {
     setPending(null)
     setRunning(value.userId ?? value.target ?? value.action)
     try {
-      const result = await runAdminAction(value)
-      if (result.signedOut) {
+      let signedOut = false
+      let message: string
+      if (value.action === 'reset-cache') {
+        const target = value.target ?? 'all'
+        settled(
+          await resetCache.run({
+            target: {
+              tag:
+                target === 'all'
+                  ? 'All'
+                  : target === 'content'
+                    ? 'Content'
+                    : 'Configuration',
+            },
+          }),
+        )
+        message = _t({ message: 'Cache cleared' })
+      } else if (value.action === 'revoke-all') {
+        signedOut = settled(await revokeAll.run(undefined)).signed_out
+        message = _t({ message: 'All sessions revoked' })
+      } else {
+        signedOut = settled(
+          await revokeUser.run({ uid: { ulid: value.userId ?? '' } }),
+        ).signed_out
+        message = _t({ message: 'User sessions revoked' })
+      }
+      if (signedOut) {
         window.location.assign('/sign-in')
         return
       }
       const { toast } = await import('#/lib/notifications')
-      toast.success(result.message)
-      await queryClient.invalidateQueries({ queryKey: queryKeys.admin() })
+      toast.success(message)
     } catch (cause) {
       notifyError(cause, _t({ message: 'Admin action failed.' }), {
         account: data.user.id,
@@ -176,13 +257,11 @@ export function AdminPage() {
       target: 'content' as const,
       title: _t({ message: 'Content' }),
       description: _t({ message: 'Cached files and directory listings.' }),
-      empty: !data.metrics.hasContent,
     },
     {
       target: 'configuration' as const,
       title: _t({ message: 'Configuration' }),
       description: _t({ message: 'Cached repository configurations.' }),
-      empty: !data.metrics.hasConfigurations,
     },
   ]
   function clear(target: CacheTarget) {
@@ -282,7 +361,7 @@ export function AdminPage() {
           <div className="flex flex-wrap items-center gap-2">
             <SearchInput
               groupClassName="w-48"
-              loading={filtering.query}
+              loading={searching.query}
               loadingLabel={_t({ message: 'Filtering users' })}
               maxLength={100}
               aria-label={_t({ message: 'Search users' })}
@@ -314,7 +393,7 @@ export function AdminPage() {
         </div>
         <div className={tableClass}>
           <table
-            aria-busy={filtering.query}
+            aria-busy={searching.query}
             className="w-full text-left text-sm"
           >
             <thead className="border-b text-muted-foreground">
@@ -393,7 +472,7 @@ export function AdminPage() {
                       'Could not filter results. Previous results are still shown.',
                   })}
                   onRetry={retryFilter}
-                  retrying={filtering.query}
+                  retrying={searching.query}
                 />
               ) : null}
             </tbody>
@@ -422,7 +501,7 @@ export function AdminPage() {
           </h2>
           <SearchInput
             groupClassName="w-48"
-            loading={filtering.repoQuery}
+            loading={searching.repoQuery}
             loadingLabel={_t({ message: 'Filtering repositories' })}
             maxLength={100}
             aria-label={_t({ message: 'Search repositories' })}
@@ -433,7 +512,7 @@ export function AdminPage() {
         </div>
         <div className={tableClass}>
           <table
-            aria-busy={filtering.repoQuery}
+            aria-busy={searching.repoQuery}
             className="w-full text-left text-sm"
           >
             <thead className="border-b text-muted-foreground">
@@ -472,7 +551,7 @@ export function AdminPage() {
                       'Could not filter results. Previous results are still shown.',
                   })}
                   onRetry={retryFilter}
-                  retrying={filtering.repoQuery}
+                  retrying={searching.repoQuery}
                 />
               ) : null}
             </tbody>
@@ -505,7 +584,7 @@ export function AdminPage() {
           <Button
             aria-busy={running === 'all'}
             variant="destructive"
-            disabled={running !== null || cacheRows.every((row) => row.empty)}
+            disabled={running !== null}
             onClick={() => clear('all')}
           >
             <UiTrans>Clear all</UiTrans>
@@ -531,7 +610,7 @@ export function AdminPage() {
               <Button
                 aria-busy={running === row.target}
                 variant="destructive"
-                disabled={running !== null || row.empty}
+                disabled={running !== null}
                 onClick={() => clear(row.target)}
               >
                 <UiTrans>Clear</UiTrans>
@@ -570,4 +649,4 @@ export function AdminPage() {
     </SettingsLayout>
   )
 }
-export { AdminSkeleton } from './admin-loading'
+export { AdminSkeleton }

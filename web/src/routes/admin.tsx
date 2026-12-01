@@ -2,12 +2,7 @@ import { msg } from '@lingui/core/macro'
 import { translateMessage } from '#/i18n/message'
 import { AdminPage } from '#/features/admin/admin-page'
 import { pageTitle } from '#/lib/page-title'
-import {
-  createFileRoute,
-  redirect,
-  lazyRouteComponent,
-} from '@tanstack/react-router'
-import { adminDashboardQueryOptions } from '#/client/queries/admin'
+import { createFileRoute, lazyRouteComponent } from '@tanstack/react-router'
 import { requireConfirmedProfile } from '#/features/account/require-profile'
 
 export interface AdminSearch {
@@ -40,29 +35,9 @@ export const Route = createFileRoute('/admin')({
         ? search.page
         : undefined,
   }),
-  loaderDeps: ({ search }) => ({
-    query: search.query ?? '',
-    page: search.page ?? 1,
-    repoQuery: search.repoQuery ?? '',
-    repoPage: search.repoPage ?? 1,
-  }),
-  loader: async ({ context, deps, location }) => {
-    try {
-      await requireConfirmedProfile(context.queryClient, location.href)
-      await context.queryClient.ensureQueryData(
-        adminDashboardQueryOptions(deps),
-      )
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === 'Authentication required'
-      ) {
-        throw redirect({
-          href: `/sign-in?redirect=${encodeURIComponent(location.href)}`,
-        })
-      }
-      throw error
-    }
+  // The pages follow the `admin_*` views; a non-admin sees the Directory's refusal.
+  loader: async ({ location }) => {
+    await requireConfirmedProfile(location.href)
   },
   pendingMs: 100,
   pendingComponent: lazyRouteComponent(

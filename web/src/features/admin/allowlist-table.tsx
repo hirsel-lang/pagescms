@@ -1,5 +1,6 @@
 import { Trans as UiTrans, useLingui } from '@lingui/react/macro'
-import type { getSignInAllowlist } from '#/client/api/admin'
+import type { Frozen } from '#/place'
+import type { AllowRule } from '#/place/directory-api'
 import { Button } from '#/components/ui/button'
 import { Skeleton } from '#/components/ui/skeleton'
 import {
@@ -12,7 +13,7 @@ import {
   TableRow,
 } from '#/components/ui/table'
 
-type Rule = Awaited<ReturnType<typeof getSignInAllowlist>>['rules'][number]
+type Rule = Frozen<AllowRule>
 
 export function AllowlistTable({
   rules,
@@ -23,7 +24,7 @@ export function AllowlistTable({
   onRetry,
   onRemove,
 }: {
-  rules?: Rule[]
+  rules?: readonly Rule[]
   query?: string
   loading?: boolean
   error?: boolean
@@ -58,9 +59,9 @@ export function AllowlistTable({
           {rules?.map((rule) => (
             <TableRow key={rule.id}>
               <TableCell>
-                {rule.type === 'email'
+                {rule.kind.tag === 'Address'
                   ? t`Email`
-                  : rule.type === 'domain'
+                  : rule.kind.tag === 'Domain'
                     ? t`Domain`
                     : t`Pattern`}
               </TableCell>
