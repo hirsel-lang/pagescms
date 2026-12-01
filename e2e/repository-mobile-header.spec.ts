@@ -173,9 +173,6 @@ for (const width of [320, 390, 767]) {
         const run = header.getByRole('button', { name: 'Run', exact: true })
         await expect(run).toBeEnabled()
         await expect(
-          header.getByRole('button', { name: 'Refresh action runs' }),
-        ).toBeVisible()
-        await expect(
           page.getByRole('textbox', { name: 'Search action runs' }),
         ).toBeVisible()
         const filter = page.getByRole('combobox', {

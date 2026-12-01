@@ -4,15 +4,8 @@ import {
 } from '@lingui/react/macro'
 
 import { HugeiconsIcon } from '@hugeicons/react'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '#/components/ui/tooltip'
 import ChevronDown from '@hugeicons/core-free-icons/ChevronDownIcon'
 import Play from '@hugeicons/core-free-icons/PlayIcon'
-import ReloadIcon from '@hugeicons/core-free-icons/ReloadIcon'
 import { SearchInput } from '#/components/search-input'
 import { Button } from '#/components/ui/button'
 import { Skeleton } from '#/components/ui/skeleton'
@@ -32,31 +25,8 @@ export function ActionsSkeleton() {
 
   const { t: _t } = useUiMessages()
 
-  const refresh = (
-    <TooltipProvider>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="inline-flex">
-            <Button
-              disabled
-              size="icon"
-              variant="outline"
-              aria-label={_t({ message: 'Refresh action runs' })}
-            >
-              <HugeiconsIcon aria-hidden="true" icon={ReloadIcon} />
-            </Button>
-          </span>
-        </TooltipTrigger>
-        <TooltipContent>
-          <UiTrans>Refresh</UiTrans>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
-
   const toolbar = (
     <>
-      <span className="hidden md:contents">{refresh}</span>
       <Select disabled value="all">
         <SelectTrigger
           aria-label={_t({ message: 'Filter runs by action' })}
@@ -82,7 +52,6 @@ export function ActionsSkeleton() {
       toolbar={toolbar}
       actions={
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-          <span className="md:hidden">{refresh}</span>
           <Button
             disabled
             aria-label={_t({ message: 'Run' })}
