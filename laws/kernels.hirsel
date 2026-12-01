@@ -1,7 +1,8 @@
 // The one place the sim meets the kernels: each port input (`port.hirsel`) is mapped to the
 // entry point of `kernel/directory` or `kernel/repo` that serves it, in the caller's
 // transaction. An input no kernel serves yet answers `Unlanded`, which every cross law
-// reports as its failure.
+// reports as its failure. A `Job` the Directory hands out leaves with the step; the sim's
+// executor (`executor.hirsel`) runs it and ends it with `JobDone`.
 //
 // `kernel/directory` serves every input: `Start`, `SignIn` and `RevokeUser` (K1:
 // `identity.hirsel`), `Hook` and `Tick` (K2: `repos.hirsel`), `Open` and `Token`
@@ -53,11 +54,11 @@ fn dir_granted(step: directory_kernel.GrantedStep) -> DirOut {
             Turned(why) => list.push(mut notes, Refused(end.req, clone(why))),
         }
     }
-    DirOut(effects: clone(step.effects), notes: take notes)
+    DirOut(effects: clone(step.effects), notes: take notes, jobs: list.new())
 }
 
 fn dir_effects(take effects: List[iface.DirectoryEffect]) -> DirOut {
-    DirOut(effects: take effects, notes: list.new())
+    DirOut(effects: take effects, notes: list.new(), jobs: list.new())
 }
 
 pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Result[DirOut,
@@ -108,10 +109,11 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
                 let turn = directory_kernel.answer(mut tx, t.repos, now_ms,
                     directory_kernel.Answered(ticket: clone(ticket), answer: clone(
                     answer))) ?=> dir_repos_fault
-                if let Some(_) = turn.job {
-                    return Error(Unlanded("the port has no executor for a claimed job"))
+                let mut out = dir_effects(clone(turn.effects))
+                if let Some(job) = turn.job {
+                    list.push(mut out.jobs, Job(repo: job.repo_id, work: clone(job.work)))
                 }
-                return Ok(dir_effects(clone(turn.effects)))
+                return Ok(take out)
             }
             let step = directory_kernel.identity_answer(mut tx, t.identity, now_ms,
                 directory_kernel.DeleteAnswer(ticket: clone(ticket), answer: clone(
@@ -127,7 +129,7 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
                         "sign-in refused"))),
                 }
             }
-            Ok(DirOut(effects: clone(step.effects), notes: take notes))
+            Ok(DirOut(effects: clone(step.effects), notes: take notes, jobs: list.new()))
         },
         Tick => {
             let mut effects = directory_kernel.delete_resume(mut tx, t.identity, now_ms,
@@ -139,6 +141,8 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             }
             Ok(dir_effects(take effects))
         },
+        JobDone(id) => Ok(dir_effects(directory_kernel.job_done(mut tx, t.repos, now_ms,
+            id) ?=> dir_repos_fault)),
         Hook(event, op) => Ok(dir_effects(directory_kernel.accept(mut tx, t.repos, now_ms,
             directory_kernel.Accept(event: clone(event), op: clone(op))) ?=> dir_repos_fault)),
         Open(req, sid, owner, name) => Ok(dir_granted(directory_kernel.granted_begin(mut tx, t.all,

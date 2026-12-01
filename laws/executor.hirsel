@@ -1,0 +1,577 @@
+// The sim's executor (docs/DESIGN.md §2.7): what the Directory shell does with a claimed `Job`.
+// It holds no rows. A run is the memory of one job: it asks the Repo and GitHub one thing at a
+// time, and each answer picks the next ask, until it completes or releases the lease. A crash
+// of the Directory process throws every run away; the lease then runs out in the Repo and the
+// item is claimed again.
+//
+// An op becomes one commit through the git data API: the op's files and text from the Repo's
+// outbox, the branch head and its tree for the base check, a blob per new text, a tree, a
+// commit, and the move of the branch. A sync stages the head's tree and the text the Repo
+// wants, then seals it. The branch list is read and put. This executor has no YAML parser, so
+// a config parse ends with one error and no `Config`.
+//
+// Every GitHub request carries one credential the sim seeds. Choosing between a user's token
+// and an installation's is the Directory's (S3) and is not modelled here.
+const EXEC_RETRY_MS: u64 = 2000
+
+/// How often a commit is built again after the branch moved under it.
+const EXEC_TRIES: u32 = 3
+
+const EXEC_NODES: u64 = 100
+
+/// Text parts per batch: three parts of `PART_MAX` fit `BATCH_MAX`.
+const EXEC_PARTS: u32 = 3
+
+pub type ExecAsk = ToRepo(iface.RepoCall) | ToGitHub(iface.GitHubRequest)
+
+/// `Over(true)`: the Repo answered the `complete` or `release`, or the lease is no longer this
+/// run's, so the Directory claims again (`job_done`). `Over(false)`: the run gave up and the
+/// lease runs out.
+pub type ExecStep = Ask(ExecAsk) | Over(bool)
+
+type ExecPhase = OpRow | OpFiles | OpPart | OpHead | OpTree | OpLatest | OpPatch | OpBlob
+    | OpNewTree | OpCommit | OpMove | SyHead | SyTree | SyNodes(u64, u64) | SyBlob | SyText | SySeal
+    | BrPage | BrPut | CfPut | Ending
+
+pub type ExecRun {
+    repo: iface.RepoId,
+    work: iface.Work,
+    cred: iface.Cred,
+    phase: ExecPhase,
+    branch: String,
+    row: Option[iface.OutboxRow],
+    files: List[iface.OpFile],
+    /// The text of each file read so far, empty for a file that puts none.
+    texts: List[Bytes],
+    /// The text being read or sent, and its next part.
+    data: Bytes,
+    part: u32,
+    head: iface.Sha,
+    tree: iface.Sha,
+    /// The file the next blob is for, or the wanted node the next text is for.
+    at: u64,
+    blobs: List[iface.FileSha],
+    commit: iface.Sha,
+    tries: u32,
+    /// The path whose blob on the branch is not the one the author saw.
+    latest: Option[iface.FileSha],
+    nodes: List[iface.TreeNode],
+    seq: u32,
+    want: List[iface.TreeNode],
+    heads: List[iface.BranchHead],
+    page: u32
+}
+
+fn exec_target(run: ExecRun) -> github.Target {
+    Id(run.repo.id)
+}
+
+fn exec_repo(mut run: ExecRun, take phase: ExecPhase, take call: iface.RepoCall) -> ExecStep {
+    run.phase = take phase
+    Ask(ToRepo(take call))
+}
+
+fn exec_github(mut run: ExecRun, take phase: ExecPhase, take req: iface.GitHubRequest) -> ExecStep {
+    run.phase = take phase
+    Ask(ToGitHub(take req))
+}
+
+fn exec_finish(mut run: ExecRun, take result: iface.ItemResult) -> ExecStep {
+    let call: iface.RepoCall = Complete(run.work.lease, take result)
+    exec_repo(mut run, Ending, take call)
+}
+
+fn exec_release(mut run: ExecRun, now_ms: u64, wait_ms: u64) -> ExecStep {
+    let call: iface.RepoCall = Release(run.work.lease, now_ms + wait_ms)
+    exec_repo(mut run, Ending, take call)
+}
+
+fn exec_is_op(run: ExecRun) -> bool {
+    match run.work.item {
+        GitHubOp(_) => true,
+        _ => false,
+    }
+}
+
+fn exec_reject(mut run: ExecRun, why: String) -> ExecStep {
+    exec_finish(mut run, Op(Rejected(string.from(why))))
+}
+
+/// GitHub refused, or sent something else than its documentation says. An op ends for a
+/// refusal no retry can fix (§2.7); everything else is released and tried again.
+fn exec_failed(mut run: ExecRun, now_ms: u64, why: github.Failure) -> ExecStep {
+    match why {
+        Status(status, message, retry_after_s) => {
+            if let Some(s) = retry_after_s {
+                let secs: u64 = int.widen(s)
+                return exec_release(mut run, now_ms, secs * 1000)
+            }
+            if !exec_is_op(run) || status == 429 || status >= 500 {
+                return exec_release(mut run, now_ms, EXEC_RETRY_MS)
+            }
+            if status == 401 || status == 403 {
+                return exec_finish(mut run, Op(Denied))
+            }
+            exec_reject(mut run, message)
+        },
+        Malformed(what) => {
+            if exec_is_op(run) {
+                return exec_reject(mut run, what)
+            }
+            exec_release(mut run, now_ms, EXEC_RETRY_MS)
+        },
+    }
+}
+
+pub fn exec_begin(repo: iface.RepoId, work: iface.Work, take cred: iface.Cred) -> Option[(ExecRun,
+    ExecStep)] {
+    let mut run = ExecRun(repo: repo, work: clone(work), cred: take cred, phase: Ending,
+        branch: string.new(), row: None, files: list.new(), texts: list.new(), data: list.new(),
+        part: 0, head: iface.Sha(hex: string.new()), tree: iface.Sha(hex: string.new()), at: 0,
+        blobs: list.new(), commit: iface.Sha(hex: string.new()), tries: 0, latest: None,
+        nodes: list.new(), seq: 0, want: list.new(), heads: list.new(), page: 1)
+    let step = match work.item {
+        GitHubOp(op) => exec_repo(mut run, OpRow, OutboxOp(op)),
+        Sync(branch, _) => {
+            run.branch = string.from(branch)
+            let req = github.branch_ref(run.cred, exec_target(run), branch)
+            exec_github(mut run, SyHead, take req)
+        },
+        Branches => {
+            let req = github.branches(run.cred, exec_target(run), 1)
+            exec_github(mut run, BrPage, take req)
+        },
+        ParseConfig(branch, sha) => {
+            let mut errors: List[iface.ConfigError] = list.new()
+            list.push(mut errors, iface.ConfigError(path: string.new(), message: string.from(
+                "The sim's executor has no parser.")))
+            exec_repo(mut run, CfPut, ConfigPut(iface.ConfigPut(branch: string.from(branch),
+                sha: clone(sha), config: None, errors: take errors)))
+        },
+        // The Directory applies its own items and never hands them out.
+        _ => return None,
+    }
+    Some((take run, take step))
+}
+
+fn exec_op_id(run: ExecRun) -> iface.OpId {
+    match run.work.item {
+        GitHubOp(op) => op,
+        _ => iface.OpId(n: 0),
+    }
+}
+
+// ---- An op: one commit --------------------------------------------------------------------------
+/// Reads the text of every file that puts one, part by part, then asks for the branch head.
+fn exec_op_texts(mut run: ExecRun) -> ExecStep {
+    loop {
+        let i = list.len(run.texts)
+        if i >= list.len(run.files) {
+            break
+        }
+        let count: u32 = match run.files[i].change {
+            Put(n, _) => n,
+            _ => 0,
+        }
+        if run.part < count {
+            let call: iface.RepoCall = OutboxPart(exec_op_id(run), int.narrow(i), run.part)
+            return exec_repo(mut run, OpPart, take call)
+        }
+        list.push(mut run.texts, replace(mut run.data, list.new()))
+        run.part = 0
+    }
+    exec_op_head(mut run)
+}
+
+fn exec_op_head(mut run: ExecRun) -> ExecStep {
+    run.at = 0
+    run.blobs = list.new()
+    let req = github.branch_ref(run.cred, exec_target(run), run.branch)
+    exec_github(mut run, OpHead, take req)
+}
+
+fn exec_blob_at(nodes: List[iface.TreeNode], path: String) -> Option[iface.Sha] {
+    for n in nodes {
+        if n.path == path {
+            if let File = n.kind {
+                return Some(clone(n.sha))
+            }
+        }
+    }
+    None
+}
+
+/// The base check (§2.7): each file's path must hold the blob its author saw. `MoveFrom(old)`
+/// is checked at `old`. Answers the first path that holds another blob, or why the op cannot
+/// be a commit at all.
+fn exec_op_based(run: ExecRun, nodes: List[iface.TreeNode]) -> Result[Option[iface.FileSha],
+    String] {
+    for f in run.files {
+        let at: String = match f.change {
+            MoveFrom(old) => string.from(old),
+            _ => string.from(f.path),
+        }
+        let seen: Option[iface.Sha] = clone(f.base)
+        match (take seen, exec_blob_at(nodes, at)) {
+            (None, None) => {},
+            (None, Some(take held)) => return Ok(Some(iface.FileSha(path: take at,
+                sha: take held))),
+            (Some(_), None) => return Error("\(at) is no longer on the branch."),
+            (Some(take base), Some(take held)) => if base != held {
+                return Ok(Some(iface.FileSha(path: take at, sha: take held)))
+            },
+        }
+    }
+    Ok(None)
+}
+
+/// A blob for each new text, then the tree.
+fn exec_op_blobs(mut run: ExecRun) -> ExecStep {
+    while run.at < list.len(run.files) {
+        let puts = match run.files[run.at].change {
+            Put(_, _) => true,
+            _ => false,
+        }
+        if puts {
+            let req = github.create_blob(run.cred, exec_target(run), run.texts[run.at])
+            return exec_github(mut run, OpBlob, take req)
+        }
+        run.at += 1
+    }
+    let mut changes: List[github.TreeChange] = list.new()
+    let mut put: u64 = 0
+    let files: List[iface.OpFile] = clone(run.files)
+    for f in files {
+        match f.change {
+            Put(_, _) => {
+                list.push(mut changes, Write(string.from(f.path), clone(run.blobs[put].sha)))
+                put += 1
+            },
+            Remove => list.push(mut changes, Erase(string.from(f.path))),
+            MoveFrom(old) => {
+                let Some(base) = f.base else {
+                    return exec_reject(mut run, "A move names no blob.")
+                }
+                list.push(mut changes, Write(string.from(f.path), clone(base)))
+                list.push(mut changes, Erase(string.from(old)))
+            },
+        }
+    }
+    let req = github.create_tree(run.cred, exec_target(run), run.tree, changes)
+    exec_github(mut run, OpNewTree, take req)
+}
+
+fn exec_part_count(size: u64) -> u32 {
+    int.narrow((size + iface.PART_MAX - 1) / iface.PART_MAX)
+}
+
+/// The parts of `run.data` from `run.part`, as many as fit one batch.
+fn exec_text_items(mut run: ExecRun, path: String, sha: iface.Sha, mut items: List[
+    iface.MirrorItem]) {
+    let size = list.len(run.data)
+    let of = exec_part_count(size)
+    let mut n: u32 = 0
+    while n < EXEC_PARTS && run.part < of {
+        let done: u64 = int.widen(run.part)
+        let lo = done * iface.PART_MAX
+        let mut hi = lo + iface.PART_MAX
+        if hi > size {
+            hi = size
+        }
+        let mut data: Bytes = list.new()
+        list.append(mut data, list.slice(run.data, lo, hi))
+        list.push(mut items, Text(iface.TextPart(path: string.from(path), sha: clone(sha),
+            n: run.part, of: of, data: take data)))
+        run.part += 1
+        n += 1
+    }
+}
+
+/// Puts the latest text of the conflicting path into the mirror, then ends the op `Conflict`.
+fn exec_op_patch(mut run: ExecRun, first: bool) -> ExecStep {
+    let held: Option[iface.FileSha] = clone(run.latest)
+    let Some(latest) = take held else {
+        return Over(false)
+    }
+    let mut items: List[iface.MirrorItem] = list.new()
+    if first {
+        list.push(mut items, Node(iface.TreeNode(path: string.from(latest.path), sha: clone(
+            latest.sha), size: list.len(run.data), kind: File)))
+    } else if run.part >= exec_part_count(list.len(run.data)) {
+        return exec_finish(mut run, Op(Conflict(string.from(latest.path), clone(latest.sha))))
+    }
+    exec_text_items(mut run, latest.path, latest.sha, mut items)
+    let call: iface.RepoCall = MirrorApply(iface.MirrorBatch(branch: string.from(run.branch),
+        target: clone(run.head), seq: 0, mode: Patch, by: None, items: take items))
+    exec_repo(mut run, OpPatch, take call)
+}
+
+// ---- A sync -------------------------------------------------------------------------------------
+fn exec_stage(mut run: ExecRun, take phase: ExecPhase, take items: List[iface.MirrorItem]) ->
+    ExecStep {
+    let call: iface.RepoCall = MirrorApply(iface.MirrorBatch(branch: string.from(run.branch),
+        target: clone(run.head), seq: run.seq, mode: Stage, by: None, items: take items))
+    exec_repo(mut run, take phase, take call)
+}
+
+/// Stages the next nodes from `from`. The first batch goes out even when the tree is empty:
+/// it is what starts the sync.
+fn exec_sy_nodes(mut run: ExecRun, from: u64) -> ExecStep {
+    let mut to = from + EXEC_NODES
+    if to > list.len(run.nodes) {
+        to = list.len(run.nodes)
+    }
+    let mut items: List[iface.MirrorItem] = list.new()
+    for i in from .. to {
+        list.push(mut items, Node(clone(run.nodes[i])))
+    }
+    exec_stage(mut run, SyNodes(from, to), take items)
+}
+
+/// The text of the next wanted node, or the seal when the Repo has it all.
+fn exec_sy_text(mut run: ExecRun) -> ExecStep {
+    if run.at >= list.len(run.want) {
+        let call: iface.RepoCall = MirrorSeal(string.from(run.branch), clone(run.head))
+        return exec_repo(mut run, SySeal, take call)
+    }
+    let req = github.blob(run.cred, exec_target(run), run.want[run.at].sha)
+    exec_github(mut run, SyBlob, take req)
+}
+
+fn exec_sy_parts(mut run: ExecRun) -> ExecStep {
+    if run.part >= exec_part_count(list.len(run.data)) {
+        run.at += 1
+        return exec_sy_text(mut run)
+    }
+    let node: iface.TreeNode = clone(run.want[run.at])
+    let mut items: List[iface.MirrorItem] = list.new()
+    exec_text_items(mut run, node.path, node.sha, mut items)
+    exec_stage(mut run, SyText, take items)
+}
+
+// ---- Answers ------------------------------------------------------------------------------------
+fn exec_told(mut run: ExecRun, now_ms: u64, take told: iface.RepoReply) -> ExecStep {
+    match (run.phase, told) {
+        (OpRow, Op(row)) => {
+            if let ActionRun(_) = row.kind {
+                return exec_reject(mut run, "The sim's executor dispatches no workflow.")
+            }
+            if let ActionCancel(_) = row.kind {
+                return exec_reject(mut run, "The sim's executor dispatches no workflow.")
+            }
+            run.branch = string.from(row.branch)
+            run.row = Some(clone(row))
+            let call: iface.RepoCall = OutboxFiles(exec_op_id(run), 0)
+            exec_repo(mut run, OpFiles, take call)
+        },
+        (OpFiles, Files(page)) => {
+            for f in page {
+                list.push(mut run.files, clone(f))
+            }
+            let all: u64 = match run.row {
+                Some(row) => int.widen(row.files),
+                None => 0,
+            }
+            if list.len(page) > 0 && list.len(run.files) < all {
+                let call: iface.RepoCall = OutboxFiles(exec_op_id(run), int.narrow(list.len(
+                    run.files)))
+                return exec_repo(mut run, OpFiles, take call)
+            }
+            exec_op_texts(mut run)
+        },
+        (OpPart, Part(got)) => {
+            list.append(mut run.data, got)
+            run.part += 1
+            exec_op_texts(mut run)
+        },
+        (OpPatch, Want(_)) => exec_op_patch(mut run, false),
+        (SyNodes(from, to), Want(positions)) => {
+            for p in positions {
+                let i = from + int.widen(p)
+                if i < to {
+                    list.push(mut run.want, clone(run.nodes[i]))
+                }
+            }
+            run.seq += 1
+            if to < list.len(run.nodes) {
+                return exec_sy_nodes(mut run, to)
+            }
+            run.at = 0
+            exec_sy_text(mut run)
+        },
+        (SyText, Want(_)) => {
+            run.seq += 1
+            exec_sy_parts(mut run)
+        },
+        (SySeal, _) => exec_finish(mut run, Done),
+        (BrPut, _) => exec_finish(mut run, Done),
+        (CfPut, _) => exec_finish(mut run, Done),
+        (Ending, _) => Over(true),
+        _ => exec_release(mut run, now_ms, EXEC_RETRY_MS),
+    }
+}
+
+fn exec_answered(mut run: ExecRun, now_ms: u64, resp: iface.GitHubResponse) -> ExecStep {
+    match run.phase {
+        OpHead => match github.decode_ref(resp) {
+            Ok(take head) => {
+                let req = github.tree(run.cred, exec_target(run), head.hex, true)
+                run.head = take head
+                exec_github(mut run, OpTree, take req)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpTree => match github.decode_tree(resp) {
+            Ok(take tree) => {
+                run.tree = clone(tree.sha)
+                match exec_op_based(run, tree.nodes) {
+                    Ok(None) => exec_op_blobs(mut run),
+                    Ok(Some(take other)) => {
+                        let req = github.blob(run.cred, exec_target(run), other.sha)
+                        run.latest = Some(take other)
+                        exec_github(mut run, OpLatest, take req)
+                    },
+                    Error(why) => exec_reject(mut run, why),
+                }
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpLatest => match github.decode_blob(resp) {
+            Ok(take blob) => {
+                run.data = clone(blob.data)
+                run.part = 0
+                exec_op_patch(mut run, true)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpBlob => match github.decode_created(resp) {
+            Ok(take sha) => {
+                list.push(mut run.blobs, iface.FileSha(path: string.from(run.files[run.at].path),
+                    sha: take sha))
+                run.at += 1
+                exec_op_blobs(mut run)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpNewTree => match github.decode_created(resp) {
+            Ok(take tree) => {
+                let held: Option[iface.OutboxRow] = clone(run.row)
+                let Some(row) = take held else {
+                    return Over(false)
+                }
+                let req = github.create_commit(run.cred, exec_target(run), row.message, tree,
+                    run.head, row.author)
+                exec_github(mut run, OpCommit, take req)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpCommit => match github.decode_created(resp) {
+            Ok(take commit) => {
+                let req = github.update_branch(run.cred, exec_target(run), run.branch, commit)
+                run.commit = take commit
+                exec_github(mut run, OpMove, take req)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        OpMove => match github.decode_ref(resp) {
+            Ok(_) => {
+                let ended = iface.Committed(commit_sha: clone(run.commit), files: clone(run.blobs))
+                exec_finish(mut run, Op(Committed(take ended)))
+            },
+            Error(why) => {
+                // The branch moved since its head was read: the commit is built again on the
+                // new head, with the base check against the new tree.
+                if resp.status == 422 && run.tries + 1 < EXEC_TRIES {
+                    run.tries += 1
+                    return exec_op_head(mut run)
+                }
+                if resp.status == 422 {
+                    return exec_release(mut run, now_ms, EXEC_RETRY_MS)
+                }
+                exec_failed(mut run, now_ms, why)
+            },
+        },
+        SyHead => match github.decode_ref(resp) {
+            Ok(take head) => {
+                let req = github.tree(run.cred, exec_target(run), head.hex, true)
+                run.head = take head
+                exec_github(mut run, SyTree, take req)
+            },
+            Error(why) => {
+                // The branch is gone: there is nothing to mirror, and the branch list says so.
+                if resp.status == 404 {
+                    return exec_finish(mut run, Done)
+                }
+                exec_failed(mut run, now_ms, why)
+            },
+        },
+        SyTree => match github.decode_tree(resp) {
+            Ok(take tree) => {
+                run.nodes = clone(tree.nodes)
+                run.seq = 0
+                exec_sy_nodes(mut run, 0)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        SyBlob => match github.decode_blob(resp) {
+            Ok(take blob) => {
+                run.data = clone(blob.data)
+                run.part = 0
+                exec_sy_parts(mut run)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        BrPage => match github.decode_branches(resp) {
+            Ok(take page) => {
+                let full = list.len(page) >= 100
+                for h in page {
+                    list.push(mut run.heads, clone(h))
+                }
+                if full {
+                    run.page += 1
+                    let req = github.branches(run.cred, exec_target(run), run.page)
+                    return exec_github(mut run, BrPage, take req)
+                }
+                let call: iface.RepoCall = BranchesPut(clone(run.heads), now_ms)
+                exec_repo(mut run, BrPut, take call)
+            },
+            Error(why) => exec_failed(mut run, now_ms, why),
+        },
+        _ => exec_release(mut run, now_ms, EXEC_RETRY_MS),
+    }
+}
+
+/// The answer to the run's last ask. A run whose lease ran out stops: the Repo hands the item
+/// to the next claim.
+pub fn exec_heard(mut run: ExecRun, now_ms: u64, answer: iface.Answer) -> ExecStep {
+    let ending = match run.phase {
+        Ending => true,
+        _ => false,
+    }
+    if now_ms >= run.work.until_ms {
+        return Over(ending)
+    }
+    match answer {
+        Repo(Ok(told)) => exec_told(mut run, now_ms, clone(told)),
+        Repo(Error(Unreachable(_))) => Over(false),
+        Repo(Error(Refused(why))) => {
+            if ending {
+                return Over(true)
+            }
+            match why {
+                Stale(_) => Over(true),
+                Purged => Over(true),
+                Retired => Over(true),
+                _ => exec_release(mut run, now_ms, EXEC_RETRY_MS),
+            }
+        },
+        GitHub(Ok(resp)) => exec_answered(mut run, now_ms, resp),
+        GitHub(Error(_)) => {
+            if ending {
+                return Over(false)
+            }
+            exec_release(mut run, now_ms, EXEC_RETRY_MS)
+        },
+        _ => Over(false),
+    }
+}

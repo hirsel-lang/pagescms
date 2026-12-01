@@ -65,15 +65,37 @@ fn token_audience_is_one_repo() -> Result[(), String] waits {
 /// Bug: a Repo holds work nobody comes for. The Directory forgets that a Repo may have work
 /// after a crash, a lost claim or a lease that ran out, or stops asking while an admitted
 /// user can still enqueue. Oracle: every `Queue` effect a Repo returned, against the `Work`
-/// answers its `claim` entry gave.
+/// answers its `claim` entry gave. The sim's executor runs each claimed job against the GitHub
+/// model, so the schedules include leases completed, released and left to run out.
 @test
 fn work_is_never_stranded() -> Result[(), String] waits {
     let mut queued: u64 = 0
+    let mut completed: u64 = 0
     for seed in 3000u64 .. 3000 + SEEDS {
         let r = play(seed, sized(false, true))
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.stranded)?
         queued += r.queued
+        completed += r.completed
     }
-    reached(queued, "work_is_never_stranded, a queued item")
+    reached(queued, "work_is_never_stranded, a queued item")?
+    reached(completed, "work_is_never_stranded, an item the executor completed")
+}
+
+/// Bug: `repos.open` decides without GitHub's answer. The Directory asks GitHub whether the
+/// user can push and, as the App, which installation covers the repository; when a question
+/// gets no response it opens anyway and writes a row that names no installation, although
+/// one may exist. A question nobody answered ends the open as unavailable, and the next open
+/// asks again (§2.6 step 1). Oracle: the transport failures the sim's wire delivered, against
+/// the opens that ended in the same Directory step.
+@test
+fn open_waits_for_github() -> Result[(), String] waits {
+    let mut unanswered: u64 = 0
+    for seed in 4000u64 .. 4000 + SEEDS {
+        let r = play(seed, sized(false, false))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.open)?
+        unanswered += r.unanswered
+    }
+    reached(unanswered, "open_waits_for_github, an installation question without an answer")
 }

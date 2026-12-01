@@ -221,8 +221,11 @@ fn installation_wanted(tx: store.Tx, t: DirectoryTables, call: GrantedCall, id: 
 
 /// GitHub answered. A repository the user cannot see is one they cannot push to; any other
 /// failure of the user's question ends the call as unavailable. The App's answer names the
-/// installation or leaves it unknown: a deployment with no App, or a repository the App is not
-/// installed on, opens all the same.
+/// installation, or GitHub says there is none to name: 404 for a repository the App is not
+/// installed on, 401 or 403 for a deployment whose App GitHub does not accept. Those open all
+/// the same. A question that got no such answer (no response, a rate limit, a server error, a
+/// body that does not decode) ends the open as unavailable and writes nothing, so the next
+/// open asks again: an installation that exists is never recorded as absent.
 pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: GrantedAnswer) ->
     Result[GrantedStep, IdentityFault] {
     let nothing = GrantedStep(effects: list.new(), ended: None)
@@ -250,10 +253,18 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
     }
     if let Some(held) = call.held {
         let mut seen: RepoSeen = clone(held.seen)
-        if let GitHub(Ok(resp)) = input.answer {
-            if let Ok(found) = github.decode_installation(resp) {
-                seen.installation_id = Some(found.id)
-            }
+        let found = match input.answer {
+            GitHub(Ok(resp)) => github.decode_installation(resp),
+            _ => return Ok(granted_turned(req, Unavailable("GitHub did not answer"))),
+        }
+        match found {
+            Ok(installation) => {
+                seen.installation_id = Some(installation.id)
+            },
+            Error(Status(status, _, None)) => if status != 404 && status != 401 && status != 403 {
+                return Ok(granted_turned(req, Unavailable("GitHub did not answer")))
+            },
+            Error(_) => return Ok(granted_turned(req, Unavailable("GitHub did not answer"))),
         }
         return granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen),
             held.push)

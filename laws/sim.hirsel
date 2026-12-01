@@ -15,6 +15,9 @@
 // GitHub is `models/github.hirsel`: it answers every `GitHub` and `Token` effect and makes the
 // webhook bodies, which the sim delivers to the Directory.
 //
+// A `Job` the Directory hands out is run by `executor.hirsel`. Its asks cross the same wire as
+// the Directory's effects, and a crash of the Directory process ends every run where it is.
+//
 // Seams for the other lanes: `kernels.hirsel` is the only file that names a kernel function;
 // `Report` is what a law reads; a new law is a new field of `Report` set in `note_*`.
 const SECOND: u64 = 1000
@@ -149,6 +152,36 @@ type Pending {
     sent: u64
 }
 
+/// A job the executor is running: what the shell holds in memory and loses in a crash.
+type Running {
+    id: u64,
+    run: ExecRun
+}
+
+/// The first byte of the ticket of an executor's ask; the run's number follows. No kernel's
+/// ticket starts with it.
+const TICKET_EXEC: u8 = 0xE5
+
+fn exec_ticket(id: u64) -> iface.Ticket {
+    let mut raw: Bytes = list.new()
+    list.push(mut raw, TICKET_EXEC)
+    for i in 0u64 .. 8 {
+        list.push(mut raw, int.truncate(id >> (56 - 8 * i)))
+    }
+    iface.Ticket(raw: take raw)
+}
+
+fn exec_run_of(t: iface.Ticket) -> Option[u64] {
+    if list.len(t.raw) != 9 || t.raw[0] != TICKET_EXEC {
+        return None
+    }
+    let mut id: u64 = 0
+    for i in 1u64 .. 9 {
+        id = id * 256 + int.widen(t.raw[i])
+    }
+    Some(id)
+}
+
 type Wire = Outward(iface.DirectoryEffect) | Homeward(iface.Ticket, iface.Answer) | Hooked(
     iface.Event)
 
@@ -165,7 +198,16 @@ type Queued {
     at_ms: u64,
     /// The send of the `claim` whose answer last offered it.
     offered: Option[u64],
+    /// The Directory heard a `claim` answer that offers it, or a `complete` ended it: a Repo
+    /// announces an item again when its lease runs out, and the old holder may still end it.
     claimed: bool
+}
+
+/// A lease a Repo's `claim` gave out, and the item it is for.
+type Leased {
+    place: u64,
+    lease: iface.Lease,
+    item: Bytes
 }
 
 /// When a `Revoke` of this user was applied by this Repo.
@@ -195,7 +237,12 @@ pub type Report {
     after_revoke: u64,
     before_revoke: u64,
     queued: u64,
-    claimed: u64
+    claimed: u64,
+    /// Items a Repo's `complete` ended for the executor.
+    completed: u64,
+    open: Option[String],
+    /// Questions `repos.open` asked GitHub as the App that got no answer.
+    unanswered: u64
 }
 
 pub type Shape {
@@ -221,6 +268,10 @@ type World {
     places: List[Place],
     children: u32,
     pending: List[Pending],
+    runs: List[Running],
+    next_run: u64,
+    /// The credential of every GitHub request the executor makes.
+    exec_cred: Bytes,
     sends: u64,
     flights: List[Flight],
     gh: GitHub,
@@ -228,7 +279,10 @@ type World {
     browsers: List[Browser],
     requests: List[Request],
     next_req: u64,
+    /// The Directory step now running hears that GitHub did not answer.
+    deaf: bool,
     queued: List[Queued],
+    leases: List[Leased],
     delivered: List[Delivered],
     report: Report
 }
@@ -396,7 +450,7 @@ fn send(mut w: World, mut g: Rng, effect: iface.DirectoryEffect, sent: u64) {
 
 /// Takes what a Directory step returned: the effects become rows of the shell and go out.
 fn dir_route(mut w: World, mut g: Rng, take out: DirOut) {
-    let DirOut(effects: take effects, notes: take notes) = take out
+    let DirOut(effects: take effects, notes: take notes, jobs: take jobs) = take out
     for e in effects {
         if let Wake(at) = e {
             w.dir_wake_ms = sooner(w.dir_wake_ms, at)
@@ -409,6 +463,30 @@ fn dir_route(mut w: World, mut g: Rng, take out: DirOut) {
     for n in notes {
         note(mut w, n)
     }
+    for job in jobs {
+        let Some((take run, take step)) = exec_begin(job.repo, job.work, Wrapped(clone(
+            w.exec_cred))) else {
+            continue
+        }
+        let id = w.next_run
+        w.next_run += 1
+        let Ask(take ask) = take step else {
+            continue
+        }
+        exec_send(mut w, mut g, id, run.repo, take ask)
+        list.push(mut w.runs, Running(id: id, run: take run))
+    }
+}
+
+/// An ask of the executor goes out like any effect of the Directory.
+fn exec_send(mut w: World, mut g: Rng, id: u64, repo: iface.RepoId, take ask: ExecAsk) {
+    let effect: iface.DirectoryEffect = match take ask {
+        ToRepo(take call) => CallRepo(exec_ticket(id), repo, take call),
+        ToGitHub(take req) => GitHub(exec_ticket(id), take req),
+    }
+    w.sends += 1
+    list.push(mut w.pending, Pending(effect: clone(effect), sent: w.sends))
+    send(mut w, mut g, effect, w.sends)
 }
 
 /// One Directory step. `Some(refusal)` when the kernel refused the input.
@@ -551,7 +629,10 @@ fn note(mut w: World, n: DirNote) {
             b.uid = Some(clone(uid))
             let _ = list.set(mut w.browsers, r.browser, take b)
         },
-        Opened(_, _, _, _) => {},
+        Opened(_, _, _, _) => if w.deaf {
+            breach(mut w.report.open,
+                "a repository opened on a question GitHub did not answer")
+        },
         Refused(req, _) => {
             let Some(r) = request_of(w, req) else {
                 return
@@ -633,6 +714,8 @@ fn note_entry(mut w: World, at: u64, call: iface.RepoCall, reply: iface.RepoRepl
             if let Claimed(c) = reply {
                 if let Work(work) = c {
                     found = Some(encoded_item(work.item))
+                    list.push(mut w.leases, Leased(place: at, lease: work.lease,
+                        item: encoded_item(work.item)))
                 }
             }
             let Some(item) = take found else {
@@ -647,6 +730,27 @@ fn note_entry(mut w: World, at: u64, call: iface.RepoCall, reply: iface.RepoRepl
                 if hit {
                     let _ = list.set(mut w.queued, i, Queued(place: at, item: clone(item),
                         at_ms: since, offered: Some(sent), claimed: false))
+                }
+                i += 1
+            }
+        },
+        Complete(lease, _) => {
+            w.report.completed += 1
+            let mut ended: Option[Bytes] = None
+            for l in w.leases {
+                if l.place == at && l.lease == lease {
+                    ended = Some(clone(l.item))
+                }
+            }
+            let Some(item) = take ended else {
+                return
+            }
+            let mut i: u64 = 0
+            while i < list.len(w.queued) {
+                if w.queued[i].place == at && !w.queued[i].claimed && w.queued[i].item == item {
+                    let mut q: Queued = clone(w.queued[i])
+                    q.claimed = true
+                    let _ = list.set(mut w.queued, i, take q)
                 }
                 i += 1
             }
@@ -803,7 +907,19 @@ fn hear(mut w: World, mut g: Rng, mut db: store.Db, sent: u64, take ticket: ifac
     }) else {
         return
     }
-    let _ = list.swap_remove(mut w.pending, at)
+    let asked = list.swap_remove(mut w.pending, at)
+    if let Some(id) = exec_run_of(ticket) {
+        exec_hear(mut w, mut g, mut db, id, a)
+        return
+    }
+    if let GitHub(Error(_)) = a {
+        w.deaf = true
+        if let GitHub(_, req) = asked.effect {
+            if let AppJwt = req.cred {
+                w.report.unanswered += 1
+            }
+        }
+    }
     // The Directory now holds the work this answer offers.
     let mut offers = false
     if let Repo(said) = a {
@@ -826,11 +942,34 @@ fn hear(mut w: World, mut g: Rng, mut db: store.Db, sent: u64, take ticket: ifac
         i += 1
     }
     let _ = dir_run(mut w, mut g, mut db, Answer(take ticket, take a))
+    w.deaf = false
+}
+
+/// The executor hears the answer to a run's ask: it asks again, or the run is over and the
+/// Directory is told so when the lease was settled.
+fn exec_hear(mut w: World, mut g: Rng, mut db: store.Db, id: u64, a: iface.Answer) waits {
+    let Some(at) = list.position(w.runs, fn(r: Running) -> bool {
+        r.id == id
+    }) else {
+        return
+    }
+    let Running(run: take held, ..) = list.swap_remove(mut w.runs, at)
+    let mut run = take held
+    match exec_heard(mut run, w.now_ms, a) {
+        Ask(take ask) => {
+            exec_send(mut w, mut g, id, run.repo, take ask)
+            list.push(mut w.runs, Running(id: id, run: take run))
+        },
+        Over(settled) => if settled {
+            let _ = dir_run(mut w, mut g, mut db, JobDone(run.repo))
+        },
+    }
 }
 
 /// The Directory process dies and starts again. Answers on their way back die with it; a
 /// request already out may still arrive, and nobody hears its answer. The new process sends
-/// every unanswered effect again.
+/// every unanswered effect again. The executor's runs die too, and nobody sends their asks
+/// again: each lease runs out and its item is claimed anew.
 fn crash_directory(mut w: World, mut g: Rng, mut db: store.Db) waits {
     let mut kept: List[Flight] = list.new()
     for f in w.flights {
@@ -844,8 +983,14 @@ fn crash_directory(mut w: World, mut g: Rng, mut db: store.Db) waits {
     }
     w.flights = take kept
     w.dir_wake_ms = None
+    w.runs = list.new()
     let mut again: List[Pending] = list.new()
     for p in w.pending {
+        if let Some(t) = ticket_in(p.effect) {
+            if let Some(_) = exec_run_of(t) {
+                continue
+            }
+        }
         w.sends += 1
         list.push(mut again, Pending(effect: clone(p.effect), sent: w.sends))
     }
@@ -1029,6 +1174,7 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
     let mut g = Rng(s: seed)
     let mut gh = gh_new()
     let truth = draw_world(mut g, shape, mut gh)
+    let exec_cred = gh_user_token(mut gh, user_id(0), "exec-0", None)
     let script = draw_script(mut g, shape)
     let mut db = open_store()
     let mut d = result.unwrap(store.declare(db, Migrate))
@@ -1047,11 +1193,11 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
         config: DirConfig(issuer: "https://cms.example", origin: "https://cms.example",
         directory_store: string.into_bytes("directory"), genesis_key: list.new(),
         admin_emails: take admins), places: list.new(), children: shape.children,
-        pending: list.new(), sends: 0, flights: list.new(), gh: take gh, truth: take truth,
-        browsers: take browsers, requests: list.new(), next_req: 1, queued: list.new(),
+        pending: list.new(), runs: list.new(), next_run: 1, exec_cred: take exec_cred, sends: 0, flights: list.new(), gh: take gh, truth: take truth,
+        browsers: take browsers, requests: list.new(), next_req: 1, deaf: false, queued: list.new(), leases: list.new(),
         delivered: list.new(), report: Report(unlanded: None, revocation: None, audience: None,
         stranded: None, mints: 0, commits: 0, denied: 0, strayed: 0, after_revoke: 0,
-        before_revoke: 0, queued: 0, claimed: 0))
+        before_revoke: 0, queued: 0, claimed: 0, completed: 0, open: None, unanswered: 0))
     let config: DirConfig = clone(w.config)
     let _ = dir_run(mut w, mut g, mut db, Start(take config))
     let mut cursor: u64 = 0
@@ -1140,8 +1286,17 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
     // `work_is_never_stranded`: the Directory ran undisturbed from `calm_ms` to `end_ms`.
     for q in w.queued {
         if !q.claimed {
+            let what: String = match std.codec.decode((std.codec.of() : std.codec.Codec[
+                iface.DirectoryItem]), q.item) {
+                Ok(GitHubOp(_)) => "an op",
+                Ok(Sync(_, _)) => "a sync",
+                Ok(Branches) => "a branch list",
+                Ok(ParseConfig(_, _)) => "a config parse",
+                Ok(Membership(_)) => "a membership notice",
+                _ => "an item",
+            }
             breach(mut w.report.stranded,
-                "an item a Repo queued was never claimed although the Directory ran on")
+                "\(what) a Repo queued at \(q.at_ms) ms was never claimed although the Directory ran on")
         }
     }
     let World(report: take report, ..) = take w

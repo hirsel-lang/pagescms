@@ -57,7 +57,10 @@ pub type RepoWork: codec + send = Idle | MaybeWork | PollAt(u64)
 /// the highest `facts_seq` the Repo has acknowledged. `quiet` is set once a claim has answered
 /// `Idle` with no one admitted; a second such answer, `COLD_MS` later, lets the Repo go cold.
 /// `claims` counts the claims sent, and `claim_open` says the last one has no answer yet: an
-/// answer to any other claim is a repeat or came too late, and changes nothing.
+/// answer to any other claim is a repeat or came too late, and hands out no job. `leased_ms`
+/// is when the last lease any claim answer named runs out. Until then the Repo may hold an
+/// item nobody finishes (the answer came too late, the executor died or gave up, or the
+/// `complete` was lost), so an `Idle` before then does not say the queue is empty.
 pub type RepoRow: codec + send {
     owner_id: u64,
     owner: String,
@@ -74,7 +77,8 @@ pub type RepoRow: codec + send {
     told_seq: u64,
     quiet: bool,
     claims: u64,
-    claim_open: bool
+    claim_open: bool,
+    leased_ms: u64
 }
 
 /// `installations[installation_id]`.
@@ -465,7 +469,7 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
                 let fresh = RepoRow(owner_id: seen.owner_id, owner: clone(seen.owner),
                     name: clone(seen.name), default_branch: clone(seen.default_branch),
                     installation_id: seen.installation_id, epoch: 0, reach: None, state: Live,
-                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, quiet: false, claims: 0, claim_open: false)
+                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, quiet: false, claims: 0, claim_open: false, leased_ms: 0)
                 store.put(mut tx, t.repos_by_address, address(seen.owner, seen.name), id) ?=> Store
                 save_repo(mut tx, t, id, Idle, fresh)?
             },
@@ -2005,11 +2009,34 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
     }
     let mut row: RepoRow = take found
     if !row.claim_open || row.claims != claim {
+        // Nobody runs what this answer hands out. Its lease runs out in the Repo, and the
+        // queue is claimed again then.
+        if let Ok(Claimed(Work(w))) = reply {
+            if w.until_ms > row.leased_ms {
+                let was = row.work
+                row.leased_ms = w.until_ms
+                let later = match row.work {
+                    Idle => true,
+                    MaybeWork => false,
+                    PollAt(at) => at > w.until_ms,
+                }
+                if later && !row.claim_open {
+                    row.work = PollAt(w.until_ms)
+                }
+                save_repo(mut tx, t, id, was, row)?
+                work(mut tx, t, now_ms, mut effects)?
+            }
+        }
         return Ok(quiet(take effects))
     }
     row.claim_open = false
     let was = row.work
     let mut job: Option[Job] = None
+    if let Ok(Claimed(Work(w))) = reply {
+        if w.until_ms > row.leased_ms {
+            row.leased_ms = w.until_ms
+        }
+    }
     match reply {
         Ok(Claimed(Work(w))) => match w.item {
             Membership(note) => {
@@ -2036,6 +2063,9 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
             // `Idle`: a Repo someone is admitted to is asked again; any other goes cold.
             if has_live(tx, t, id, now_ms)? {
                 row.work = MaybeWork
+            } else if row.leased_ms > now_ms {
+                // A lease may still be out: its item is due again when it ends.
+                row.work = PollAt(row.leased_ms)
             } else if row.told_seq < row.facts_seq {
                 // The Repo has not acknowledged its facts yet: `tick` sends them again.
                 row.work = PollAt(now_ms + RESEND_MS)
