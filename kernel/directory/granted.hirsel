@@ -1,0 +1,248 @@
+// The granted calls that join a session to a repository (§2.6): `repos.open` and the token
+// mint. Each asks GitHub, with the user's own token, what the user may do in the repository,
+// and then runs the admission decision of `repos.hirsel` in the transaction that hears the
+// answer. The session is checked when the call begins and again when the answer arrives, so a
+// user revoked in between gets nothing.
+//
+// Every transition is `fn(mut tx, t, now_ms, input)`, as in `identity.hirsel`.
+/// A call that hears nothing for this long is dropped by the sweep.
+const GRANTED_MS: u64 = 600000
+
+pub type GrantedWant: codec + send = WantOpen(String, String) | WantToken(iface.RepoId)
+
+/// `granted_calls[req]`: a call waiting for GitHub.
+pub type GrantedCall: codec + send {
+    sid: String,
+    uid: iface.Uid,
+    want: GrantedWant,
+    expires_ms: u64
+}
+
+pub type GrantedTables: shareable + send {
+    calls: store.Table[u64, GrantedCall],
+    seed: store.Cell[SeedBase]
+}
+
+pub fn granted_schema(mut d: store.Declare) -> Result[GrantedTables, store.Error] {
+    let calls_decl = store.declare_table(mut d, "granted_calls", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[GrantedCall]))?
+    let calls = store.finish(mut d, take calls_decl)?
+    let seed = store.declare_cell(mut d, "seed_base", (std.codec.of() : std.codec.Codec[SeedBase]))?
+    Ok(GrantedTables(calls: take calls, seed: take seed))
+}
+
+/// The deployment's part of every `Seed`, written at each start.
+pub fn seed_put(mut tx: store.Tx, g: GrantedTables, now_ms: u64, input: SeedBase) -> Result[(),
+    IdentityFault] {
+    let _ = now_ms
+    Ok(store.cell_set(mut tx, g.seed, clone(input)) ?=> Store)
+}
+
+const TICKET_GRANTED: u8 = 71
+
+fn granted_ticket(req: u64) -> iface.Ticket {
+    let mut raw: Bytes = list.new()
+    list.push(mut raw, TICKET_GRANTED)
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[u64]), req, mut raw))
+    iface.Ticket(raw: take raw)
+}
+
+/// The request a ticket of this file answers.
+pub fn granted_req(of: iface.Ticket) -> Option[u64] {
+    if list.len(of.raw) < 2 || of.raw[0] != TICKET_GRANTED {
+        return None
+    }
+    match std.codec.decode_at((std.codec.of() : std.codec.Codec[u64]), of.raw, 1) {
+        Ok(req) => Some(req),
+        Error(_) => None,
+    }
+}
+
+pub type GrantedAsk: codec + send {
+    req: u64,
+    sid: String,
+    want: GrantedWant
+}
+
+/// How a call ended: `Entered` is `repos.open`'s answer, `Issued(uid, audience, expires_ms)`
+/// the scoped token the shell mints, `Turned` a refusal.
+pub type GrantedOutcome: codec + send = Entered(iface.RepoId, iface.PlaceKey, iface.Source)
+    | Issued(iface.Uid, iface.PlaceKey, u64) | Turned(iface.Refusal)
+
+pub type GrantedEnd: codec + send {
+    req: u64,
+    outcome: GrantedOutcome
+}
+
+pub type GrantedStep: codec + send {
+    effects: List[iface.DirectoryEffect],
+    ended: Option[GrantedEnd]
+}
+
+fn granted_turned(req: u64, take why: iface.Refusal) -> GrantedStep {
+    GrantedStep(effects: list.new(), ended: Some(GrantedEnd(req: req, outcome: Turned(take why))))
+}
+
+/// The user's wrapped GitHub token, when they linked GitHub and it has not run out.
+fn github_token(tx: store.Tx, t: IdentityTables, now_ms: u64, uid: iface.Uid) -> Result[Option[
+    Bytes], IdentityFault] {
+    for held in identities_of(tx, t, uid)? {
+        if held.0 != provider_tag(GitHub) {
+            continue
+        }
+        let Some(row) = store.fetch(tx, t.identities, (held.0, clone(held.1))) ?=> Store else {
+            continue
+        }
+        if let Some(until) = row.access_expires_ms {
+            if until <= now_ms {
+                return Ok(None)
+            }
+        }
+        return Ok(clone(row.access_wrapped))
+    }
+    Ok(None)
+}
+
+/// A refusal of `repos.hirsel` ends the call; a store fault aborts the transaction.
+fn granted_refusal(take why: Fault) -> Result[iface.Refusal, IdentityFault] {
+    match take why {
+        Refused(take refusal) => Ok(take refusal),
+        Store(take problem) => Error(Store(take problem)),
+    }
+}
+
+/// Runs the admission decision with what GitHub said. `open` and `mint` refuse before they
+/// write, so a refusal that ends the call commits nothing of theirs.
+fn granted_finish(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, req: u64, call: GrantedCall,
+    until_ms: u64, seen: Option[RepoSeen], push: Push) -> Result[GrantedStep, IdentityFault] {
+    let Some(user) = store.fetch(tx, t.identity.users, clone(call.uid)) ?=> Store else {
+        return Ok(granted_turned(req, Unauthenticated))
+    }
+    let actor = Actor(uid: clone(call.uid), name: clone(user.name), image: clone(user.image),
+        email: clone(user.email), email_verified: user.email_verified, github_login: clone(
+        user.github_login))
+    match call.want {
+        WantOpen(owner, name) => {
+            let Some(take seed) = store.cell_fetch(tx, t.granted.seed) ?=> Store else {
+                return Ok(granted_turned(req, Unavailable("The Directory has not started")))
+            }
+            match open(mut tx, t.repos, now_ms, Open(actor: take actor, owner: clone(owner),
+                name: clone(name), seen: clone(seen), push: push, seed: take seed)) {
+                Ok(take done) => {
+                    let (take how, take effects) = take done
+                    let outcome: GrantedOutcome = match take how {
+                        Ready(id, take place, source) => Entered(id, take place, source),
+                        Provisioning(_) => Turned(Unavailable("This repository is being prepared")),
+                    }
+                    Ok(GrantedStep(effects: take effects, ended: Some(GrantedEnd(req: req,
+                        outcome: take outcome))))
+                },
+                Error(take why) => Ok(granted_turned(req, granted_refusal(take why)?)),
+            }
+        },
+        WantToken(id) => match mint(mut tx, t.repos, now_ms, Mint(actor: take actor, repo_id: id,
+            push: push, until_ms: until_ms)) {
+            Ok(take done) => {
+                let (take made, take effects) = take done
+                Ok(GrantedStep(effects: take effects, ended: Some(GrantedEnd(req: req,
+                    outcome: Issued(clone(made.admission.uid), clone(made.reach.place),
+                    made.admission.good_until_ms)))))
+            },
+            Error(take why) => Ok(granted_turned(req, granted_refusal(take why)?)),
+        },
+    }
+}
+
+/// Begins `repos.open` or a token mint for the session `sid`. A user with no GitHub token is
+/// decided at once, by membership alone; otherwise GitHub is asked about the repository.
+pub fn granted_begin(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: GrantedAsk) ->
+    Result[GrantedStep, IdentityFault] {
+    let Some(meta) = session_check(tx, t.identity, now_ms, input.sid)? else {
+        return Error(Refused(Unauthenticated))
+    }
+    if let Some(_) = store.fetch(tx, t.granted.calls, input.req) ?=> Store {
+        return Error(Refused(Conflict("call in flight")))
+    }
+    let call = GrantedCall(sid: clone(input.sid), uid: clone(meta.uid), want: clone(input.want),
+        expires_ms: now_ms + GRANTED_MS)
+    let Some(take wrapped) = github_token(tx, t.identity, now_ms, meta.uid)? else {
+        return granted_finish(mut tx, t, now_ms, input.req, call, meta.expires_ms, None, NoToken)
+    }
+    let target: github.Target = match input.want {
+        WantOpen(owner, name) => Named(clone(owner), clone(name)),
+        WantToken(id) => Id(id.id),
+    }
+    store.put(mut tx, t.granted.calls, input.req, take call) ?=> Store
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    list.push(mut effects, GitHub(granted_ticket(input.req), github.repository(Wrapped(
+        take wrapped), take target)))
+    Ok(GrantedStep(effects: take effects, ended: None))
+}
+
+pub type GrantedAnswer: codec + send {
+    ticket: iface.Ticket,
+    answer: iface.Answer
+}
+
+/// GitHub answered. A repository the user cannot see is one they cannot push to; any other
+/// failure ends the call as unavailable.
+pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: GrantedAnswer) ->
+    Result[GrantedStep, IdentityFault] {
+    let nothing = GrantedStep(effects: list.new(), ended: None)
+    let Some(req) = granted_req(input.ticket) else {
+        return Ok(take nothing)
+    }
+    let Some(take call) = store.fetch(tx, t.granted.calls, req) ?=> Store else {
+        return Ok(take nothing)
+    }
+    let _ = store.delete(mut tx, t.granted.calls, req) ?=> Store
+    let Some(meta) = session_check(tx, t.identity, now_ms, call.sid)? else {
+        return Ok(granted_turned(req, Unauthenticated))
+    }
+    if meta.uid != call.uid {
+        return Ok(granted_turned(req, Unauthenticated))
+    }
+    let read = match input.answer {
+        GitHub(Ok(resp)) => github.decode_repository(resp),
+        _ => return Ok(granted_turned(req, Unavailable("GitHub did not answer"))),
+    }
+    match read {
+        Ok(repo) => {
+            let seen = RepoSeen(id: iface.RepoId(id: repo.id), owner_id: repo.owner.id,
+                owner: clone(repo.owner.login), name: clone(repo.name), default_branch: clone(
+                repo.default_branch), installation_id: None)
+            let push: Push = if repo.can_push {
+                Granted
+            } else {
+                Denied
+            }
+            granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen), push)
+        },
+        Error(Status(status, _, _)) => {
+            if status == 404 || status == 403 || status == 401 {
+                return granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, None, Denied)
+            }
+            Ok(granted_turned(req, Unavailable("GitHub did not answer")))
+        },
+        Error(_) => Ok(granted_turned(req, Unavailable("GitHub did not answer"))),
+    }
+}
+
+/// Drops the calls nobody answered.
+pub fn granted_sweep(mut tx: store.Tx, g: GrantedTables, now_ms: u64, input: ()) -> Result[(),
+    IdentityFault] {
+    let _ = input
+    let mut old: List[u64] = list.new()
+    {
+        let mut rows = store.range(tx, g.calls, Unbounded, Unbounded) ?=> Store
+        while let Some((req, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if row.expires_ms <= now_ms {
+                list.push(mut old, req)
+            }
+        }
+    }
+    for req in old {
+        let _ = store.delete(mut tx, g.calls, req) ?=> Store
+    }
+    Ok(())
+}

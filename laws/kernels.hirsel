@@ -3,9 +3,10 @@
 // transaction. An input no kernel serves yet answers `Unlanded`, which every cross law
 // reports as its failure.
 //
-// `kernel/directory` serves `Hook`, `Tick`, the re-arm of `Start` and the answers under its own
-// tickets (K2: `repos.hirsel`); sign-in, sessions, `admin.revoke_user` and the start settings
-// are K1's, and `Open` and `Token` wait on its sessions to name the Caller. `kernel/repo` maps
+// `kernel/directory` serves every input: `Start`, `SignIn` and `RevokeUser` (K1:
+// `identity.hirsel`), `Hook` and `Tick` (K2: `repos.hirsel`), `Open` and `Token`
+// (`granted.hirsel`, which joins a session to K2's `open` and `mint`), and the answers under
+// each file's tickets. `kernel/repo` maps
 // the access entries (`Admit`, `Revoke`, `CollabPut`, `CollabRemove`: K3), the mirror entries
 // (`MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4) and the drafts, outbox and
 // queue half (`Ingest` with its workflow runs, `Forget`, `Claim`, `Complete`, `Release`, the
@@ -14,69 +15,144 @@
 // the matching arm here, adds its tables to `DirTables` or `RepoTables`, and declares them in
 // `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
+    all: directory_kernel.DirectoryTables,
+    identity: directory_kernel.IdentityTables,
     repos: directory_kernel.RepoTables
 }
 
 pub fn dir_declare(mut d: store.Declare) -> Result[DirTables, store.Error] {
-    // `email_rate` is K1's table (§2.4); K2 counts invite mail in it.
-    let rate_decl = store.declare_table(mut d, "email_rate", (std.codec.key_of() : std.codec.Key[(
-        Bytes, u64)]), (std.codec.of() : std.codec.Codec[u32]))?
-    let rate = store.finish(mut d, take rate_decl)?
-    Ok(DirTables(repos: directory_kernel.repos_schema(mut d, rate)?))
+    let all = directory_kernel.directory_schema(mut d)?
+    Ok(DirTables(all: clone(all), identity: clone(all.identity), repos: clone(all.repos)))
 }
 
-fn dir_fault(take why: directory_kernel.Fault) -> PortError {
+fn dir_repos_fault(take why: directory_kernel.Fault) -> PortError {
     match take why {
-        Store(take e) => Store(take e),
-        Refused(take r) => Refused(take r),
+        Store(take problem) => Store(take problem),
+        Refused(take refusal) => Refused(take refusal),
     }
 }
 
-fn dir_quiet(take effects: List[iface.DirectoryEffect]) -> DirOut {
+fn dir_fault(take why: directory_kernel.IdentityFault) -> PortError {
+    match take why {
+        Store(take problem) => Store(take problem),
+        Refused(take refusal) => Refused(take refusal),
+        Auth(_) => Refused(PermissionDenied("sign-in refused")),
+        Stale => Refused(Stale(0)),
+    }
+}
+
+/// A granted call ended, or is waiting for GitHub.
+fn dir_granted(step: directory_kernel.GrantedStep) -> DirOut {
+    let mut notes: List[DirNote] = list.new()
+    if let Some(end) = step.ended {
+        match end.outcome {
+            Entered(id, place, source) => list.push(mut notes, Opened(end.req, id, clone(place),
+                source)),
+            Issued(uid, audience, expires_ms) => list.push(mut notes, Minted(end.req, clone(uid),
+                clone(audience), expires_ms)),
+            Turned(why) => list.push(mut notes, Refused(end.req, clone(why))),
+        }
+    }
+    DirOut(effects: clone(step.effects), notes: take notes)
+}
+
+fn dir_effects(take effects: List[iface.DirectoryEffect]) -> DirOut {
     DirOut(effects: take effects, notes: list.new())
 }
 
 pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Result[DirOut,
     PortError] {
     match input {
-        // K2 keeps no start settings: a start re-arms every due row. K1's half is unlanded.
-        Start(_) => match directory_kernel.tick(mut tx, t.repos, now_ms, ()) {
-            Ok(take effects) => Ok(dir_quiet(take effects)),
-            Error(take why) => Error(dir_fault(take why)),
+        Start(config) => {
+            let mut admins: List[iface.Email] = list.new()
+            for typed in config.admin_emails {
+                if let Some(take address) = directory_kernel.email_of(typed) {
+                    list.push(mut admins, take address)
+                }
+            }
+            let _ = directory_kernel.settings_put(mut tx, t.identity, now_ms, iface.Deployment(
+                default_language: "en", admin_emails: take admins, methods: iface.Methods(
+                github: true, google: false, email: true))) ?=> dir_fault
+            directory_kernel.seed_put(mut tx, t.all.granted, now_ms, directory_kernel.SeedBase(
+                issuer: clone(config.issuer), directory_store: clone(config.directory_store),
+                genesis_key: clone(config.genesis_key), origin: clone(config.origin))) ?=> dir_fault
+            let mut effects = directory_kernel.delete_resume(mut tx, t.identity, now_ms,
+                ()) ?=> dir_fault
+            for e in directory_kernel.tick(mut tx, t.repos, now_ms, ()) ?=> dir_repos_fault {
+                list.push(mut effects, clone(e))
+            }
+            Ok(dir_effects(take effects))
         },
-        Tick => match directory_kernel.tick(mut tx, t.repos, now_ms, ()) {
-            Ok(take effects) => Ok(dir_quiet(take effects)),
-            Error(take why) => Error(dir_fault(take why)),
+        SignIn(ask) => Ok(dir_effects(directory_kernel.callback_begin(mut tx, t.identity, now_ms,
+            directory_kernel.CallbackAsk(req: ask.req, code: clone(ask.code), verifier: clone(
+            ask.verifier), link_uid: None, new_uid: clone(ask.uid),
+            session: directory_kernel.SessionAsk(sid: clone(ask.sid), ip: "",
+            user_agent: ""))) ?=> dir_fault)),
+        RevokeUser(_, sid, uid) => {
+            let Some(meta) = directory_kernel.session_check(tx, t.identity, now_ms,
+                sid) ?=> dir_fault else {
+                return Error(Refused(Unauthenticated))
+            }
+            let _ = directory_kernel.admin_revoke_user(mut tx, t.identity, now_ms,
+                directory_kernel.RevokeUser(by: clone(meta.uid), uid: clone(uid))) ?=> dir_fault
+            Ok(dir_effects(directory_kernel.revoke(mut tx, t.repos, now_ms, clone(
+                uid)) ?=> dir_repos_fault))
+        },
+        Answer(ticket, answer) => {
+            if let Some(_) = directory_kernel.granted_req(ticket) {
+                return Ok(dir_granted(directory_kernel.granted_answer(mut tx, t.all, now_ms,
+                    directory_kernel.GrantedAnswer(ticket: clone(ticket), answer: clone(
+                    answer))) ?=> dir_fault))
+            }
+            if directory_kernel.owns(ticket) {
+                let turn = directory_kernel.answer(mut tx, t.repos, now_ms,
+                    directory_kernel.Answered(ticket: clone(ticket), answer: clone(
+                    answer))) ?=> dir_repos_fault
+                if let Some(_) = turn.job {
+                    return Error(Unlanded("the port has no executor for a claimed job"))
+                }
+                return Ok(dir_effects(clone(turn.effects)))
+            }
+            let step = directory_kernel.identity_answer(mut tx, t.identity, now_ms,
+                directory_kernel.DeleteAnswer(ticket: clone(ticket), answer: clone(
+                answer))) ?=> dir_fault
+            let mut notes: List[DirNote] = list.new()
+            if let Some(end) = step.ended {
+                match end.outcome {
+                    Signed(how) => match how {
+                        SignedIn(start) => list.push(mut notes, SignedIn(end.req, clone(
+                            start.uid))),
+                        Linked(uid) => list.push(mut notes, SignedIn(end.req, clone(uid))),
+                        Denied(_) => list.push(mut notes, Refused(end.req, PermissionDenied(
+                            "sign-in refused"))),
+                    },
+                    Failed(text) => list.push(mut notes, Refused(end.req, Unavailable(clone(
+                        text)))),
+                }
+            }
+            Ok(DirOut(effects: clone(step.effects), notes: take notes))
+        },
+        Tick => {
+            let mut effects = directory_kernel.delete_resume(mut tx, t.identity, now_ms,
+                ()) ?=> dir_fault
+            let _ = directory_kernel.identity_sweep(mut tx, t.identity, now_ms, ()) ?=> dir_fault
+            directory_kernel.granted_sweep(mut tx, t.all.granted, now_ms, ()) ?=> dir_fault
+            for e in directory_kernel.tick(mut tx, t.repos, now_ms, ()) ?=> dir_repos_fault {
+                list.push(mut effects, clone(e))
+            }
+            Ok(dir_effects(take effects))
         },
         // The port carries no fresh id for the purge a delivery may start; the delivery id is
         // unique, so the op id is derived from it.
-        Hook(event) => match directory_kernel.accept(mut tx, t.repos, now_ms,
+        Hook(event) => Ok(dir_effects(directory_kernel.accept(mut tx, t.repos, now_ms,
             directory_kernel.Accept(event: clone(event), op: iface.DirOp(
-            ulid: "hook-\(event.delivery)"))) {
-            Ok(take effects) => Ok(dir_quiet(take effects)),
-            Error(take why) => Error(dir_fault(take why)),
-        },
-        Answer(ticket, said) => {
-            if !directory_kernel.owns(ticket) {
-                return Error(Unlanded("kernel/directory has no answer entry for this ticket"))
-            }
-            match directory_kernel.answer(mut tx, t.repos, now_ms, directory_kernel.Answered(
-                ticket: clone(ticket), answer: clone(said))) {
-                Ok(take turn) => {
-                    let directory_kernel.Turn(effects: take effects, refusal: _, job: take job) =
-                        take turn
-                    if let Some(_) = job {
-                        return Error(Unlanded("the port has no executor for a claimed job"))
-                    }
-                    Ok(dir_quiet(take effects))
-                },
-                Error(take why) => Error(dir_fault(take why)),
-            }
-        },
-        SignIn(_) => Error(Unlanded("kernel/directory has no sign-in entry")),
-        Open(_, _, _, _) => Error(Unlanded("kernel/directory has no session to open for")),
-        Token(_, _, _) => Error(Unlanded("kernel/directory has no session to mint for")),
-        RevokeUser(_, _, _) => Error(Unlanded("kernel/directory has no admin.revoke_user entry")),
+            ulid: "hook-\(event.delivery)"))) ?=> dir_repos_fault)),
+        Open(req, sid, owner, name) => Ok(dir_granted(directory_kernel.granted_begin(mut tx, t.all,
+            now_ms, directory_kernel.GrantedAsk(req: req, sid: clone(sid), want: WantOpen(clone(
+            owner), clone(name)))) ?=> dir_fault)),
+        Token(req, sid, repo) => Ok(dir_granted(directory_kernel.granted_begin(mut tx, t.all,
+            now_ms, directory_kernel.GrantedAsk(req: req, sid: clone(sid), want: WantToken(
+            repo))) ?=> dir_fault)),
     }
 }
 
@@ -203,7 +279,8 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
             let reply: iface.RepoReply = Part(rk(repo_kernel.outbox_part(tx, t.k, op, file_no, n))?)
             Ok(RepoOut(reply: Some(take reply), effects: list.new()))
         },
-        Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, now_ms, repo_kernel.PURGE_ROWS))?)),
+        Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, now_ms,
+            repo_kernel.PURGE_ROWS))?)),
         Identify(_) => Error(Unlanded("kernel/repo has no identify entry")),
         AuthorizeMedia(_) => Error(Unlanded("kernel/repo has no authorize_media entry")),
         CacheReset(_) => Error(Unlanded("kernel/repo has no cache_reset entry")),
@@ -226,9 +303,8 @@ fn rk_browser(mut tx: store.Tx, t: RepoTables, now_ms: u64, uid: iface.Uid, call
             list.push(mut files, repo_kernel.NewFile(path: take keep, base: None, change: Write(
                 list.new())))
             let repo_kernel.Out(effects: take effects, ..) = rk(repo_kernel.submit(mut tx, t.k,
-                now_ms, repo_kernel.NewOp(uid: clone(uid), kind: FolderCreate,
-                branch: string.from(branch), message: string.from("Create folder"),
-                files: take files)))?
+                now_ms, repo_kernel.NewOp(uid: clone(uid), kind: FolderCreate, branch: string.from(
+                branch), message: string.from("Create folder"), files: take files)))?
             Ok(RepoOut(reply: None, effects: take effects))
         },
     }

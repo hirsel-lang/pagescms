@@ -11,7 +11,7 @@ edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
 id = "hirsel.ai/pagescms/directory_kernel@1"
 version = "1.0.0"
 source = "member:kernel/directory"
-edges = ["hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
+edges = ["hirsel.ai/pagescms/github@1", "hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/pagescms/github@1"

@@ -1,0 +1,1278 @@
+// Laws of Directory identity (docs/DESIGN.md §6.4 row K1).
+//
+// The kernel runs over a `memory@1` store. What a law expects comes from a model written
+// from DESIGN.md §3 and the upstream documentation of the same flow, never from the kernel:
+// the model of a recipient's codes, a hand-written truth table of which rule admits which
+// address, the three checks of unlink in their order, and Repos that forget a user the way
+// §3.6 says. The shell's part is played here: a code is "sealed" as its own bytes and the
+// recipient MAC is the lowercased address.
+type K1Rng {
+    s: u64
+}
+
+// splitmix64
+fn k1_draw(mut g: K1Rng) -> u64 {
+    g.s = int.wrapping_add(g.s, 0x9e3779b97f4a7c15u64)
+    let a = int.wrapping_mul(g.s ^ (g.s >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+fn k1_under(mut g: K1Rng, n: u64) -> u64 {
+    k1_draw(mut g) % n
+}
+
+fn k1_chance(mut g: K1Rng, percent: u64) -> bool {
+    k1_under(mut g, 100) < percent
+}
+
+fn k1_want(ok: bool, seed: u64, step: u64, what: String) -> Result[(), String] {
+    if ok {
+        return Ok(())
+    }
+    let mut out = string.from("seed ")
+    string.push_uint(mut out, seed, 10, 0, ' ')
+    string.push(mut out, " step ")
+    string.push_uint(mut out, step, 10, 0, ' ')
+    string.push(mut out, ": ")
+    string.push(mut out, what)
+    Error(take out)
+}
+
+fn k1_reached(n: u64, what: String) -> Result[(), String] {
+    if n > 0 {
+        return Ok(())
+    }
+    let mut out = string.from("the runs never reached: ")
+    string.push(mut out, what)
+    Error(take out)
+}
+
+fn k1_numbered(prefix: String, n: u64, width: u64) -> String {
+    let mut out = string.from(prefix)
+    string.push_uint(mut out, n, 10, width, '0')
+    take out
+}
+
+fn k1_bytes(s: String) -> Bytes {
+    let out: Bytes = clone(string.as_bytes(s))
+    take out
+}
+
+fn k1_uid(name: String) -> iface.Uid {
+    iface.Uid(ulid: clone(name))
+}
+
+fn k1_email(lower: String) -> iface.Email {
+    iface.Email(lower: clone(lower))
+}
+
+/// A session request with a new 22-character id.
+fn k1_ask(mut next: u64) -> directory_kernel.SessionAsk {
+    next = next + 1
+    directory_kernel.SessionAsk(sid: k1_numbered("s", next, 21), ip: "192.0.2.1", user_agent: "law")
+}
+
+fn k1_provider(tag: u8) -> iface.Provider {
+    if tag == 0 {
+        GitHub
+    } else {
+        Google
+    }
+}
+
+// ---- The Directory under test ----------------------------------------------------------------
+type K1Call: send = Settings(iface.Deployment) | Send(directory_kernel.OtpSend) | Guess(String,
+    Bytes, iface.Uid, directory_kernel.SessionAsk) | OAuth(directory_kernel.OAuthProfile) | Begin(
+    directory_kernel.OAuthBegin) | Unlink(directory_kernel.Unlink) | AllowAdd(
+    directory_kernel.AllowAdd) | AllowRemove(directory_kernel.AllowRemove) | PutUser(iface.Uid,
+    iface.UserRow) | Member(iface.RepoId, iface.Email, iface.MembershipRow) | DeleteBegin(
+    directory_kernel.DeleteAsk) | DeleteAnswer(directory_kernel.DeleteAnswer) | DeleteResume | Live(
+    String) | Sessions | Users | Identities | UserOf(iface.Uid) | Naming(iface.Uid, iface.Email)
+
+type K1Out: send = Effects(List[iface.DirectoryEffect]) | Signed(directory_kernel.SignIn) | Started(
+    directory_kernel.DeleteStarted) | Flag(bool) | Number(u64) | Owned(List[(u8, String,
+    iface.Uid)]) | User(Option[iface.UserRow])
+
+type K1Env: send {
+    t: directory_kernel.IdentityTables,
+    now_ms: u64,
+    call: K1Call
+}
+
+/// How many rows of the Directory name the user, by id or by address. Read from the tables.
+fn k1_naming(tx: store.Tx, t: directory_kernel.IdentityTables, uid: iface.Uid,
+    email: iface.Email) -> Result[u64, directory_kernel.IdentityFault] {
+    let mut n = 0u64
+    {
+        let mut rows = store.range(tx, t.users, Unbounded, Unbounded) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if k == uid || row.email == email {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.users_by_email, Unbounded, Unbounded) ?=> Store
+        while let Some((k, v)) = store.next_in(tx, mut rows) ?=> Store {
+            if k == email || v == uid {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.identities, Unbounded, Unbounded) ?=> Store
+        while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if row.uid == uid {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.identities_by_user, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 == uid {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.session_meta, Unbounded, Unbounded) ?=> Store
+        while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if row.uid == uid {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.sessions_by_user, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 == uid {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.oauth_states, Unbounded, Unbounded) ?=> Store
+        while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if let Some(link) = row.link_uid {
+                if link == uid {
+                    n += 1
+                }
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.callbacks, Unbounded, Unbounded) ?=> Store
+        while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if let Some(link) = row.link_uid {
+                if link == uid {
+                    n += 1
+                }
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.email_codes, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k == email {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.memberships, Unbounded, Unbounded) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            let mut names = k.1 == email
+            if let Some(member) = row.uid {
+                if member == uid {
+                    names = true
+                }
+            }
+            if names {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.memberships_by_user, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 == uid || k.2 == email {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.memberships_by_email, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 == email {
+                n += 1
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.ops, Unbounded, Unbounded) ?=> Store
+        while let Some((_, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if let DeleteAccount(who, address, _) = row.body {
+                if who == uid || address == email {
+                    n += 1
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn k1_tx(mut tx: store.Tx, e: K1Env) -> Result[K1Out, directory_kernel.IdentityFault] {
+    match e.call {
+        Settings(d) => Ok(Effects(directory_kernel.settings_put(mut tx, e.t, e.now_ms, d)?)),
+        Send(ask) => Ok(Effects(directory_kernel.otp_send(mut tx, e.t, e.now_ms, ask)?)),
+        Guess(email, typed, new_uid, session) => {
+            // The shell's part: read the sealed code, open it, compare with what was typed.
+            let seen = directory_kernel.otp_peek(tx, e.t, e.now_ms, email)?
+            let matches = match seen {
+                Some(code) => code == typed,
+                None => false,
+            }
+            Ok(Signed(directory_kernel.otp_verify(mut tx, e.t, e.now_ms, directory_kernel.OtpVerify(
+                email: clone(email), seen: take seen, matches: matches, new_uid: clone(new_uid),
+                session: clone(session)))?))
+        },
+        OAuth(profile) => Ok(Signed(directory_kernel.oauth_sign_in(mut tx, e.t, e.now_ms,
+            profile)?)),
+        Begin(ask) => Ok(Effects(directory_kernel.oauth_begin(mut tx, e.t, e.now_ms, ask)?)),
+        Unlink(ask) => Ok(Effects(directory_kernel.unlink(mut tx, e.t, e.now_ms, ask)?)),
+        AllowAdd(ask) => Ok(Effects(directory_kernel.allow_add(mut tx, e.t, e.now_ms, ask)?)),
+        AllowRemove(ask) => Ok(Effects(directory_kernel.allow_remove(mut tx, e.t, e.now_ms, ask)?)),
+        PutUser(uid, row) => {
+            store.put(mut tx, e.t.users, clone(uid), clone(row)) ?=> Store
+            store.put(mut tx, e.t.users_by_email, clone(row.email), clone(uid)) ?=> Store
+            Ok(Flag(true))
+        },
+        Member(repo, email, row) => {
+            directory_kernel.membership_set(mut tx, e.t, repo, email, Some(clone(row)))?
+            Ok(Flag(true))
+        },
+        DeleteBegin(ask) => Ok(Started(directory_kernel.delete_begin(mut tx, e.t, e.now_ms, ask)?)),
+        DeleteAnswer(answer) => Ok(Effects(directory_kernel.delete_answer(mut tx, e.t, e.now_ms,
+            answer)?)),
+        DeleteResume => Ok(Effects(directory_kernel.delete_resume(mut tx, e.t, e.now_ms, ())?)),
+        Live(sid) => match directory_kernel.session_check(tx, e.t, e.now_ms, sid)? {
+            Some(_) => Ok(Flag(true)),
+            None => Ok(Flag(false)),
+        },
+        Sessions => {
+            let mut n = 0u64
+            let mut rows = store.range(tx, e.t.session_meta, Unbounded, Unbounded) ?=> Store
+            while let Some(_) = store.next_in(tx, mut rows) ?=> Store {
+                n += 1
+            }
+            Ok(Number(n))
+        },
+        Users => {
+            let mut n = 0u64
+            let mut rows = store.range(tx, e.t.users, Unbounded, Unbounded) ?=> Store
+            while let Some(_) = store.next_in(tx, mut rows) ?=> Store {
+                n += 1
+            }
+            Ok(Number(n))
+        },
+        Identities => {
+            let mut out: List[(u8, String, iface.Uid)] = list.new()
+            let mut rows = store.range(tx, e.t.identities, Unbounded, Unbounded) ?=> Store
+            while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut out, (k.0, clone(k.1), clone(row.uid)))
+            }
+            Ok(Owned(take out))
+        },
+        UserOf(uid) => Ok(User(store.fetch(tx, e.t.users, clone(uid)) ?=> Store)),
+        Naming(uid, email) => Ok(Number(k1_naming(tx, e.t, uid, email)?)),
+    }
+}
+
+fn k1_open() -> store.Db {
+    let (c, _hand) = provide.clock(0u64, 0u64)
+    let r = provide.random(5)
+    result.unwrap(store.memory(c, r, store.writer_opening(Memory, 67108864u64,
+        store.default_settings())))
+}
+
+fn k1_declare(mut db: store.Db) -> directory_kernel.IdentityTables waits {
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let all = result.unwrap(directory_kernel.directory_schema(mut d))
+    let t: directory_kernel.IdentityTables = clone(all.identity)
+    let _ = result.unwrap(store.seal(mut db, take d))
+    take t
+}
+
+/// One transition in its own transaction: its value, or the fault that undid it.
+fn k1_run(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, take call: K1Call) ->
+    Result[K1Out, directory_kernel.IdentityFault] waits {
+    let env = K1Env(t: clone(t), now_ms: now_ms, call: take call)
+    match result.unwrap(store.run(mut db, None, env, k1_tx)) {
+        Committed(take done) => {
+            let store.Done(value: take out, ..) = take done
+            Ok(take out)
+        },
+        Aborted(take undone) => {
+            let store.Undone(value: take fault, ..) = take undone
+            Error(take fault)
+        },
+        _ => fail("a law transaction neither committed nor aborted"),
+    }
+}
+
+fn k1_number(mut db: store.Db, t: directory_kernel.IdentityTables, take call: K1Call) -> u64 waits {
+    match k1_run(mut db, t, 0, take call) {
+        Ok(Number(n)) => n,
+        _ => fail("a count did not read"),
+    }
+}
+
+fn k1_effects(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64,
+    take call: K1Call) -> List[iface.DirectoryEffect] waits {
+    match k1_run(mut db, t, now_ms, take call) {
+        Ok(Effects(take effects)) => take effects,
+        _ => fail("a transition that must commit was refused"),
+    }
+}
+
+fn k1_live(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, sid: String) ->
+    bool waits {
+    match k1_run(mut db, t, now_ms, Live(clone(sid))) {
+        Ok(Flag(live)) => live,
+        _ => fail("a session check did not read"),
+    }
+}
+
+fn k1_owned(mut db: store.Db, t: directory_kernel.IdentityTables) -> List[(u8, String,
+    iface.Uid)] waits {
+    match k1_run(mut db, t, 0, Identities) {
+        Ok(Owned(take rows)) => take rows,
+        _ => fail("the identities did not read"),
+    }
+}
+
+type K1Sent = Mailed(Bytes) | Silent | Limited | Broken
+
+/// Asks for a sign-in code. `Mailed` carries the code of the mail.
+fn k1_send(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, typed: String,
+    fresh: Bytes) -> K1Sent waits {
+    let ask = directory_kernel.OtpSend(email: clone(typed), rate_key: k1_bytes(string.to_lower(
+        typed)), fresh_sealed: clone(fresh), locale: "en", ticket: iface.Ticket(raw: k1_bytes(
+        "mail")))
+    match k1_run(mut db, t, now_ms, Send(take ask)) {
+        Ok(Effects(effects)) => {
+            if list.len(effects) == 0 {
+                return Silent
+            }
+            match effects[0] {
+                SendMail(_, mail) => match mail.template {
+                    SignInCode(code) => Mailed(clone(code)),
+                    _ => Broken,
+                },
+                _ => Broken,
+            }
+        },
+        Error(Auth(TooManyEmails)) => Limited,
+        _ => Broken,
+    }
+}
+
+/// 1 a session, 9 a link, 2–8 the refusals, 0 anything else.
+fn k1_tag(s: directory_kernel.SignIn) -> u8 {
+    match s {
+        SignedIn(_) => 1,
+        Linked(_) => 9,
+        Denied(why) => match why {
+            InvalidOtp => 2,
+            OtpExpired => 3,
+            TooManyAttempts => 4,
+            NotAllowed => 5,
+            AccessDenied => 6,
+            EmailNotVerified => 7,
+            AccountNotLinked => 8,
+            _ => 0,
+        },
+    }
+}
+
+/// The outcome of a sign-in attempt: `k1_tag`, or 100 for a fault. `who` is the user of the
+/// session or link.
+fn k1_sign(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, take call: K1Call) ->
+    (u8, String, String) waits {
+    match k1_run(mut db, t, now_ms, take call) {
+        Ok(Signed(outcome)) => match outcome {
+            SignedIn(start) => (1, clone(start.uid.ulid), clone(start.sid)),
+            Linked(uid) => (9, clone(uid.ulid), ""),
+            _ => (k1_tag(outcome), "", ""),
+        },
+        _ => (100, "", ""),
+    }
+}
+
+fn k1_profile(tag: u8, account: String, email: String, verified: bool, link: Option[iface.Uid],
+    new_uid: String, mut next: u64) -> K1Call {
+    OAuth(directory_kernel.OAuthProfile(provider: k1_provider(tag), account_id: clone(account),
+        email: clone(email), email_verified: verified, name: "Provider Name", image: "",
+        github_login: None, grant: None, link_uid: clone(link), new_uid: k1_uid(new_uid),
+        session: k1_ask(mut next)))
+}
+
+/// Signs `typed` in by emailed code, asking for one first.
+fn k1_code_in(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, typed: String,
+    new_uid: String, mut next: u64) -> (u8, String, String) waits {
+    let Mailed(code) = k1_send(mut db, t, now_ms, typed, k1_bytes("246810")) else {
+        return (100, "", "")
+    }
+    k1_sign(mut db, t, now_ms, Guess(clone(typed), take code, k1_uid(new_uid), k1_ask(mut next)))
+}
+
+// ---- otp_limits -------------------------------------------------------------------------------
+type K1Otp {
+    limited: u64,
+    resent: u64,
+    expired: u64,
+    locked: u64,
+    signed: u64
+}
+
+/// One recipient under a seeded stream of code requests and guesses. The model is §3.5: three
+/// mails per ten minutes counted from the first of a window; a code lives five minutes from
+/// its last mail and takes five wrong guesses; a request while the code is still usable
+/// mails the same code and does not give the guesses back.
+fn k1_otp_run(seed: u64, mut tally: K1Otp) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut g = K1Rng(s: seed)
+    let mut next = 0u64
+    let mut now = 1000000u64
+    let mut window_start = 0u64
+    let mut window_count = 0u64
+    let mut has_code = false
+    let mut code: Bytes = list.new()
+    let mut attempts = 0u64
+    let mut expires = 0u64
+    let mut issued = 100000u64
+    let mut step = 0u64
+    while step < 400 {
+        step += 1
+        let pace = k1_under(mut g, 100)
+        if pace < 60 {
+            now += 1000 + k1_under(mut g, 9000)
+        } else if pace < 85 {
+            now += 60000
+        } else if pace < 95 {
+            now += 301000
+        } else {
+            now += 601000
+        }
+        if k1_chance(mut g, 35) {
+            issued += 1
+            let fresh = k1_bytes(k1_numbered("", issued, 6))
+            let sent = k1_send(mut db, t, now, "Pat@Mail.Example", fresh)
+            let new_window = window_count == 0 || window_start + 600000 <= now
+            if !new_window && window_count >= 3 {
+                tally.limited += 1
+                let Limited = sent else {
+                    return k1_want(false, seed, step, "a fourth mail inside the window")
+                }
+                continue
+            }
+            if new_window {
+                window_start = now
+                window_count = 1
+            } else {
+                window_count += 1
+            }
+            if has_code && now < expires && attempts < 5 {
+                tally.resent += 1
+            } else {
+                code = take fresh
+                attempts = 0
+                has_code = true
+            }
+            expires = now + 300000
+            let Mailed(mailed) = sent else {
+                return k1_want(false, seed, step, "an allowed request sent no mail")
+            }
+            k1_want(mailed == code, seed, step, "the mail carries the wrong code")?
+            continue
+        }
+        let right = has_code && k1_chance(mut g, 12)
+        let typed: Bytes = if right {
+            clone(code)
+        } else {
+            k1_bytes("000000")
+        }
+        let got = k1_sign(mut db, t, now, Guess("pat@mail.example", take typed, k1_uid("pat"),
+            k1_ask(mut next)))
+        let mut wanted = 2u8
+        if has_code {
+            if now >= expires {
+                has_code = false
+                wanted = 3
+                tally.expired += 1
+            } else if attempts >= 5 {
+                has_code = false
+                wanted = 4
+                tally.locked += 1
+            } else if right {
+                has_code = false
+                wanted = 1
+                tally.signed += 1
+            } else {
+                attempts += 1
+            }
+        }
+        k1_want(got.0 == wanted, seed, step, "a guess was answered against the limits")?
+    }
+    Ok(())
+}
+
+/// Bug: a fourth sign-in mail inside ten minutes, a sixth guess at one code, a code accepted
+/// after five minutes, or a resend that hands back five fresh guesses.
+@test
+fn otp_limits(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut tally = K1Otp(limited: 0, resent: 0, expired: 0, locked: 0, signed: 0)
+    let mut seed = 1u64
+    while seed <= 24 {
+        k1_otp_run(seed, mut tally)?
+        seed += 1
+    }
+    k1_reached(tally.limited, "a refused fourth mail")?
+    k1_reached(tally.resent, "a resend of a usable code")?
+    k1_reached(tally.expired, "an expired code")?
+    k1_reached(tally.locked, "a sixth guess")?
+    k1_reached(tally.signed, "a right guess")
+}
+
+// ---- allowlist_gates_every_session ---------------------------------------------------------------
+/// The seven addresses as their owners type them.
+fn k1_address(i: u64) -> String {
+    if i == 0 {
+        "Ann@A.Example"
+    } else if i == 1 {
+        "amy@a.example"
+    } else if i == 2 {
+        "bob@b.example"
+    } else if i == 3 {
+        "Cat@c.example"
+    } else if i == 4 {
+        "Dee+X@D.Example"
+    } else if i == 5 {
+        "dan@d.example"
+    } else {
+        "eve@sub.a.example"
+    }
+}
+
+/// The six rules as an administrator types them.
+fn k1_rule(i: u64) -> (directory_kernel.AllowKind, String) {
+    if i == 0 {
+        (Address, "ANN@a.example")
+    } else if i == 1 {
+        (Address, " bob@b.example ")
+    } else if i == 2 {
+        (Domain, "@A.example")
+    } else if i == 3 {
+        (Domain, "c.example")
+    } else if i == 4 {
+        (Pattern, ".*@(b|c)\\.example")
+    } else {
+        (Pattern, "Dee\\+.*@D\\.example")
+    }
+}
+
+/// Which rule admits which address, by hand from the rule's meaning: an address rule its one
+/// address, a domain rule the part after `@` exactly (so not a subdomain), a pattern the
+/// whole address without regard to case.
+fn k1_rule_admits(rule: u64, address: u64) -> bool {
+    (rule == 0 && address == 0) || (rule == 1 && address == 2) || (rule == 2 && (address == 0 ||
+        address == 1)) || (rule == 3 && address == 3) || (rule == 4 && (address == 2 || address ==
+        3)) || (rule == 5 && address == 4)
+}
+
+/// With no rule everyone may sign in; otherwise one rule must admit the address.
+fn k1_admitted(rules: u64, address: u64) -> bool {
+    if rules == 0 {
+        return true
+    }
+    let mut i = 0u64
+    while i < 6 {
+        if (rules >> i) & 1 == 1 && k1_rule_admits(i, address) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn k1_toggle(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, rules: u64,
+    i: u64) -> u64 waits {
+    let root = k1_uid("root")
+    if (rules >> i) & 1 == 1 {
+        let _ = k1_effects(mut db, t, now_ms, AllowRemove(directory_kernel.AllowRemove(
+            by: take root, id: k1_numbered("rule-", i, 1))))
+    } else {
+        let rule = k1_rule(i)
+        let _ = k1_effects(mut db, t, now_ms, AllowAdd(directory_kernel.AllowAdd(by: take root,
+            kind: rule.0, value: clone(rule.1), id: k1_numbered("rule-", i, 1))))
+    }
+    rules ^ (1 << i)
+}
+
+type K1Gate {
+    signed: u64,
+    known_refused: u64,
+    refused_after_mail: u64,
+    silent: u64
+}
+
+fn k1_gate_run(seed: u64, mut tally: K1Gate) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut g = K1Rng(s: seed)
+    let mut next = 0u64
+    let mut now = 1000000u64
+    let mut admins: List[iface.Email] = list.new()
+    list.push(mut admins, k1_email("root@corp.example"))
+    let _ = k1_effects(mut db, t, now, Settings(iface.Deployment(default_language: "en",
+        admin_emails: take admins, methods: iface.Methods(github: true, google: true,
+        email: true))))
+    let root = k1_code_in(mut db, t, now, "root@corp.example", "root", mut next)
+    k1_want(root.0 == 1, seed, 0, "the administrator did not sign in")?
+    let mut rules = 0u64
+    let mut known = 0u64
+    let mut sessions = 1u64
+    let mut step = 0u64
+    while step < 150 {
+        step += 1
+        now += 660000
+        rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+        if k1_chance(mut g, 40) {
+            rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+        }
+        let a = k1_under(mut g, 7)
+        let typed = k1_address(a)
+        let path = k1_under(mut g, 3)
+        let mut wanted = 1u8
+        let mut got = 0u8
+        if path == 0 {
+            let sent = k1_send(mut db, t, now, typed, k1_bytes("135790"))
+            if !k1_admitted(rules, a) {
+                tally.silent += 1
+                let Silent = sent else {
+                    return k1_want(false, seed, step, "a refused address was mailed a code")
+                }
+                wanted = 2
+                let blind = k1_sign(mut db, t, now, Guess(clone(typed), k1_bytes("135790"), k1_uid(
+                    k1_numbered("user-", a, 1)), k1_ask(mut next)))
+                got = blind.0
+            } else {
+                let Mailed(code) = sent else {
+                    return k1_want(false, seed, step, "an admitted address got no mail")
+                }
+                if k1_chance(mut g, 40) {
+                    rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+                }
+                if !k1_admitted(rules, a) {
+                    wanted = 5
+                    tally.refused_after_mail += 1
+                }
+                let coded = k1_sign(mut db, t, now, Guess(clone(typed), take code, k1_uid(
+                    k1_numbered("user-", a, 1)), k1_ask(mut next)))
+                got = coded.0
+            }
+        } else {
+            if !k1_admitted(rules, a) {
+                wanted = 6
+            }
+            let tag: u8 = if path == 1 {
+                0
+            } else {
+                1
+            }
+            let called = k1_sign(mut db, t, now, k1_profile(tag, k1_numbered("account-", a * 2 +
+                path, 2), typed, true, None, k1_numbered("user-", a, 1), mut next))
+            got = called.0
+        }
+        k1_want(got == wanted, seed, step, "the allowlist did not decide the sign-in")?
+        if wanted == 1 {
+            sessions += 1
+            known = known | (1 << a)
+            tally.signed += 1
+        } else if (known >> a) & 1 == 1 {
+            tally.known_refused += 1
+        }
+        k1_want(k1_number(mut db, t, Sessions) == sessions, seed, step,
+            "the sessions are not the admitted sign-ins")?
+        let mut users = 1u64
+        let mut i = 0u64
+        while i < 7 {
+            users += (known >> i) & 1
+            i += 1
+        }
+        k1_want(k1_number(mut db, t, Users) == users, seed, step,
+            "a refused sign-in left a user behind")?
+    }
+    Ok(())
+}
+
+/// Bug: a session for an address the allowlist refuses: a user who signed in before a rule
+/// excluded them, an identity that is already linked, a code mailed before the rule changed;
+/// or a code mailed to a refused address.
+@test
+fn allowlist_gates_every_session(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut tally = K1Gate(signed: 0, known_refused: 0, refused_after_mail: 0, silent: 0)
+    let mut seed = 1u64
+    while seed <= 8 {
+        k1_gate_run(seed, mut tally)?
+        seed += 1
+    }
+    k1_reached(tally.signed, "an admitted sign-in")?
+    k1_reached(tally.known_refused, "a refused sign-in of an existing user")?
+    k1_reached(tally.refused_after_mail, "a rule change between the mail and the code")?
+    k1_reached(tally.silent, "a request from a refused address")
+}
+
+// ---- unverified_email_never_signs_in -----------------------------------------------------------
+fn k1_unverified(tag: u8) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut next = 0u64
+    let now = 1000000u64
+    let seed: u64 = int.widen(tag)
+    // Nobody has the address.
+    let fresh = k1_sign(mut db, t, now, k1_profile(tag, "account-1", "new@x.example", false, None,
+        "new", mut next))
+    k1_want(fresh.0 == 7, seed, 1, "an unverified email made an account")?
+    k1_want(k1_number(mut db, t, Users) == 0 && k1_number(mut db, t, Sessions) == 0 && list.len(
+        k1_owned(mut db, t)) == 0, seed, 1, "a refused callback left rows")?
+    // The same account, once the provider verified it, signs in. Later the provider says the
+    // email is no longer verified.
+    let first = k1_sign(mut db, t, now, k1_profile(tag, "account-1", "new@x.example", true, None,
+        "new", mut next))
+    k1_want(first.0 == 1, seed, 2, "a verified email did not sign in")?
+    let again = k1_sign(mut db, t, now, k1_profile(tag, "account-1", "new@x.example", false, None,
+        "other", mut next))
+    k1_want(again.0 == 7, seed, 3, "a linked identity signed in with an unverified email")?
+    // A user who signs in by code; a provider account that claims the address unverified.
+    let coded = k1_code_in(mut db, t, now, "code@x.example", "coded", mut next)
+    k1_want(coded.0 == 1, seed, 4, "the code sign-in failed")?
+    let claim = k1_sign(mut db, t, now, k1_profile(tag, "account-2", "Code@X.example", false, None,
+        "other", mut next))
+    k1_want(claim.0 == 8, seed, 5, "an unverified email reached an existing account")?
+    k1_want(k1_number(mut db, t, Users) == 2 && k1_number(mut db, t, Sessions) == 2 && list.len(
+        k1_owned(mut db, t)) == 1, seed, 6, "a refused callback changed the rows")
+}
+
+/// Bug: an OAuth callback whose provider did not verify the email creates a user, signs in
+/// the user of a linked identity, or reaches the account that has the address.
+@test
+fn unverified_email_never_signs_in(c: Clock, r: Random) -> Result[(), String] waits {
+    k1_unverified(0)?
+    k1_unverified(1)
+}
+
+// ---- no_link_by_email ---------------------------------------------------------------------------
+fn k1_owner(rows: List[(u8, String, iface.Uid)], account: String) -> String {
+    for row in rows {
+        if row.1 == account {
+            return clone(row.2 .ulid)
+        }
+    }
+    ""
+}
+
+/// Bug: a provider account that only carries a user's address is attached to that user: with
+/// the provider's email unverified, with the user's own email unverified, or over an identity
+/// that another user holds. Account takeover by email.
+@test
+fn no_link_by_email(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut next = 0u64
+    let now = 1000000u64
+    let ann = k1_code_in(mut db, t, now, "ann@x.example", "ann", mut next)
+    k1_want(ann.0 == 1, 0, 1, "the code sign-in failed")?
+    // The provider did not verify the address: signed out, nothing attaches.
+    let weak = k1_sign(mut db, t, now, k1_profile(0, "gh-weak", "ann@x.example", false, None,
+        "thief", mut next))
+    k1_want(weak.0 == 8 && list.len(k1_owned(mut db, t)) == 0, 0, 2,
+        "an unverified provider email attached to the account")?
+    // The user's own address was never verified: a verified provider email does not attach.
+    let _ = k1_run(mut db, t, now, PutUser(k1_uid("old"), iface.UserRow(name: "Old",
+        email: k1_email("old@x.example"), email_verified: false, image: "", github_login: None,
+        onboarding_completed_ms: None, preferences: iface.Preferences(new_translations: Ask),
+        language: None, state: Active, created_ms: now, updated_ms: now)))
+    let unproven = k1_sign(mut db, t, now, k1_profile(1, "go-old", "old@x.example", true, None,
+        "thief", mut next))
+    k1_want(unproven.0 == 8 && list.len(k1_owned(mut db, t)) == 0 && k1_number(mut db, t,
+        Sessions) == 1, 0, 3, "an account with an unverified email was linked by email")?
+    // Both verified: the identity joins the existing user, whose name stays.
+    let joined = k1_sign(mut db, t, now, k1_profile(0, "gh-ann", "Ann@X.example", true, None,
+        "second", mut next))
+    k1_want(joined.0 == 1 && joined.1 == "ann" && k1_owner(k1_owned(mut db, t), "gh-ann") ==
+        "ann" && k1_number(mut db, t, Users) == 2, 0, 4,
+        "two verified emails did not link to the one user")?
+    let kept = match k1_run(mut db, t, now, UserOf(k1_uid("ann"))) {
+        Ok(User(Some(row))) => row.name == "",
+        _ => false,
+    }
+    k1_want(kept, 0, 5, "a link overwrote the user's name")?
+    // Started while signed in: attaches to that user whatever the email (P10), no session.
+    let before = k1_number(mut db, t, Sessions)
+    let linked = k1_sign(mut db, t, now, k1_profile(1, "go-work", "ann@work.example", false, Some(
+        k1_uid("ann")), "third", mut next))
+    k1_want(linked.0 == 9 && linked.1 == "ann" && k1_owner(k1_owned(mut db, t), "go-work") ==
+        "ann" && k1_number(mut db, t, Sessions) == before && k1_number(mut db, t, Users) == 2, 0, 6,
+        "a link started while signed in did not attach to the session's user")?
+    let through = k1_sign(mut db, t, now, k1_profile(1, "go-work", "ann@work.example", true, None,
+        "fourth", mut next))
+    k1_want(through.0 == 1 && through.1 == "ann", 0, 7,
+        "the linked identity signs another user in")?
+    // An identity another user holds is not moved by a signed-in link.
+    let bea = k1_sign(mut db, t, now, k1_profile(0, "gh-bea", "bea@x.example", true, None, "bea",
+        mut next))
+    k1_want(bea.0 == 1 && bea.1 == "bea", 0, 8, "the second user did not sign in")?
+    let grab = k1_sign(mut db, t, now, k1_profile(0, "gh-bea", "bea@x.example", true, Some(k1_uid(
+        "ann")), "fifth", mut next))
+    k1_want(grab.0 == 8 && k1_owner(k1_owned(mut db, t), "gh-bea") == "bea", 0, 9,
+        "a link took an identity from another user")
+}
+
+// ---- last_method_stays --------------------------------------------------------------------------
+type K1Held {
+    user: u64,
+    tag: u8,
+    account: String
+}
+
+fn k1_held_by(held: List[K1Held], user: u64) -> List[K1Held] {
+    let mut out: List[K1Held] = list.new()
+    for h in held {
+        if h.user == user {
+            list.push(mut out, K1Held(user: h.user, tag: h.tag, account: clone(h.account)))
+        }
+    }
+    take out
+}
+
+fn k1_without(held: List[K1Held], account: String) -> List[K1Held] {
+    let mut out: List[K1Held] = list.new()
+    for h in held {
+        if h.account != account {
+            list.push(mut out, K1Held(user: h.user, tag: h.tag, account: clone(h.account)))
+        }
+    }
+    take out
+}
+
+fn k1_user_mail(user: u64) -> String {
+    let mut out = k1_numbered("user", user, 1)
+    string.push(mut out, "@x.example")
+    take out
+}
+
+type K1Unlinks {
+    stale: u64,
+    last: u64,
+    foreign: u64,
+    removed: u64
+}
+
+fn k1_unlink_run(seed: u64, mut tally: K1Unlinks) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut g = K1Rng(s: seed)
+    let mut next = 0u64
+    let mut now = 1000000u64
+    let mut accounts = 0u64
+    let mut held: List[K1Held] = list.new()
+    let mut u = 0u64
+    while u < 3 {
+        let account = k1_numbered("first-", u, 1)
+        let made = k1_sign(mut db, t, now, k1_profile(0, account, k1_user_mail(u), true, None,
+            k1_numbered("user-", u, 1), mut next))
+        k1_want(made.0 == 1, seed, 0, "a user was not made")?
+        list.push(mut held, K1Held(user: u, tag: 0, account: take account))
+        u += 1
+    }
+    let mut step = 0u64
+    while step < 120 {
+        step += 1
+        now += 93600000
+        let user = k1_under(mut g, 3)
+        let uid = k1_numbered("user-", user, 1)
+        let mine = k1_held_by(held, user)
+        k1_want(list.len(mine) > 0, seed, step, "the model lost a user's last identity")?
+        // A new session through the user's first identity.
+        let entered = k1_sign(mut db, t, now, k1_profile(mine[0].tag, mine[0].account, k1_user_mail(
+            user), true, None, "nobody", mut next))
+        k1_want(entered.0 == 1 && entered.1 == uid, seed, step, "the user could not sign in")?
+        if k1_chance(mut g, 35) {
+            accounts += 1
+            let account = k1_numbered("more-", accounts, 4)
+            let tag: u8 = if accounts % 2 == 0 {
+                0
+            } else {
+                1
+            }
+            let linked = k1_sign(mut db, t, now, k1_profile(tag, account, "elsewhere@y.example",
+                true, Some(k1_uid(uid)), "nobody", mut next))
+            k1_want(linked.0 == 9, seed, step, "a signed-in link was refused")?
+            list.push(mut held, K1Held(user: user, tag: tag, account: take account))
+        } else {
+            let stale = k1_chance(mut g, 20)
+            let at = if stale {
+                now + 86400000
+            } else {
+                now + 86399999
+            }
+            let pick = k1_under(mut g, 100)
+            let mut tag = 0u8
+            let mut account = string.from("nowhere")
+            let mut own = false
+            if pick < 65 {
+                let h = k1_under(mut g, list.len(mine))
+                tag = mine[h].tag
+                account = clone(mine[h].account)
+                own = true
+            } else if pick < 90 {
+                let theirs = k1_held_by(held, (user + 1) % 3)
+                tag = theirs[0].tag
+                account = clone(theirs[0].account)
+            }
+            // Upstream's checks, in its order.
+            let mut wanted = 0u8
+            if stale {
+                wanted = 1
+                tally.stale += 1
+            } else if list.len(mine) == 1 {
+                wanted = 2
+                tally.last += 1
+            } else if !own {
+                wanted = 3
+                tally.foreign += 1
+            } else {
+                tally.removed += 1
+                held = k1_without(held, account)
+            }
+            let got: u8 = match k1_run(mut db, t, at, Unlink(directory_kernel.Unlink(sid: clone(
+                entered.2), provider: k1_provider(tag), account_id: clone(account)))) {
+                Ok(Effects(_)) => 0,
+                Error(Auth(SessionNotFresh)) => 1,
+                Error(Auth(FailedToUnlinkLastAccount)) => 2,
+                Error(Auth(AccountNotFound)) => 3,
+                _ => 100,
+            }
+            k1_want(got == wanted, seed, step, "unlink did not follow the three checks")?
+        }
+        // The identities table is the model's, row for row.
+        let rows = k1_owned(mut db, t)
+        k1_want(list.len(rows) == list.len(held), seed, step, "the identities are not the model's")?
+        for h in held {
+            k1_want(k1_owner(rows, h.account) == k1_numbered("user-", h.user, 1), seed, step,
+                "an identity changed hands or went missing")?
+        }
+    }
+    Ok(())
+}
+
+/// Bug: unlink removes a user's only identity and locks them out, runs on a session older
+/// than a day, or removes an identity that belongs to someone else.
+@test
+fn last_method_stays(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut tally = K1Unlinks(stale: 0, last: 0, foreign: 0, removed: 0)
+    let mut seed = 1u64
+    while seed <= 10 {
+        k1_unlink_run(seed, mut tally)?
+        seed += 1
+    }
+    k1_reached(tally.stale, "an unlink on a stale session")?
+    k1_reached(tally.last, "an unlink of the last identity")?
+    k1_reached(tally.foreign, "an unlink of an identity that is not the user's")?
+    k1_reached(tally.removed, "an unlink that removes an identity")
+}
+
+// ---- delete_account_resumes ---------------------------------------------------------------------
+/// A Repo Place as §3.6 needs it: who collaborates (by user and by address), whose drafts
+/// and visits it holds, and who invited its collaborators. `Forget` removes all of one user
+/// and is safe to repeat. A purged Repo holds nothing and refuses every call.
+type K1Repo {
+    id: u64,
+    purged: bool,
+    members: List[String],
+    addresses: List[String],
+    drafts: List[String],
+    inviters: List[String]
+}
+
+fn k1_dropped(xs: List[String], x: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for s in xs {
+        if s != x {
+            list.push(mut out, clone(s))
+        }
+    }
+    take out
+}
+
+fn k1_copied(xs: List[String]) -> List[String] {
+    k1_dropped(xs, "\u{0}")
+}
+
+/// The Repos after `repo` handled `Forget(uid, email)`, and whether it refused as purged.
+fn k1_forget(repos: List[K1Repo], repo: u64, uid: String, email: String) -> (List[K1Repo], bool) {
+    let mut out: List[K1Repo] = list.new()
+    let mut refused = false
+    for r in repos {
+        if r.id == repo && !r.purged {
+            list.push(mut out, K1Repo(id: r.id, purged: false, members: k1_dropped(r.members, uid),
+                addresses: k1_dropped(r.addresses, email), drafts: k1_dropped(r.drafts, uid),
+                inviters: k1_dropped(r.inviters, uid)))
+        } else {
+            if r.id == repo {
+                refused = true
+            }
+            list.push(mut out, K1Repo(id: r.id, purged: r.purged, members: k1_copied(r.members),
+                addresses: k1_copied(r.addresses), drafts: k1_copied(r.drafts), inviters: k1_copied(
+                r.inviters)))
+        }
+    }
+    (take out, refused)
+}
+
+type K1Deletes {
+    crashes: u64,
+    lost_calls: u64,
+    lost_answers: u64,
+    purged: u64,
+    nowhere: u64,
+    ended: u64
+}
+
+fn k1_tail(xs: List[iface.DirectoryEffect]) -> List[iface.DirectoryEffect] {
+    let mut out: List[iface.DirectoryEffect] = list.new()
+    let mut i = 1u64
+    while i < list.len(xs) {
+        list.push(mut out, clone(xs[i]))
+        i += 1
+    }
+    take out
+}
+
+type K1World {
+    repos: List[K1Repo],
+    queue: List[iface.DirectoryEffect]
+}
+
+/// The shell handles the first queued effect: the Repo is called (or the call is lost), and
+/// its answer reaches the kernel (or is lost).
+fn k1_deliver(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, mut w: K1World,
+    lose_call: bool, lose_answer: bool) -> Result[(), String] waits {
+    let first: iface.DirectoryEffect = clone(w.queue[0])
+    w.queue = k1_tail(w.queue)
+    match first {
+        CallRepo(ticket, repo, call) => {
+            if lose_call {
+                return Ok(())
+            }
+            let Forget(uid, email) = call else {
+                return Error("account deletion sent a Repo call that is not Forget")
+            }
+            let (take forgotten, refused) = k1_forget(w.repos, repo.id, uid.ulid, email.lower)
+            w.repos = take forgotten
+            if lose_answer {
+                return Ok(())
+            }
+            let answer: iface.Answer = if refused {
+                Repo(Error(Refused(Purged)))
+            } else {
+                Repo(Ok(Done))
+            }
+            for e in k1_effects(mut db, t, now_ms, DeleteAnswer(directory_kernel.DeleteAnswer(
+                ticket: clone(ticket), answer: take answer))) {
+                list.push(mut w.queue, clone(e))
+            }
+            Ok(())
+        },
+        Wake(_) => Ok(()),
+        _ => Error("account deletion asked for an effect it has no use for"),
+    }
+}
+
+fn k1_delete_run(seed: u64, mut tally: K1Deletes) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut g = K1Rng(s: seed)
+    let mut next = 0u64
+    let mut now = 1000000u64
+    // The user to delete, with two sessions, two identities, a pending code and a started
+    // link; and a bystander in every repository.
+    let vic = k1_code_in(mut db, t, now, "vic@x.example", "vic", mut next)
+    let bob = k1_code_in(mut db, t, now, "bob@x.example", "bob", mut next)
+    now += 660000
+    let vic_two = k1_code_in(mut db, t, now, "vic@x.example", "nobody", mut next)
+    k1_want(vic.0 == 1 && bob.0 == 1 && vic_two.0 == 1 && vic_two.1 == "vic", seed, 0,
+        "the users did not sign in")?
+    let hub = k1_sign(mut db, t, now, k1_profile(0, "gh-vic", "vic@x.example", true, Some(k1_uid(
+        "vic")), "nobody", mut next))
+    let goo = k1_sign(mut db, t, now, k1_profile(1, "go-vic", "vic@x.example", true, Some(k1_uid(
+        "vic")), "nobody", mut next))
+    k1_want(hub.0 == 9 && goo.0 == 9, seed, 0, "the identities did not link")?
+    now += 660000
+    let Mailed(_) = k1_send(mut db, t, now, "vic@x.example", k1_bytes("777777")) else {
+        return k1_want(false, seed, 0, "the pending code was not mailed")
+    }
+    let _ = k1_effects(mut db, t, now, Begin(directory_kernel.OAuthBegin(state: k1_numbered("t", 1,
+        42), provider: GitHub, pkce_verifier: "verifier", callback_url: "/settings",
+        error_callback_url: "", session: Some(clone(vic.2)), browser_binding: k1_bytes("cookie"))))
+    let mut repos: List[K1Repo] = list.new()
+    let mut inside = 0u64
+    let mut id = 1u64
+    while id <= 4 {
+        let mut members: List[String] = list.new()
+        let mut addresses: List[String] = list.new()
+        let mut drafts: List[String] = list.new()
+        let mut inviters: List[String] = list.new()
+        list.push(mut members, "bob")
+        list.push(mut addresses, "bob@x.example")
+        list.push(mut drafts, "bob")
+        let repo = iface.RepoId(id: id)
+        let _ = k1_run(mut db, t, now, Member(repo, k1_email("bob@x.example"), iface.MembershipRow(
+            uid: Some(k1_uid("bob")), version: 1)))
+        let how = k1_under(mut g, 3)
+        if how == 1 {
+            // Accepted: the Repo knows the user.
+            list.push(mut members, "vic")
+            list.push(mut addresses, "vic@x.example")
+            if k1_chance(mut g, 60) {
+                list.push(mut drafts, "vic")
+            }
+            if k1_chance(mut g, 60) {
+                list.push(mut inviters, "vic")
+            }
+            let _ = k1_run(mut db, t, now, Member(repo, k1_email("vic@x.example"),
+                iface.MembershipRow(uid: Some(k1_uid("vic")), version: 1)))
+        } else if how == 2 {
+            // Invited by address, not yet accepted.
+            list.push(mut addresses, "vic@x.example")
+            let _ = k1_run(mut db, t, now, Member(repo, k1_email("vic@x.example"),
+                iface.MembershipRow(uid: None, version: 1)))
+        }
+        let purged = how != 0 && k1_chance(mut g, 20)
+        if how != 0 {
+            inside += 1
+        }
+        if purged {
+            tally.purged += 1
+            list.push(mut repos, K1Repo(id: id, purged: true, members: list.new(),
+                addresses: list.new(), drafts: list.new(), inviters: list.new()))
+        } else {
+            list.push(mut repos, K1Repo(id: id, purged: false, members: take members,
+                addresses: take addresses, drafts: take drafts, inviters: take inviters))
+        }
+        id += 1
+    }
+    let started = match k1_run(mut db, t, now, DeleteBegin(directory_kernel.DeleteAsk(sid: clone(
+        vic.2), uid: k1_uid("vic"), email: " Vic@X.example ", op: iface.DirOp(ulid: "op-1")))) {
+        Ok(Started(take s)) => take s,
+        _ => return k1_want(false, seed, 0, "the deletion was refused"),
+    }
+    let directory_kernel.DeleteStarted(revoked: take revoked, effects: take first) = take started
+    k1_want(list.len(revoked) == 2 && list.contains(revoked, vic.2) && list.contains(revoked,
+        vic_two.2), seed, 0, "the deletion did not end exactly the user's sessions")?
+    k1_want(!k1_live(mut db, t, now, vic.2) && !k1_live(mut db, t, now, vic_two.2), seed, 0,
+        "a session of the user outlived step 1")?
+    if inside == 0 {
+        tally.nowhere += 1
+    } else {
+        // Half deleted: neither an old identity nor a code signs the user in.
+        let by_hub = k1_sign(mut db, t, now, k1_profile(0, "gh-vic", "vic@x.example", true, None,
+            "ghost", mut next))
+        k1_want(by_hub.0 != 1 && by_hub.0 != 9, seed, 0,
+            "a user under deletion signed in by OAuth")?
+        now += 660000
+        let by_code = k1_code_in(mut db, t, now, "vic@x.example", "ghost", mut next)
+        k1_want(by_code.0 != 1, seed, 0, "a user under deletion signed in by code")?
+    }
+    let mut w = K1World(repos: take repos, queue: take first)
+    // The shell loses calls and answers and crashes; a crash keeps only the rows.
+    let mut step = 0u64
+    while step < 40 {
+        step += 1
+        let roll = k1_under(mut g, 100)
+        if roll < 20 || list.len(w.queue) == 0 {
+            if roll < 20 {
+                tally.crashes += 1
+            }
+            now += 6000
+            w.queue = k1_effects(mut db, t, now, DeleteResume)
+        } else {
+            let lose_call = k1_chance(mut g, 25)
+            let lose_answer = !lose_call && k1_chance(mut g, 30)
+            if lose_call {
+                tally.lost_calls += 1
+            }
+            if lose_answer {
+                tally.lost_answers += 1
+            }
+            k1_deliver(mut db, t, now, mut w, lose_call, lose_answer)?
+        }
+    }
+    // Then nothing is lost any more: the deletion must end.
+    let mut rounds = 0u64
+    loop {
+        now += 6000
+        w.queue = k1_effects(mut db, t, now, DeleteResume)
+        if list.len(w.queue) == 0 {
+            break
+        }
+        rounds += 1
+        k1_want(rounds < 10, seed, 100, "the deletion never ends")?
+        while list.len(w.queue) > 0 {
+            k1_deliver(mut db, t, now, mut w, false, false)?
+        }
+    }
+    tally.ended += 1
+    // Nothing in the Directory names the user, and no Repo that still exists holds them.
+    k1_want(k1_number(mut db, t, Naming(k1_uid("vic"), k1_email("vic@x.example"))) == 0, seed, 101,
+        "a Directory row still names the deleted user")?
+    for r in w.repos {
+        k1_want(!list.contains(r.members, "vic") && !list.contains(r.addresses, "vic@x.example") &&
+            !list.contains(r.drafts, "vic") && !list.contains(r.inviters, "vic"), seed, 102,
+            "a Repo still holds the deleted user")?
+        if !r.purged {
+            k1_want(list.contains(r.members, "bob") && list.contains(r.addresses,
+                "bob@x.example") && list.contains(r.drafts, "bob"), seed, 103,
+                "the deletion took another user's data")?
+        }
+    }
+    // The bystander: a user, a live session, and the four memberships (a membership row and
+    // its two index rows each, the user row and its index, the session and its index).
+    k1_want(k1_live(mut db, t, now, bob.2), seed, 104, "the deletion ended another user's session")?
+    k1_want(k1_number(mut db, t, Naming(k1_uid("bob"), k1_email("bob@x.example"))) == 16, seed, 105,
+        "the deletion touched another user's rows")
+}
+
+/// Bug: a crash, a lost Repo call or a lost answer between the steps of an account deletion
+/// leaves the user's rows in the Directory or their data in a Repo, removes someone else's,
+/// or lets the half-deleted user sign in.
+@test
+fn delete_account_resumes(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut tally = K1Deletes(crashes: 0, lost_calls: 0, lost_answers: 0, purged: 0, nowhere: 0,
+        ended: 0)
+    let mut seed = 1u64
+    while seed <= 40 {
+        k1_delete_run(seed, mut tally)?
+        seed += 1
+    }
+    k1_reached(tally.crashes, "a crash")?
+    k1_reached(tally.lost_calls, "a lost Repo call")?
+    k1_reached(tally.lost_answers, "a lost answer")?
+    k1_reached(tally.purged, "a purged Repo")?
+    k1_reached(tally.nowhere, "a user in no repository")?
+    k1_reached(tally.ended, "a finished deletion")
+}

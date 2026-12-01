@@ -2,10 +2,11 @@ pkg_v1.Package(
     name: "hirsel.ai/pagescms/directory_kernel",
     version: "1.0.0",
     charge: ChargeV1,
-    sources: [("directory_kernel.hirsel", "directory_kernel"), ("repos.hirsel", "directory_kernel"), ("webhook.hirsel", "directory_kernel"), ("repo_views.hirsel", "directory_kernel")],
+    sources: [("directory_kernel.hirsel", "directory_kernel"), ("repos.hirsel", "directory_kernel"), ("webhook.hirsel", "directory_kernel"), ("repo_views.hirsel", "directory_kernel"), ("identity.hirsel", "directory_kernel"), ("granted.hirsel", "directory_kernel")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("github", Path(package: "hirsel.ai/pagescms/github", major: 1, path: "../../github", authority: [])),
         ("iface", Path(package: "hirsel.ai/pagescms/iface", major: 1, path: "../../iface", authority: [])),
     ],
 )
