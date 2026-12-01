@@ -1,0 +1,2267 @@
+// A model of GitHub for the sim (docs/DESIGN.md §2.9 point 3), written from GitHub's REST and
+// GraphQL documentation and not from `github/` or the kernels. It answers the requests a
+// Directory kernel returns as `DirectoryEffect.GitHub` and the `Token` asks, and it records
+// what a law reads back: heads, trees, text, the commit log and the webhook deliveries.
+//
+// How the sim uses it:
+//   seed     `gh_new`, `gh_add_user`, `gh_add_repo`, `gh_grant`, `gh_install`, `gh_user_token`,
+//            `gh_oauth_code`
+//   answer   `gh_handle(mut m, now_ms, request)` for `GitHub(ticket, request)`;
+//            `gh_token(mut m, now_ms, ask)` for `Token(ticket, ask)`
+//   disturb  `gh_push` (a commit made outside the CMS), `gh_delete_branch`, `gh_run_set`,
+//            `gh_revoke`, `gh_suspend`, `gh_fault` (the next request fails)
+//   deliver  `gh_take_events`: every head move, branch deletion and run change since the last
+//            call, as the webhook bodies GitHub would send
+//   observe  `gh_head`, `gh_heads`, `gh_text`, `gh_nodes`, `gh_log`
+//
+// A credential is `Cred.Wrapped(payload of the token text)`: the model's wrapping is the
+// identity. Blob ids are real git blob ids. Tree and commit ids are SHA-1 over the model's own
+// text, so they are stable and distinct but are not what git would print.
+pub type GhEmail {
+    email: String,
+    primary: bool,
+    verified: bool
+}
+
+pub type GhUser {
+    id: u64,
+    login: String,
+    name: Option[String],
+    emails: List[GhEmail]
+}
+
+pub type GhInstallation {
+    id: u64,
+    account: iface.Account,
+    selection: iface.Selection,
+    repos: List[u64],
+    suspended: bool
+}
+
+/// Who a request acts as.
+pub type GhWho = AsNobody | AsApp | AsUser(u64) | AsInstallation(u64)
+
+pub type GhToken {
+    text: String,
+    who: GhWho,
+    expires_ms: Option[u64],
+    revoked: bool
+}
+
+pub type GhCode {
+    code: String,
+    verifier: String,
+    user: u64
+}
+
+pub type GhBlob {
+    sha: String,
+    data: Bytes
+}
+
+pub type GhEntry {
+    path: String,
+    sha: String,
+    size: u64
+}
+
+/// Every file of one revision, sorted by path.
+pub type GhTree {
+    sha: String,
+    entries: List[GhEntry]
+}
+
+/// `changed` is the paths that differ from the first parent; `by` the credential that made it
+/// (`AsNobody` for a commit pushed outside the API).
+pub type GhCommit {
+    sha: String,
+    tree: String,
+    parents: List[String],
+    message: String,
+    author: String,
+    email: String,
+    at_ms: u64,
+    by: GhWho,
+    changed: List[String]
+}
+
+pub type GhBranch {
+    name: String,
+    head: String,
+    protected: bool
+}
+
+/// `status` and `conclusion` are GitHub's words (`queued`, `in_progress`, `completed`; `success`,
+/// `failure`, `cancelled`). `inputs` is the dispatch's `inputs` object as JSON text.
+pub type GhRun {
+    id: u64,
+    workflow: String,
+    branch: String,
+    head: String,
+    inputs: String,
+    status: String,
+    conclusion: Option[String],
+    created_ms: u64,
+    updated_ms: u64
+}
+
+pub type GhRepo {
+    id: u64,
+    owner_id: u64,
+    owner: String,
+    owner_kind: iface.AccountKind,
+    name: String,
+    default_branch: String,
+    private_repo: bool,
+    template: bool,
+    readers: List[u64],
+    writers: List[u64],
+    workflows: List[String],
+    branches: List[GhBranch],
+    blobs: List[GhBlob],
+    trees: List[GhTree],
+    commits: List[GhCommit],
+    runs: List[GhRun],
+    updated_ms: u64
+}
+
+/// How the next request fails: `Status(status, retry_after_s, message)` is an HTTP answer (403
+/// or 429 with `retry_after_s` is a rate limit, 5xx a server fault), `Transport` no answer.
+pub type GhFault = Status(u16, Option[u32], String) | Transport(String)
+
+pub type GhChange = Put(String, Bytes) | Remove(String)
+
+pub type GitHub {
+    users: List[GhUser],
+    installations: List[GhInstallation],
+    tokens: List[GhToken],
+    codes: List[GhCode],
+    repos: List[GhRepo],
+    faults: List[GhFault],
+    events: List[iface.EventBody],
+    requests: u64,
+    minted: u64
+}
+
+// ---- Seeding ---------------------------------------------------------------------------------
+pub fn gh_new() -> GitHub {
+    GitHub(users: list.new(), installations: list.new(), tokens: list.new(), codes: list.new(),
+        repos: list.new(), faults: list.new(), events: list.new(), requests: 0, minted: 0)
+}
+
+/// A user with one primary, verified email.
+pub fn gh_add_user(mut m: GitHub, id: u64, login: String, email: String) {
+    let mut emails: List[GhEmail] = list.new()
+    list.push(mut emails, GhEmail(email: string.from(email), primary: true, verified: true))
+    list.push(mut m.users, GhUser(id, login: string.from(login), name: None, emails: take emails))
+}
+
+/// A repository whose default branch `main` holds one empty commit made at time 0.
+pub fn gh_add_repo(mut m: GitHub, id: u64, owner: iface.Account, name: String, private_repo: bool) {
+    let mut repo = GhRepo(id, owner_id: owner.id, owner: string.from(owner.login),
+        owner_kind: clone(owner.kind), name: string.from(name), default_branch: string.from("main"),
+        private_repo, template: false, readers: list.new(), writers: list.new(),
+        workflows: list.new(), branches: list.new(), blobs: list.new(), trees: list.new(),
+        commits: list.new(), runs: list.new(), updated_ms: 0)
+    let tree = gh_store_tree(mut repo, list.new())
+    let sha = gh_store_commit(mut repo, tree, list.new(), "Initial commit", owner.login, "", 0,
+        AsNobody)
+    list.push(mut repo.branches, GhBranch(name: string.from("main"), head: take sha,
+        protected: false))
+    list.push(mut m.repos, take repo)
+}
+
+/// Lets `user` read the repository, and push to it when `write`.
+pub fn gh_grant(mut m: GitHub, repo_id: u64, user: u64, write: bool) {
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return
+    }
+    if write {
+        list.push(mut m.repos[ri].writers, user)
+    } else {
+        list.push(mut m.repos[ri].readers, user)
+    }
+}
+
+/// Adds a workflow file name (`deploy.yml`) that a dispatch may name.
+pub fn gh_add_workflow(mut m: GitHub, repo_id: u64, file: String) {
+    if let Some(ri) = gh_repo_index(m, repo_id) {
+        list.push(mut m.repos[ri].workflows, string.from(file))
+    }
+}
+
+/// Installs the App on `account`: on all of its repositories, or on `repos` when `Selected`.
+pub fn gh_install(mut m: GitHub, id: u64, account: iface.Account, selection: iface.Selection,
+    repos: List[u64]) {
+    list.push(mut m.installations, GhInstallation(id, account: clone(account), selection: clone(
+        selection), repos: clone(repos), suspended: false))
+}
+
+pub fn gh_suspend(mut m: GitHub, installation: u64, suspended: bool) {
+    let mut i: u64 = 0
+    while i < list.len(m.installations) {
+        if m.installations[i].id == installation {
+            m.installations[i].suspended = suspended
+        }
+        i += 1
+    }
+}
+
+/// A user token that already exists, as payload for `Cred.Wrapped`.
+pub fn gh_user_token(mut m: GitHub, user: u64, text: String, expires_ms: Option[u64]) -> Bytes {
+    list.push(mut m.tokens, GhToken(text: string.from(text), who: AsUser(user), expires_ms,
+        revoked: false))
+    clone(string.as_bytes(text))
+}
+
+/// An OAuth `code` a user was sent back with; `gh_token` redeems it once.
+pub fn gh_oauth_code(mut m: GitHub, code: String, verifier: String, user: u64) {
+    list.push(mut m.codes, GhCode(code: string.from(code), verifier: string.from(verifier), user))
+}
+
+/// Every later request with this credential answers 401.
+pub fn gh_revoke(mut m: GitHub, wrapped: Bytes) {
+    let mut i: u64 = 0
+    while i < list.len(m.tokens) {
+        if gh_same(string.as_bytes(m.tokens[i].text), wrapped) {
+            m.tokens[i].revoked = true
+        }
+        i += 1
+    }
+}
+
+/// Queues a failure: each queued fault answers one later `gh_handle`, oldest first.
+pub fn gh_fault(mut m: GitHub, take fault: GhFault) {
+    list.push(mut m.faults, take fault)
+}
+
+// ---- The two effects --------------------------------------------------------------------------
+/// Answers `DirectoryEffect.Token`. A code is redeemed once and needs its PKCE verifier; an
+/// installation token lasts one hour.
+pub fn gh_token(mut m: GitHub, now_ms: u64, ask: iface.TokenAsk) -> Result[iface.TokenGrant,
+    String] {
+    match ask {
+        UserCode(code, verifier) => {
+            let mut found: Option[u64] = None
+            let mut i: u64 = 0
+            while i < list.len(m.codes) {
+                if m.codes[i].code == code && m.codes[i].verifier == verifier {
+                    found = Some(i)
+                }
+                i += 1
+            }
+            let Some(at) = found else {
+                return Error(string.from("bad_verification_code"))
+            }
+            let spent = std.list.remove(mut m.codes, at)
+            Ok(gh_mint(mut m, "ghu_", AsUser(spent.user), None))
+        },
+        Installation(id) => {
+            if !gh_installation_live(m, id) {
+                return Error(string.from("Not Found"))
+            }
+            Ok(gh_mint(mut m, "ghs_", AsInstallation(id), Some(now_ms + 3600000)))
+        },
+    }
+}
+
+/// Answers `DirectoryEffect.GitHub`. `Error` is a transport failure: no response was read.
+pub fn gh_handle(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest) -> Result[
+    iface.GitHubResponse, String] {
+    m.requests += 1
+    if list.len(m.faults) > 0 {
+        let fault = std.list.remove(mut m.faults, 0)
+        match fault {
+            Transport(take text) => return Error(take text),
+            Status(status, retry_after_s, take message) => {
+                let mut response = gh_fail(status, message)
+                response.retry_after_s = retry_after_s
+                return Ok(take response)
+            },
+        }
+    }
+    let Some(who) = gh_who(m, now_ms, req.cred) else {
+        return Ok(gh_fail(401, "Bad credentials"))
+    }
+    let segs = gh_segments(req.path)
+    match req.host {
+        Web => Ok(gh_fail(404, "Not Found")),
+        Api => Ok(gh_route(mut m, now_ms, req, who, segs)),
+    }
+}
+
+// ---- What the sim does to GitHub from outside ------------------------------------------------
+/// A commit pushed outside the CMS. Creates the branch when it does not exist. `None` when the
+/// repository is unknown.
+pub fn gh_push(mut m: GitHub, now_ms: u64, repo_id: u64, branch: String, changes: List[GhChange],
+    message: String, author: String, email: String) -> Option[iface.Sha] {
+    let ri = gh_repo_index(m, repo_id)?
+    let sha = gh_commit(mut m, now_ms, ri, branch, changes, message, author, email, AsNobody)
+    Some(iface.Sha(hex: take sha))
+}
+
+pub fn gh_delete_branch(mut m: GitHub, repo_id: u64, branch: String) {
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return
+    }
+    let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+        return
+    }
+    let _ = std.list.remove(mut m.repos[ri].branches, bi)
+    list.push(mut m.events, BranchDelete(iface.BranchDeleteEvent(repo: gh_ref(m.repos[ri]),
+        branch: string.from(branch))))
+}
+
+/// Moves a workflow run to `status` (`queued`, `in_progress`, `completed`) and delivers the
+/// `workflow_run` event.
+pub fn gh_run_set(mut m: GitHub, now_ms: u64, repo_id: u64, run_id: u64, status: String,
+    conclusion: Option[String]) {
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return
+    }
+    let mut i: u64 = 0
+    while i < list.len(m.repos[ri].runs) {
+        if m.repos[ri].runs[i].id == run_id {
+            m.repos[ri].runs[i].status = string.from(status)
+            m.repos[ri].runs[i].conclusion = clone(conclusion)
+            m.repos[ri].runs[i].updated_ms = now_ms
+            let event = gh_run_event(m.repos[ri], m.repos[ri].runs[i])
+            list.push(mut m.events, WorkflowRun(take event))
+        }
+        i += 1
+    }
+}
+
+/// The webhook bodies since the last call, in the order GitHub made them.
+pub fn gh_take_events(mut m: GitHub) -> List[iface.EventBody] {
+    let mut out: List[iface.EventBody] = list.new()
+    while list.len(m.events) > 0 {
+        list.push(mut out, std.list.remove(mut m.events, 0))
+    }
+    out
+}
+
+// ---- What a law reads back --------------------------------------------------------------------
+pub fn gh_head(m: GitHub, repo_id: u64, branch: String) -> Option[iface.Sha] {
+    let ri = gh_repo_index(m, repo_id)?
+    let bi = gh_branch_index(m.repos[ri], branch)?
+    Some(iface.Sha(hex: string.from(m.repos[ri].branches[bi].head)))
+}
+
+pub fn gh_heads(m: GitHub, repo_id: u64) -> List[iface.BranchHead] {
+    let mut out: List[iface.BranchHead] = list.new()
+    if let Some(ri) = gh_repo_index(m, repo_id) {
+        for b in m.repos[ri].branches {
+            list.push(mut out, iface.BranchHead(branch: string.from(b.name), head: iface.Sha(
+                hex: string.from(b.head)), protected: Some(b.protected)))
+        }
+    }
+    out
+}
+
+/// The payload at `path` on `branch`.
+pub fn gh_text(m: GitHub, repo_id: u64, branch: String, path: String) -> Option[Bytes] {
+    let ri = gh_repo_index(m, repo_id)?
+    let bi = gh_branch_index(m.repos[ri], branch)?
+    let entries = gh_files_at(m.repos[ri], m.repos[ri].branches[bi].head)
+    let sha = gh_entry_sha(entries, path)?
+    gh_blob(m.repos[ri], sha)
+}
+
+/// Every directory and file of `branch`, sorted by path: what a full tree sync must mirror.
+pub fn gh_nodes(m: GitHub, repo_id: u64, branch: String) -> List[iface.TreeNode] {
+    let mut out: List[iface.TreeNode] = list.new()
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return out
+    }
+    let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+        return out
+    }
+    let entries = gh_files_at(m.repos[ri], m.repos[ri].branches[bi].head)
+    for node in gh_walk(entries, "", true) {
+        let kind: iface.NodeKind = if node.dir {
+            Dir
+        } else {
+            File
+        }
+        list.push(mut out, iface.TreeNode(path: string.from(node.path), sha: iface.Sha(
+            hex: string.from(node.sha)), size: node.size, kind: take kind))
+    }
+    out
+}
+
+/// The commits of `branch`, newest first, following first parents.
+pub fn gh_log(m: GitHub, repo_id: u64, branch: String) -> List[GhCommit] {
+    let mut out: List[GhCommit] = list.new()
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return out
+    }
+    let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+        return out
+    }
+    gh_history(m.repos[ri], m.repos[ri].branches[bi].head)
+}
+
+// ---- Objects ----------------------------------------------------------------------------------
+fn gh_same(a: Bytes, b: Bytes) -> bool {
+    match list.compare_bytes(a, b) {
+        Equal => true,
+        _ => false,
+    }
+}
+
+fn gh_hex(b: Bytes) -> String {
+    std.hex.encode(std.sha1.hash(b))
+}
+
+fn gh_blob_sha(data: Bytes) -> String {
+    let mut b: Bytes = string.into_bytes("blob \(list.len(data))")
+    list.push(mut b, 0)
+    list.append(mut b, data)
+    gh_hex(b)
+}
+
+fn gh_store_blob(mut repo: GhRepo, data: Bytes) -> String {
+    let sha = gh_blob_sha(data)
+    for b in repo.blobs {
+        if b.sha == sha {
+            return sha
+        }
+    }
+    list.push(mut repo.blobs, GhBlob(sha: string.from(sha), data: clone(data)))
+    sha
+}
+
+fn gh_blob(repo: GhRepo, sha: String) -> Option[Bytes] {
+    for b in repo.blobs {
+        if b.sha == sha {
+            return Some(clone(b.data))
+        }
+    }
+    None
+}
+
+/// The id of the directory `prefix` (no trailing `/`; "" is the root) within `entries`.
+fn gh_dir_sha(entries: List[GhEntry], prefix: String) -> String {
+    let mut text = string.from("tree\n")
+    for e in entries {
+        if let Some(rest) = gh_under(e.path, prefix) {
+            string.push(mut text, e.sha)
+            string.push(mut text, " ")
+            string.push(mut text, rest)
+            string.push(mut text, "\n")
+        }
+    }
+    gh_hex(string.as_bytes(text))
+}
+
+/// `path` relative to the directory `prefix`, when it is inside it.
+fn gh_under(path: String, prefix: String) -> Option[String] {
+    if string.byte_len(prefix) == 0 {
+        return Some(string.from(path))
+    }
+    let rest = std.string.strip_prefix(path, prefix)?
+    let inner = std.string.strip_prefix(rest, "/")?
+    Some(string.from(inner))
+}
+
+fn gh_store_tree(mut repo: GhRepo, take entries: List[GhEntry]) -> String {
+    let mut sorted = take entries
+    std.list.sort(mut sorted, fn(a: GhEntry, b: GhEntry) -> Order {
+        order.compare(a.path, b.path)
+    })
+    let sha = gh_dir_sha(sorted, "")
+    for t in repo.trees {
+        if t.sha == sha {
+            return sha
+        }
+    }
+    list.push(mut repo.trees, GhTree(sha: string.from(sha), entries: take sorted))
+    sha
+}
+
+fn gh_tree_entries(repo: GhRepo, tree: String) -> Option[List[GhEntry]] {
+    for t in repo.trees {
+        if t.sha == tree {
+            return Some(clone(t.entries))
+        }
+    }
+    None
+}
+
+fn gh_commit_index(repo: GhRepo, sha: String) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(repo.commits) {
+        if repo.commits[i].sha == sha {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn gh_branch_index(repo: GhRepo, name: String) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(repo.branches) {
+        if repo.branches[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// The commit a branch name or a commit id names.
+fn gh_resolve(repo: GhRepo, rev: String) -> Option[String] {
+    if let Some(bi) = gh_branch_index(repo, rev) {
+        return Some(string.from(repo.branches[bi].head))
+    }
+    let ci = gh_commit_index(repo, rev)?
+    Some(string.from(repo.commits[ci].sha))
+}
+
+fn gh_files_at(repo: GhRepo, commit: String) -> List[GhEntry] {
+    if let Some(ci) = gh_commit_index(repo, commit) {
+        if let Some(entries) = gh_tree_entries(repo, repo.commits[ci].tree) {
+            return entries
+        }
+    }
+    list.new()
+}
+
+fn gh_entry_sha(entries: List[GhEntry], path: String) -> Option[String] {
+    for e in entries {
+        if e.path == path {
+            return Some(string.from(e.sha))
+        }
+    }
+    None
+}
+
+/// The paths whose blob differs between two revisions, as (added, modified, removed).
+fn gh_diff(old: List[GhEntry], new: List[GhEntry]) -> (List[String], List[String], List[String]) {
+    let mut added: List[String] = list.new()
+    let mut modified: List[String] = list.new()
+    let mut removed: List[String] = list.new()
+    for e in new {
+        match gh_entry_sha(old, e.path) {
+            Some(sha) => {
+                if sha != e.sha {
+                    list.push(mut modified, string.from(e.path))
+                }
+            },
+            None => list.push(mut added, string.from(e.path)),
+        }
+    }
+    for e in old {
+        if let None = gh_entry_sha(new, e.path) {
+            list.push(mut removed, string.from(e.path))
+        }
+    }
+    (take added, take modified, take removed)
+}
+
+fn gh_store_commit(mut repo: GhRepo, tree: String, parents: List[String], message: String,
+    author: String, email: String, at_ms: u64, by: GhWho) -> String {
+    let mut text = string.from("tree \(tree)\n")
+    for p in parents {
+        string.push(mut text, "parent \(p)\n")
+    }
+    string.push(mut text, "author \(author) <\(email)> \(at_ms)\n\n\(message)")
+    let sha = gh_hex(string.as_bytes(text))
+    if let Some(_) = gh_commit_index(repo, sha) {
+        return sha
+    }
+    let old: List[GhEntry] = if list.len(parents) > 0 {
+        gh_files_at(repo, parents[0])
+    } else {
+        list.new()
+    }
+    let new = match gh_tree_entries(repo, tree) {
+        Some(entries) => entries,
+        None => list.new(),
+    }
+    let (added, modified, removed) = gh_diff(old, new)
+    let mut changed: List[String] = list.new()
+    for p in added {
+        list.push(mut changed, string.from(p))
+    }
+    for p in modified {
+        list.push(mut changed, string.from(p))
+    }
+    for p in removed {
+        list.push(mut changed, string.from(p))
+    }
+    list.push(mut repo.commits, GhCommit(sha: string.from(sha), tree: string.from(tree),
+        parents: clone(parents), message: string.from(message), author: string.from(author),
+        email: string.from(email), at_ms, by: clone(by), changed: take changed))
+    sha
+}
+
+fn gh_history(repo: GhRepo, head: String) -> List[GhCommit] {
+    let mut out: List[GhCommit] = list.new()
+    let mut at = gh_commit_index(repo, head)
+    while let Some(ci) = at {
+        list.push(mut out, clone(repo.commits[ci]))
+        at = if list.len(repo.commits[ci].parents) > 0 {
+            gh_commit_index(repo, repo.commits[ci].parents[0])
+        } else {
+            None
+        }
+    }
+    out
+}
+
+fn gh_ref(repo: GhRepo) -> iface.RepoRef {
+    iface.RepoRef(id: iface.RepoId(id: repo.id), owner_id: repo.owner_id, owner: string.from(
+        repo.owner), name: string.from(repo.name))
+}
+
+/// Points `branch` at `sha`, creating the branch when needed, and records the push delivery.
+fn gh_set_head(mut m: GitHub, now_ms: u64, ri: u64, branch: String, sha: String) {
+    let found = gh_branch_index(m.repos[ri], branch)
+    let before: Option[String] = match found {
+        Some(bi) => Some(string.from(m.repos[ri].branches[bi].head)),
+        None => None,
+    }
+    let old: List[GhEntry] = match before {
+        Some(head) => gh_files_at(m.repos[ri], head),
+        None => list.new(),
+    }
+    let new = gh_files_at(m.repos[ri], sha)
+    let (take added, take modified, take removed) = gh_diff(old, new)
+    match found {
+        Some(bi) => {
+            m.repos[ri].branches[bi].head = string.from(sha)
+        },
+        None => list.push(mut m.repos[ri].branches, GhBranch(name: string.from(branch),
+            head: string.from(sha), protected: false)),
+    }
+    m.repos[ri].updated_ms = now_ms
+    let before_sha: Option[iface.Sha] = match before {
+        Some(take head) => Some(iface.Sha(hex: take head)),
+        None => None,
+    }
+    list.push(mut m.events, Push(iface.PushEvent(repo: gh_ref(m.repos[ri]), branch: string.from(
+        branch), before: take before_sha, after: Some(iface.Sha(hex: string.from(sha))),
+        added: take added, modified: take modified, removed: take removed, truncated: false)))
+}
+
+fn gh_apply(mut repo: GhRepo, base: List[GhEntry], changes: List[GhChange]) -> List[GhEntry] {
+    let mut out: List[GhEntry] = clone(base)
+    for change in changes {
+        let path: String = match change {
+            Put(p, _) => string.from(p),
+            Remove(p) => string.from(p),
+        }
+        std.list.retain(mut out, fn(e: GhEntry) -> bool {
+            e.path != path
+        })
+        if let Put(_, data) = change {
+            let sha = gh_store_blob(mut repo, data)
+            list.push(mut out, GhEntry(path: take path, sha: take sha, size: list.len(data)))
+        }
+    }
+    out
+}
+
+/// One commit of `changes` on top of `branch`, which is created when it does not exist.
+fn gh_commit(mut m: GitHub, now_ms: u64, ri: u64, branch: String, changes: List[GhChange],
+    message: String, author: String, email: String, by: GhWho) -> String {
+    let mut parents: List[String] = list.new()
+    if let Some(bi) = gh_branch_index(m.repos[ri], branch) {
+        list.push(mut parents, string.from(m.repos[ri].branches[bi].head))
+    }
+    let base: List[GhEntry] = if list.len(parents) > 0 {
+        gh_files_at(m.repos[ri], parents[0])
+    } else {
+        list.new()
+    }
+    let entries = gh_apply(mut m.repos[ri], base, changes)
+    let tree = gh_store_tree(mut m.repos[ri], take entries)
+    let sha = gh_store_commit(mut m.repos[ri], tree, parents, message, author, email, now_ms, by)
+    gh_set_head(mut m, now_ms, ri, branch, sha)
+    sha
+}
+
+/// A directory or file of a tree. `path` is relative to the tree walked.
+type GhNode {
+    path: String,
+    sha: String,
+    size: u64,
+    dir: bool
+}
+
+/// The nodes below the directory `prefix`: every level when `deep`, else its children only.
+fn gh_walk(entries: List[GhEntry], prefix: String, deep: bool) -> List[GhNode] {
+    let mut out: List[GhNode] = list.new()
+    let mut seen: List[String] = list.new()
+    for e in entries {
+        let Some(rest) = gh_under(e.path, prefix) else {
+            continue
+        }
+        let mut at: u64 = 0
+        let mut nested = false
+        while let Some(slash) = std.string.find(rest, at, "/") {
+            let dir = string.from(string.slice(rest, 0, slash))
+            at = slash + 1
+            if nested && !deep {
+                break
+            }
+            nested = true
+            if std.list.contains(seen, dir) {
+                continue
+            }
+            let full = if string.byte_len(prefix) == 0 {
+                string.from(dir)
+            } else {
+                "\(prefix)/\(dir)"
+            }
+            list.push(mut out, GhNode(path: string.from(dir), sha: gh_dir_sha(entries, full),
+                size: 0, dir: true))
+            list.push(mut seen, take dir)
+        }
+        if !nested || deep {
+            list.push(mut out, GhNode(path: take rest, sha: string.from(e.sha), size: e.size,
+                dir: false))
+        }
+    }
+    std.list.sort(mut out, fn(a: GhNode, b: GhNode) -> Order {
+        order.compare(a.path, b.path)
+    })
+    out
+}
+
+fn gh_is_ancestor(repo: GhRepo, old: String, new: String) -> bool {
+    for c in gh_history(repo, new) {
+        if c.sha == old {
+            return true
+        }
+    }
+    false
+}
+
+// ---- Credentials and access -------------------------------------------------------------------
+fn gh_mint(mut m: GitHub, prefix: String, take who: GhWho, expires_ms: Option[u64]) ->
+    iface.TokenGrant {
+    m.minted += 1
+    let text = "\(prefix)\(m.minted)"
+    let wrapped: Bytes = clone(string.as_bytes(text))
+    list.push(mut m.tokens, GhToken(text: take text, who: take who, expires_ms, revoked: false))
+    iface.TokenGrant(wrapped: take wrapped, scope: string.new(), expires_ms)
+}
+
+fn gh_who(m: GitHub, now_ms: u64, cred: iface.Cred) -> Option[GhWho] {
+    match cred {
+        Anonymous => Some(AsNobody),
+        AppJwt => Some(AsApp),
+        Wrapped(raw) => {
+            for t in m.tokens {
+                if gh_same(string.as_bytes(t.text), raw) {
+                    if t.revoked {
+                        return None
+                    }
+                    if let Some(until) = t.expires_ms {
+                        if now_ms >= until {
+                            return None
+                        }
+                    }
+                    if let AsInstallation(id) = t.who {
+                        if !gh_installation_live(m, id) {
+                            return None
+                        }
+                    }
+                    return Some(clone(t.who))
+                }
+            }
+            None
+        },
+    }
+}
+
+fn gh_installation_live(m: GitHub, id: u64) -> bool {
+    for inst in m.installations {
+        if inst.id == id {
+            return !inst.suspended
+        }
+    }
+    false
+}
+
+fn gh_covers(inst: GhInstallation, repo: GhRepo) -> bool {
+    match inst.selection {
+        All => inst.account.id == repo.owner_id,
+        Selected => std.list.contains(inst.repos, repo.id),
+    }
+}
+
+fn gh_installed(m: GitHub, id: u64, repo: GhRepo) -> bool {
+    for inst in m.installations {
+        if inst.id == id {
+            return !inst.suspended && gh_covers(inst, repo)
+        }
+    }
+    false
+}
+
+fn gh_writes(m: GitHub, who: GhWho, repo: GhRepo) -> bool {
+    match who {
+        AsNobody => false,
+        AsApp => false,
+        AsUser(u) => repo.owner_id == u || std.list.contains(repo.writers, u),
+        AsInstallation(id) => gh_installed(m, id, repo),
+    }
+}
+
+fn gh_reads(m: GitHub, who: GhWho, repo: GhRepo) -> bool {
+    match who {
+        AsNobody => !repo.private_repo,
+        AsApp => false,
+        AsUser(u) => !repo.private_repo || std.list.contains(repo.readers, u) || gh_writes(m, who,
+            repo),
+        AsInstallation(id) => gh_installed(m, id, repo),
+    }
+}
+
+fn gh_repo_index(m: GitHub, id: u64) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(m.repos) {
+        if m.repos[i].id == id {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn gh_repo_named(m: GitHub, owner: String, name: String) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(m.repos) {
+        if std.string.eq_ignore_case(m.repos[i].owner, owner) && std.string.eq_ignore_case(
+            m.repos[i].name, name) {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn gh_user_index(m: GitHub, id: u64) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(m.users) {
+        if m.users[i].id == id {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// The name and email GitHub gives a commit made through the contents API without a
+/// `committer`.
+fn gh_identity(m: GitHub, who: GhWho) -> (String, String) {
+    if let AsUser(u) = who {
+        if let Some(ui) = gh_user_index(m, u) {
+            let email = if list.len(m.users[ui].emails) > 0 {
+                string.from(m.users[ui].emails[0].email)
+            } else {
+                string.new()
+            }
+            return (string.from(m.users[ui].login), take email)
+        }
+    }
+    (string.from("pagescms[bot]"), string.from("pagescms[bot]@users.noreply.github.com"))
+}
+
+// ---- JSON text --------------------------------------------------------------------------------
+fn gh_sep(mut out: String) {
+    let n = string.byte_len(out)
+    if n > 0 {
+        let last = string.as_bytes(out)[n - 1]
+        if last != b'{' && last != b'[' && last != b':' {
+            string.push(mut out, ",")
+        }
+    }
+}
+
+fn gh_key(mut out: String, key: String) {
+    gh_sep(mut out)
+    std.json.push_quoted(mut out, key)
+    string.push(mut out, ":")
+}
+
+fn gh_str(mut out: String, key: String, value: String) {
+    gh_key(mut out, key)
+    std.json.push_quoted(mut out, value)
+}
+
+fn gh_num(mut out: String, key: String, value: u64) {
+    gh_key(mut out, key)
+    string.push_u64(mut out, value)
+}
+
+fn gh_raw(mut out: String, key: String, raw: String) {
+    gh_key(mut out, key)
+    string.push(mut out, raw)
+}
+
+fn gh_bool(mut out: String, key: String, value: bool) {
+    gh_raw(mut out, key, if value {
+        "true"
+    } else {
+        "false"
+    })
+}
+
+fn gh_opt(mut out: String, key: String, value: Option[String]) {
+    match value {
+        Some(text) => gh_str(mut out, key, text),
+        None => gh_raw(mut out, key, "null"),
+    }
+}
+
+/// Opens an object or array as the next member or element.
+fn gh_open(mut out: String, bracket: String) {
+    gh_sep(mut out)
+    string.push(mut out, bracket)
+}
+
+fn gh_date(ms: u64) -> String {
+    let mut out = string.new()
+    if let Some(t) = std.time.from_unix_ms(ms) {
+        let _ = std.time.push_rfc3339(mut out, t, 0, 0)
+    }
+    out
+}
+
+/// Base64 in 60-character lines, as the contents and blob endpoints print it.
+fn gh_base64(data: Bytes) -> String {
+    let flat = std.base64.encode_string(data)
+    let mut out = string.new()
+    let n = string.byte_len(flat)
+    let mut at: u64 = 0
+    while at < n {
+        let end = if at + 60 < n {
+            at + 60
+        } else {
+            n
+        }
+        string.push(mut out, string.slice(flat, at, end))
+        string.push(mut out, "\n")
+        at = end
+    }
+    out
+}
+
+fn gh_resp(status: u16, take body: String) -> iface.GitHubResponse {
+    iface.GitHubResponse(status, etag: None, retry_after_s: None, body: string.into_bytes(
+        take body))
+}
+
+fn gh_fail(status: u16, message: String) -> iface.GitHubResponse {
+    let mut out = string.from("{")
+    gh_str(mut out, "message", message)
+    gh_str(mut out, "documentation_url", "https://docs.github.com/rest")
+    string.push(mut out, "}")
+    gh_resp(status, take out)
+}
+
+fn gh_text_at(doc: std.json.Json, p: String) -> Option[String] {
+    let node = std.json.pointer(doc, p)?
+    let text = std.json.as_text(node)?
+    Some(string.from(text))
+}
+
+fn gh_kind(kind: iface.AccountKind) -> String {
+    match kind {
+        Organization => string.from("Organization"),
+        Person => string.from("User"),
+    }
+}
+
+fn gh_repo_json(mut out: String, m: GitHub, who: GhWho, repo: GhRepo) {
+    gh_open(mut out, "{")
+    gh_num(mut out, "id", repo.id)
+    gh_str(mut out, "node_id", "R_\(repo.id)")
+    gh_str(mut out, "name", repo.name)
+    gh_str(mut out, "full_name", "\(repo.owner)/\(repo.name)")
+    gh_bool(mut out, "private", repo.private_repo)
+    gh_key(mut out, "owner")
+    string.push(mut out, "{")
+    gh_str(mut out, "login", repo.owner)
+    gh_num(mut out, "id", repo.owner_id)
+    gh_str(mut out, "type", gh_kind(repo.owner_kind))
+    string.push(mut out, "}")
+    gh_str(mut out, "html_url", "https://github.com/\(repo.owner)/\(repo.name)")
+    gh_bool(mut out, "fork", false)
+    gh_bool(mut out, "is_template", repo.template)
+    gh_str(mut out, "default_branch", repo.default_branch)
+    gh_str(mut out, "updated_at", gh_date(repo.updated_ms))
+    gh_key(mut out, "permissions")
+    string.push(mut out, "{")
+    gh_bool(mut out, "admin", false)
+    gh_bool(mut out, "push", gh_writes(m, who, repo))
+    gh_bool(mut out, "pull", true)
+    string.push(mut out, "}}")
+}
+
+fn gh_installation_json(mut out: String, inst: GhInstallation) {
+    gh_open(mut out, "{")
+    gh_num(mut out, "id", inst.id)
+    gh_key(mut out, "account")
+    string.push(mut out, "{")
+    gh_str(mut out, "login", inst.account.login)
+    gh_num(mut out, "id", inst.account.id)
+    gh_str(mut out, "type", gh_kind(inst.account.kind))
+    string.push(mut out, "}")
+    gh_str(mut out, "repository_selection", match inst.selection {
+        All => "all",
+        Selected => "selected",
+    })
+    gh_str(mut out, "target_type", gh_kind(inst.account.kind))
+    gh_raw(mut out, "suspended_at", if inst.suspended {
+        "\"1970-01-01T00:00:00Z\""
+    } else {
+        "null"
+    })
+    string.push(mut out, "}")
+}
+
+fn gh_commit_json(mut out: String, m: GitHub, repo: GhRepo, c: GhCommit) {
+    gh_open(mut out, "{")
+    gh_str(mut out, "sha", c.sha)
+    gh_str(mut out, "html_url", "https://github.com/\(repo.owner)/\(repo.name)/commit/\(c.sha)")
+    gh_key(mut out, "commit")
+    string.push(mut out, "{")
+    gh_str(mut out, "message", c.message)
+    gh_key(mut out, "tree")
+    string.push(mut out, "{")
+    gh_str(mut out, "sha", c.tree)
+    string.push(mut out, "}")
+    for role in["author", "committer"] {
+        gh_key(mut out, role)
+        string.push(mut out, "{")
+        gh_str(mut out, "name", c.author)
+        gh_str(mut out, "email", c.email)
+        gh_str(mut out, "date", gh_date(c.at_ms))
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "}")
+    gh_key(mut out, "author")
+    let mut login: Option[String] = None
+    if let AsUser(u) = c.by {
+        if let Some(ui) = gh_user_index(m, u) {
+            login = Some(string.from(m.users[ui].login))
+        }
+    }
+    match login {
+        Some(text) => {
+            string.push(mut out, "{")
+            gh_str(mut out, "login", text)
+            string.push(mut out, "}")
+        },
+        None => string.push(mut out, "null"),
+    }
+    gh_key(mut out, "parents")
+    string.push(mut out, "[")
+    for p in c.parents {
+        gh_open(mut out, "{")
+        gh_str(mut out, "sha", p)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+}
+
+/// A git commit object, as `POST /git/commits` and the contents writes print it.
+fn gh_git_commit_json(mut out: String, c: GhCommit) {
+    gh_open(mut out, "{")
+    gh_str(mut out, "sha", c.sha)
+    gh_str(mut out, "message", c.message)
+    gh_key(mut out, "tree")
+    string.push(mut out, "{")
+    gh_str(mut out, "sha", c.tree)
+    string.push(mut out, "}")
+    for role in["author", "committer"] {
+        gh_key(mut out, role)
+        string.push(mut out, "{")
+        gh_str(mut out, "name", c.author)
+        gh_str(mut out, "email", c.email)
+        gh_str(mut out, "date", gh_date(c.at_ms))
+        string.push(mut out, "}")
+    }
+    gh_key(mut out, "parents")
+    string.push(mut out, "[")
+    for p in c.parents {
+        gh_open(mut out, "{")
+        gh_str(mut out, "sha", p)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+}
+
+fn gh_ref_json(branch: String, sha: String) -> String {
+    let mut out = string.from("{")
+    gh_str(mut out, "ref", "refs/heads/\(branch)")
+    gh_key(mut out, "object")
+    string.push(mut out, "{")
+    gh_str(mut out, "type", "commit")
+    gh_str(mut out, "sha", sha)
+    string.push(mut out, "}}")
+    out
+}
+
+fn gh_run_json(mut out: String, repo: GhRepo, run: GhRun) {
+    gh_open(mut out, "{")
+    gh_num(mut out, "id", run.id)
+    gh_str(mut out, "name", run.workflow)
+    gh_str(mut out, "path", ".github/workflows/\(run.workflow)")
+    gh_str(mut out, "head_branch", run.branch)
+    gh_str(mut out, "head_sha", run.head)
+    gh_str(mut out, "event", "workflow_dispatch")
+    gh_str(mut out, "status", run.status)
+    gh_opt(mut out, "conclusion", run.conclusion)
+    gh_str(mut out, "html_url",
+        "https://github.com/\(repo.owner)/\(repo.name)/actions/runs/\(run.id)")
+    gh_str(mut out, "created_at", gh_date(run.created_ms))
+    gh_str(mut out, "updated_at", gh_date(run.updated_ms))
+    string.push(mut out, "}")
+}
+
+fn gh_run_event(repo: GhRepo, run: GhRun) -> iface.WorkflowRunEvent {
+    let status: iface.RunStatus = if run.status == "completed" {
+        Completed
+    } else if run.status == "in_progress" {
+        InProgress
+    } else if run.status == "requested" {
+        Requested
+    } else {
+        Queued
+    }
+    iface.WorkflowRunEvent(repo: gh_ref(repo), run_id: run.id,
+        workflow: ".github/workflows/\(run.workflow)", head_branch: string.from(run.branch),
+        head_sha: iface.Sha(hex: string.from(run.head)), status: take status, conclusion: clone(
+        run.conclusion),
+        html_url: "https://github.com/\(repo.owner)/\(repo.name)/actions/runs/\(run.id)",
+        updated_ms: run.updated_ms)
+}
+
+// ---- Routing ----------------------------------------------------------------------------------
+fn gh_segments(path: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let n = string.byte_len(path)
+    let mut at: u64 = 1
+    while at <= n {
+        let end = match std.string.find(path, at, "/") {
+            Some(i) => i,
+            None => n,
+        }
+        let mut seg = string.new()
+        let _ = std.uri.decode_text(string.as_bytes(path), std.http1.Span(start: at, end), mut seg)
+        list.push(mut out, take seg)
+        at = end + 1
+    }
+    out
+}
+
+fn gh_join(segs: List[String], from: u64) -> String {
+    let mut out = string.new()
+    let mut i = from
+    while i < list.len(segs) {
+        if i > from {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, segs[i])
+        i += 1
+    }
+    out
+}
+
+fn gh_query(req: iface.GitHubRequest, name: String) -> Option[String] {
+    for p in req.query {
+        if p.name == name {
+            return Some(string.from(p.value))
+        }
+    }
+    None
+}
+
+/// The half-open range of items `per_page` and `page` select.
+fn gh_page(req: iface.GitHubRequest) -> (u64, u64) {
+    let mut per: u64 = 30
+    let mut page: u64 = 1
+    if let Some(text) = gh_query(req, "per_page") {
+        if let Some(n) = gh_u64(text) {
+            per = if n > 100 {
+                100
+            } else {
+                n
+            }
+        }
+    }
+    if let Some(text) = gh_query(req, "page") {
+        if let Some(n) = gh_u64(text) {
+            if n > 0 {
+                page = n
+            }
+        }
+    }
+    ((page - 1) * per, page * per)
+}
+
+fn gh_u64(text: String) -> Option[u64] {
+    let parsed: Result[u64, core.ParseError] = int.parse(text)
+    match parsed {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn gh_is(segs: List[String], at: u64, word: String) -> bool {
+    at < list.len(segs) && segs[at] == word
+}
+
+fn gh_route(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, segs: List[String]) ->
+    iface.GitHubResponse {
+    let n = list.len(segs)
+    if gh_is(segs, 0, "repositories") && n >= 2 {
+        let found = match gh_u64(segs[1]) {
+            Some(id) => gh_repo_index(m, id),
+            None => None,
+        }
+        return gh_repo_route(mut m, now_ms, req, who, found, segs, 2)
+    }
+    if gh_is(segs, 0, "repos") && n >= 3 {
+        let found = gh_repo_named(m, segs[1], segs[2])
+        return gh_repo_route(mut m, now_ms, req, who, found, segs, 3)
+    }
+    if gh_is(segs, 0, "graphql") && n == 1 {
+        return gh_graphql(m, req, who)
+    }
+    if gh_is(segs, 0, "app") && gh_is(segs, 1, "installations") && n >= 3 {
+        return gh_app_route(mut m, now_ms, req, who, segs)
+    }
+    if gh_is(segs, 0, "search") && gh_is(segs, 1, "repositories") && n == 2 {
+        return gh_search(m, req, who)
+    }
+    if gh_is(segs, 0, "user") {
+        return gh_user_route(m, req, who, segs)
+    }
+    gh_fail(404, "Not Found")
+}
+
+fn gh_user_route(m: GitHub, req: iface.GitHubRequest, who: GhWho, segs: List[String]) ->
+    iface.GitHubResponse {
+    let n = list.len(segs)
+    let AsUser(uid) = who else {
+        return match who {
+            AsInstallation(_) => gh_fail(403, "Resource not accessible by integration"),
+            _ => gh_fail(401, "Requires authentication"),
+        }
+    }
+    let Some(ui) = gh_user_index(m, uid) else {
+        return gh_fail(401, "Bad credentials")
+    }
+    let mut out = string.new()
+    if n == 1 {
+        string.push(mut out, "{")
+        gh_str(mut out, "login", m.users[ui].login)
+        gh_num(mut out, "id", uid)
+        gh_str(mut out, "avatar_url", "https://avatars.githubusercontent.com/u/\(uid)?v=4")
+        gh_str(mut out, "type", "User")
+        gh_opt(mut out, "name", m.users[ui].name)
+        string.push(mut out, "}")
+        return gh_resp(200, take out)
+    }
+    if gh_is(segs, 1, "emails") && n == 2 {
+        string.push(mut out, "[")
+        for e in m.users[ui].emails {
+            gh_open(mut out, "{")
+            gh_str(mut out, "email", e.email)
+            gh_bool(mut out, "primary", e.primary)
+            gh_bool(mut out, "verified", e.verified)
+            gh_raw(mut out, "visibility", "null")
+            string.push(mut out, "}")
+        }
+        string.push(mut out, "]")
+        return gh_resp(200, take out)
+    }
+    if !gh_is(segs, 1, "installations") {
+        return gh_fail(404, "Not Found")
+    }
+    let (lo, hi) = gh_page(req)
+    let mut seen: u64 = 0
+    if n == 2 {
+        let mut items = string.from("[")
+        for inst in m.installations {
+            if !gh_sees(m, uid, inst) {
+                continue
+            }
+            if seen >= lo && seen < hi {
+                gh_installation_json(mut items, inst)
+            }
+            seen += 1
+        }
+        string.push(mut out, "{")
+        gh_num(mut out, "total_count", seen)
+        gh_raw(mut out, "installations", items)
+        string.push(mut out, "]}")
+        return gh_resp(200, take out)
+    }
+    if n == 4 && gh_is(segs, 3, "repositories") {
+        let id = match gh_u64(segs[2]) {
+            Some(x) => x,
+            None => 0,
+        }
+        for inst in m.installations {
+            if inst.id != id || !gh_sees(m, uid, inst) {
+                continue
+            }
+            let mut items = string.from("[")
+            for repo in m.repos {
+                if !gh_covers(inst, repo) || !gh_reads(m, who, repo) {
+                    continue
+                }
+                if seen >= lo && seen < hi {
+                    gh_repo_json(mut items, m, who, repo)
+                }
+                seen += 1
+            }
+            string.push(mut out, "{")
+            gh_num(mut out, "total_count", seen)
+            gh_raw(mut out, "repositories", items)
+            string.push(mut out, "]}")
+            return gh_resp(200, take out)
+        }
+    }
+    gh_fail(404, "Not Found")
+}
+
+/// A user sees an installation on their own account, and one that covers a repository they
+/// were granted.
+fn gh_sees(m: GitHub, user: u64, inst: GhInstallation) -> bool {
+    if inst.account.id == user {
+        return true
+    }
+    for repo in m.repos {
+        if gh_covers(inst, repo) && (std.list.contains(repo.readers, user) || std.list.contains(
+            repo.writers, user)) {
+            return true
+        }
+    }
+    false
+}
+
+/// `q` is `<keyword> in:name user:<owner> fork:true` (or `org:<owner>`).
+fn gh_search(m: GitHub, req: iface.GitHubRequest, who: GhWho) -> iface.GitHubResponse {
+    let q = match gh_query(req, "q") {
+        Some(text) => text,
+        None => return gh_fail(422, "Validation Failed"),
+    }
+    let mut keyword = string.new()
+    let mut owner = string.new()
+    let mut at: u64 = 0
+    while let Some((word, after)) = std.string.next_split(q, at, " ") {
+        at = after
+        if let Some(name) = std.string.strip_prefix(word, "user:") {
+            owner = string.from(name)
+        } else if let Some(name) = std.string.strip_prefix(word, "org:") {
+            owner = string.from(name)
+        } else if !std.string.contains(word, ":") && string.byte_len(keyword) == 0 {
+            keyword = std.string.to_lower(word)
+        }
+    }
+    let (lo, hi) = gh_page(req)
+    let mut seen: u64 = 0
+    let mut items = string.from("[")
+    for repo in m.repos {
+        if !gh_reads(m, who, repo) || !std.string.contains(std.string.to_lower(repo.name),
+            keyword) {
+            continue
+        }
+        if string.byte_len(owner) > 0 && !std.string.eq_ignore_case(repo.owner, owner) {
+            continue
+        }
+        if seen >= lo && seen < hi {
+            gh_repo_json(mut items, m, who, repo)
+        }
+        seen += 1
+    }
+    let mut out = string.from("{")
+    gh_num(mut out, "total_count", seen)
+    gh_bool(mut out, "incomplete_results", false)
+    gh_raw(mut out, "items", items)
+    string.push(mut out, "]}")
+    gh_resp(200, take out)
+}
+
+fn gh_app_route(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, segs: List[
+    String]) -> iface.GitHubResponse {
+    let AsApp = who else {
+        return gh_fail(401, "A JSON web token could not be decoded")
+    }
+    let id = match gh_u64(segs[2]) {
+        Some(x) => x,
+        None => 0,
+    }
+    let mut at: Option[u64] = None
+    let mut i: u64 = 0
+    while i < list.len(m.installations) {
+        if m.installations[i].id == id {
+            at = Some(i)
+        }
+        i += 1
+    }
+    let Some(ii) = at else {
+        return gh_fail(404, "Not Found")
+    }
+    let n = list.len(segs)
+    let mut out = string.new()
+    if n == 3 {
+        gh_installation_json(mut out, m.installations[ii])
+        return gh_resp(200, take out)
+    }
+    if n == 4 && gh_is(segs, 3, "access_tokens") {
+        if m.installations[ii].suspended {
+            return gh_fail(403, "This installation has been suspended")
+        }
+        let grant = gh_mint(mut m, "ghs_", AsInstallation(id), Some(now_ms + 3600000))
+        let text = match string.from_utf8(clone(grant.wrapped)) {
+            Ok(s) => s,
+            Error(_) => string.new(),
+        }
+        string.push(mut out, "{")
+        gh_str(mut out, "token", text)
+        gh_str(mut out, "expires_at", gh_date(now_ms + 3600000))
+        gh_str(mut out, "repository_selection", match m.installations[ii].selection {
+            All => "all",
+            Selected => "selected",
+        })
+        string.push(mut out, "}")
+        return gh_resp(201, take out)
+    }
+    gh_fail(404, "Not Found")
+}
+
+/// The batched file query: variables `owner` and `repo` (or `nodeId`), and `exp0`, `exp1`, …
+/// each `<revision>:<path>`. Answers `file<i>` as a Blob, or `null` when nothing is there.
+fn gh_graphql(m: GitHub, req: iface.GitHubRequest, who: GhWho) -> iface.GitHubResponse {
+    let body = match string.from_utf8(clone(req.body)) {
+        Ok(s) => s,
+        Error(_) => return gh_fail(400, "Problems parsing JSON"),
+    }
+    if let AsNobody = who {
+        return gh_fail(401, "Requires authentication")
+    }
+    region r {
+        let doc = match std.json.parse(r, body) {
+            Ok(d) => d,
+            Error(_) => return gh_fail(400, "Problems parsing JSON"),
+        }
+        let found: Option[u64] = match gh_text_at(doc, "/variables/nodeId") {
+            Some(node) => match std.string.strip_prefix(node, "R_") {
+                Some(digits) => match gh_u64(digits) {
+                    Some(id) => gh_repo_index(m, id),
+                    None => None,
+                },
+                None => None,
+            },
+            None => match (gh_text_at(doc, "/variables/owner"), gh_text_at(doc,
+                "/variables/repo")) {
+                (Some(owner), Some(name)) => gh_repo_named(m, owner, name),
+                _ => None,
+            },
+        }
+        let mut out = string.from("{")
+        gh_key(mut out, "data")
+        string.push(mut out, "{")
+        let mut readable: Option[u64] = None
+        if let Some(ri) = found {
+            if gh_reads(m, who, m.repos[ri]) {
+                readable = Some(ri)
+            }
+        }
+        let Some(ri) = readable else {
+            gh_raw(mut out, "repository", "null")
+            string.push(mut out, "}")
+            gh_raw(mut out, "errors",
+                "[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve to a Repository.\"}]")
+            string.push(mut out, "}")
+            return gh_resp(200, take out)
+        }
+        gh_key(mut out, "repository")
+        string.push(mut out, "{")
+        let mut i: u64 = 0
+        while let Some(expression) = gh_text_at(doc, "/variables/exp\(i)") {
+            let mut blob: Option[(String, Bytes)] = None
+            if let Some((rev, path)) = std.string.split_once(expression, ":") {
+                if let Some(commit) = gh_resolve(m.repos[ri], rev) {
+                    let entries = gh_files_at(m.repos[ri], commit)
+                    if let Some(sha) = gh_entry_sha(entries, path) {
+                        if let Some(data) = gh_blob(m.repos[ri], sha) {
+                            blob = Some((take sha, take data))
+                        }
+                    }
+                }
+            }
+            match blob {
+                Some((sha, data)) => {
+                    gh_key(mut out, "file\(i)")
+                    string.push(mut out, "{")
+                    gh_str(mut out, "oid", sha)
+                    gh_num(mut out, "byteSize", list.len(data))
+                    match string.view_utf8(data) {
+                        Some(text) => {
+                            gh_str(mut out, "text", text)
+                            gh_bool(mut out, "isBinary", false)
+                        },
+                        None => {
+                            gh_raw(mut out, "text", "null")
+                            gh_bool(mut out, "isBinary", true)
+                        },
+                    }
+                    gh_bool(mut out, "isTruncated", false)
+                    string.push(mut out, "}")
+                },
+                None => gh_raw(mut out, "file\(i)", "null"),
+            }
+            i += 1
+        }
+        string.push(mut out, "}}}")
+        gh_resp(200, take out)
+    }
+}
+
+fn gh_repo_route(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, found: Option[
+    u64], segs: List[String], at: u64) -> iface.GitHubResponse {
+    let n = list.len(segs)
+    let Some(ri) = found else {
+        return gh_fail(404, "Not Found")
+    }
+    if gh_is(segs, at, "installation") && n == at + 1 {
+        let AsApp = who else {
+            return gh_fail(401, "A JSON web token could not be decoded")
+        }
+        for inst in m.installations {
+            if gh_covers(inst, m.repos[ri]) {
+                let mut out = string.new()
+                gh_installation_json(mut out, inst)
+                return gh_resp(200, take out)
+            }
+        }
+        return gh_fail(404, "Not Found")
+    }
+    if !gh_reads(m, who, m.repos[ri]) {
+        return gh_fail(404, "Not Found")
+    }
+    let writing = match req.method {
+        Get => false,
+        _ => true,
+    }
+    if writing && !gh_writes(m, who, m.repos[ri]) {
+        return match who {
+            AsNobody => gh_fail(401, "Requires authentication"),
+            _ => gh_fail(403, "Resource not accessible by integration"),
+        }
+    }
+    if n == at {
+        let mut out = string.new()
+        gh_repo_json(mut out, m, who, m.repos[ri])
+        return gh_resp(200, take out)
+    }
+    if gh_is(segs, at, "branches") && n == at + 1 {
+        let (lo, hi) = gh_page(req)
+        let mut out = string.from("[")
+        let mut i: u64 = 0
+        for b in m.repos[ri].branches {
+            if i >= lo && i < hi {
+                gh_open(mut out, "{")
+                gh_str(mut out, "name", b.name)
+                gh_key(mut out, "commit")
+                string.push(mut out, "{")
+                gh_str(mut out, "sha", b.head)
+                string.push(mut out, "}")
+                gh_bool(mut out, "protected", b.protected)
+                string.push(mut out, "}")
+            }
+            i += 1
+        }
+        string.push(mut out, "]")
+        return gh_resp(200, take out)
+    }
+    if gh_is(segs, at, "contents") {
+        return gh_contents(mut m, now_ms, req, who, ri, gh_join(segs, at + 1))
+    }
+    if gh_is(segs, at, "commits") && n == at + 1 {
+        return gh_commits(m, req, ri)
+    }
+    if gh_is(segs, at, "git") {
+        return gh_git(mut m, now_ms, req, who, ri, segs, at + 1)
+    }
+    if gh_is(segs, at, "actions") {
+        return gh_actions(mut m, now_ms, req, ri, segs, at + 1)
+    }
+    if gh_is(segs, at, "generate") && n == at + 1 {
+        return gh_generate(mut m, now_ms, req, who, ri)
+    }
+    gh_fail(404, "Not Found")
+}
+
+fn gh_body(req: iface.GitHubRequest) -> String {
+    match string.from_utf8(clone(req.body)) {
+        Ok(s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+fn gh_contents(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, ri: u64,
+    path: String) -> iface.GitHubResponse {
+    if let Get = req.method {
+        let rev = match gh_query(req, "ref") {
+            Some(text) => text,
+            None => string.from(m.repos[ri].default_branch),
+        }
+        let Some(commit) = gh_resolve(m.repos[ri], rev) else {
+            return gh_fail(404, "No commit found for the ref \(rev)")
+        }
+        let entries = gh_files_at(m.repos[ri], commit)
+        let raw = match req.accept {
+            Some(media) => std.string.contains(media, "raw"),
+            None => false,
+        }
+        if let Some(sha) = gh_entry_sha(entries, path) {
+            let data = match gh_blob(m.repos[ri], sha) {
+                Some(payload) => payload,
+                None => list.new(),
+            }
+            let etag = "\"\(sha)\""
+            if raw {
+                if let Some(seen) = req.if_none_match {
+                    if seen == etag {
+                        return iface.GitHubResponse(status: 304, etag: Some(take etag),
+                            retry_after_s: None, body: list.new())
+                    }
+                }
+                return iface.GitHubResponse(status: 200, etag: Some(take etag), retry_after_s: None,
+                    body: take data)
+            }
+            let mut out = string.from("{")
+            gh_str(mut out, "type", "file")
+            gh_str(mut out, "encoding", "base64")
+            gh_num(mut out, "size", list.len(data))
+            gh_str(mut out, "name", gh_name(path))
+            gh_str(mut out, "path", path)
+            gh_str(mut out, "content", gh_base64(data))
+            gh_str(mut out, "sha", sha)
+            string.push(mut out, "}")
+            let mut response = gh_resp(200, take out)
+            response.etag = Some(take etag)
+            return take response
+        }
+        let nodes = gh_walk(entries, path, false)
+        if list.len(nodes) == 0 && string.byte_len(path) > 0 {
+            return gh_fail(404, "Not Found")
+        }
+        let mut out = string.from("[")
+        for node in nodes {
+            gh_open(mut out, "{")
+            gh_str(mut out, "type", if node.dir {
+                "dir"
+            } else {
+                "file"
+            })
+            gh_num(mut out, "size", node.size)
+            gh_str(mut out, "name", node.path)
+            gh_str(mut out, "path", if string.byte_len(path) == 0 {
+                string.from(node.path)
+            } else {
+                "\(path)/\(node.path)"
+            })
+            gh_str(mut out, "sha", node.sha)
+            string.push(mut out, "}")
+        }
+        string.push(mut out, "]")
+        return gh_resp(200, take out)
+    }
+    let deleting = match req.method {
+        Put => false,
+        Delete => true,
+        _ => return gh_fail(404, "Not Found"),
+    }
+    let body = gh_body(req)
+    let mut message = string.new()
+    let mut branch = string.from(m.repos[ri].default_branch)
+    let mut given: Option[String] = None
+    let mut data: Option[Bytes] = None
+    let (author0, email0) = gh_identity(m, who)
+    let mut author = author0
+    let mut email = email0
+    region r {
+        let doc = match std.json.parse(r, body) {
+            Ok(d) => d,
+            Error(_) => return gh_fail(400, "Problems parsing JSON"),
+        }
+        if let Some(text) = gh_text_at(doc, "/message") {
+            message = take text
+        }
+        if let Some(text) = gh_text_at(doc, "/branch") {
+            branch = take text
+        }
+        given = gh_text_at(doc, "/sha")
+        if let Some(text) = gh_text_at(doc, "/content") {
+            data = std.base64.decode(string.as_bytes(std.string.replace(text, "\n", "")))
+        }
+        if let Some(text) = gh_text_at(doc, "/committer/name") {
+            author = take text
+        }
+        if let Some(text) = gh_text_at(doc, "/committer/email") {
+            email = take text
+        }
+    }
+    let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+        return gh_fail(404, "Branch \(branch) not found")
+    }
+    let entries = gh_files_at(m.repos[ri], m.repos[ri].branches[bi].head)
+    let current = gh_entry_sha(entries, path)
+    match (current, given) {
+        (Some(have), Some(want)) => {
+            if have != want {
+                return gh_fail(409, "\(path) does not match \(want)")
+            }
+        },
+        (Some(_), None) => return gh_fail(422, "Invalid request.\n\n\"sha\" wasn't supplied."),
+        (None, Some(want)) => {
+            // The docs name 409 for a write whose `sha` is not the path's blob.
+            return gh_fail(if deleting {
+                404
+            } else {
+                409
+            }, "\(path) does not match \(want)")
+        },
+        (None, None) => {
+            if deleting {
+                return gh_fail(422, "Invalid request.\n\n\"sha\" wasn't supplied.")
+            }
+        },
+    }
+    let mut changes: List[GhChange] = list.new()
+    let mut created = false
+    if deleting {
+        list.push(mut changes, Remove(string.from(path)))
+    } else {
+        let Some(payload) = data else {
+            return gh_fail(422, "content is not valid Base64")
+        }
+        created = match gh_entry_sha(entries, path) {
+            Some(_) => false,
+            None => true,
+        }
+        list.push(mut changes, Put(string.from(path), take payload))
+    }
+    let sha = gh_commit(mut m, now_ms, ri, branch, changes, message, author, email, who)
+    let mut out = string.from("{")
+    let after = gh_files_at(m.repos[ri], sha)
+    match gh_entry_sha(after, path) {
+        Some(blob) => {
+            gh_key(mut out, "content")
+            string.push(mut out, "{")
+            gh_str(mut out, "name", gh_name(path))
+            gh_str(mut out, "path", path)
+            gh_str(mut out, "sha", blob)
+            gh_str(mut out, "type", "file")
+            string.push(mut out, "}")
+        },
+        None => gh_raw(mut out, "content", "null"),
+    }
+    gh_key(mut out, "commit")
+    if let Some(ci) = gh_commit_index(m.repos[ri], sha) {
+        gh_git_commit_json(mut out, m.repos[ri].commits[ci])
+    }
+    string.push(mut out, "}")
+    gh_resp(if created {
+        201
+    } else {
+        200
+    }, take out)
+}
+
+fn gh_name(path: String) -> String {
+    match std.string.rsplit_once(path, "/") {
+        Some((_, name)) => string.from(name),
+        None => string.from(path),
+    }
+}
+
+/// `sha` is a branch or commit to start from, `path` keeps the commits that changed that file
+/// or something below that directory.
+fn gh_commits(m: GitHub, req: iface.GitHubRequest, ri: u64) -> iface.GitHubResponse {
+    let rev = match gh_query(req, "sha") {
+        Some(text) => text,
+        None => string.from(m.repos[ri].default_branch),
+    }
+    let Some(head) = gh_resolve(m.repos[ri], rev) else {
+        return gh_fail(404, "Not Found")
+    }
+    let path = gh_query(req, "path")
+    let (lo, hi) = gh_page(req)
+    let mut seen: u64 = 0
+    let mut out = string.from("[")
+    for c in gh_history(m.repos[ri], head) {
+        if let Some(want) = path {
+            let mut touched = false
+            for p in c.changed {
+                if let Some(_) = gh_under(p, want) {
+                    touched = true
+                }
+                if p == want {
+                    touched = true
+                }
+            }
+            if !touched {
+                continue
+            }
+        }
+        if seen >= lo && seen < hi {
+            gh_commit_json(mut out, m, m.repos[ri], c)
+        }
+        seen += 1
+    }
+    string.push(mut out, "]")
+    gh_resp(200, take out)
+}
+
+fn gh_git(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, ri: u64, segs: List[
+    String], at: u64) -> iface.GitHubResponse {
+    let n = list.len(segs)
+    let body = gh_body(req)
+    if gh_is(segs, at, "ref") && gh_is(segs, at + 1, "heads") && n > at + 2 {
+        let branch = gh_join(segs, at + 2)
+        return match gh_branch_index(m.repos[ri], branch) {
+            Some(bi) => gh_resp(200, gh_ref_json(branch, m.repos[ri].branches[bi].head)),
+            None => gh_fail(404, "Not Found"),
+        }
+    }
+    if gh_is(segs, at, "refs") && n == at + 1 {
+        let mut name = string.new()
+        let mut sha = string.new()
+        region r {
+            let doc = match std.json.parse(r, body) {
+                Ok(d) => d,
+                Error(_) => return gh_fail(400, "Problems parsing JSON"),
+            }
+            if let Some(text) = gh_text_at(doc, "/ref") {
+                name = take text
+            }
+            if let Some(text) = gh_text_at(doc, "/sha") {
+                sha = take text
+            }
+        }
+        let Some(short) = std.string.strip_prefix(name, "refs/heads/") else {
+            return gh_fail(422, "Reference name must start with refs/heads/")
+        }
+        let branch = string.from(short)
+        if let Some(_) = gh_branch_index(m.repos[ri], branch) {
+            return gh_fail(422, "Reference already exists")
+        }
+        if let None = gh_commit_index(m.repos[ri], sha) {
+            return gh_fail(422, "Object does not exist")
+        }
+        gh_set_head(mut m, now_ms, ri, branch, sha)
+        return gh_resp(201, gh_ref_json(branch, sha))
+    }
+    if gh_is(segs, at, "refs") && gh_is(segs, at + 1, "heads") && n > at + 2 {
+        let branch = gh_join(segs, at + 2)
+        let mut sha = string.new()
+        let mut force = false
+        region r {
+            let doc = match std.json.parse(r, body) {
+                Ok(d) => d,
+                Error(_) => return gh_fail(400, "Problems parsing JSON"),
+            }
+            if let Some(text) = gh_text_at(doc, "/sha") {
+                sha = take text
+            }
+            if let Some(node) = std.json.pointer(doc, "/force") {
+                if let True = node {
+                    force = true
+                }
+            }
+        }
+        let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+            return gh_fail(422, "Reference does not exist")
+        }
+        if let None = gh_commit_index(m.repos[ri], sha) {
+            return gh_fail(422, "Object does not exist")
+        }
+        let head = string.from(m.repos[ri].branches[bi].head)
+        if !force && !gh_is_ancestor(m.repos[ri], head, sha) {
+            return gh_fail(422, "Update is not a fast forward")
+        }
+        gh_set_head(mut m, now_ms, ri, branch, sha)
+        return gh_resp(200, gh_ref_json(branch, sha))
+    }
+    if gh_is(segs, at, "blobs") && n == at + 2 {
+        let Some(data) = gh_blob(m.repos[ri], segs[at + 1]) else {
+            return gh_fail(404, "Not Found")
+        }
+        let mut out = string.from("{")
+        gh_str(mut out, "sha", segs[at + 1])
+        gh_num(mut out, "size", list.len(data))
+        gh_str(mut out, "encoding", "base64")
+        gh_str(mut out, "content", gh_base64(data))
+        string.push(mut out, "}")
+        return gh_resp(200, take out)
+    }
+    if gh_is(segs, at, "blobs") && n == at + 1 {
+        let mut data: Option[Bytes] = None
+        region r {
+            let doc = match std.json.parse(r, body) {
+                Ok(d) => d,
+                Error(_) => return gh_fail(400, "Problems parsing JSON"),
+            }
+            let text = match gh_text_at(doc, "/content") {
+                Some(s) => s,
+                None => string.new(),
+            }
+            data = match gh_text_at(doc, "/encoding") {
+                Some(encoding) => if encoding == "base64" {
+                    std.base64.decode(string.as_bytes(std.string.replace(text, "\n", "")))
+                } else {
+                    Some(string.into_bytes(take text))
+                },
+                None => Some(string.into_bytes(take text)),
+            }
+        }
+        let Some(payload) = data else {
+            return gh_fail(422, "content is not valid Base64")
+        }
+        let sha = gh_store_blob(mut m.repos[ri], payload)
+        let mut out = string.from("{")
+        gh_str(mut out, "sha", sha)
+        string.push(mut out, "}")
+        return gh_resp(201, take out)
+    }
+    if gh_is(segs, at, "trees") && n == at + 2 {
+        return gh_tree_get(m, req, ri, segs[at + 1])
+    }
+    if gh_is(segs, at, "trees") && n == at + 1 {
+        return gh_tree_post(mut m, ri, body)
+    }
+    if gh_is(segs, at, "commits") && n == at + 1 {
+        let mut message = string.new()
+        let mut tree = string.new()
+        let mut parents: List[String] = list.new()
+        let (author0, email0) = gh_identity(m, who)
+        let mut author = author0
+        let mut email = email0
+        region r {
+            let doc = match std.json.parse(r, body) {
+                Ok(d) => d,
+                Error(_) => return gh_fail(400, "Problems parsing JSON"),
+            }
+            if let Some(text) = gh_text_at(doc, "/message") {
+                message = take text
+            }
+            if let Some(text) = gh_text_at(doc, "/tree") {
+                tree = take text
+            }
+            let mut i: u64 = 0
+            while let Some(text) = gh_text_at(doc, "/parents/\(i)") {
+                list.push(mut parents, take text)
+                i += 1
+            }
+            for role in["/author", "/committer"] {
+                if let Some(text) = gh_text_at(doc, "\(role)/name") {
+                    author = take text
+                }
+                if let Some(text) = gh_text_at(doc, "\(role)/email") {
+                    email = take text
+                }
+            }
+        }
+        if let None = gh_tree_entries(m.repos[ri], tree) {
+            return gh_fail(422, "Tree SHA does not exist")
+        }
+        for p in parents {
+            if let None = gh_commit_index(m.repos[ri], p) {
+                return gh_fail(422, "Parent SHA does not exist or is not a commit object")
+            }
+        }
+        let sha = gh_store_commit(mut m.repos[ri], tree, parents, message, author, email, now_ms,
+            who)
+        let mut out = string.new()
+        if let Some(ci) = gh_commit_index(m.repos[ri], sha) {
+            gh_git_commit_json(mut out, m.repos[ri].commits[ci])
+        }
+        return gh_resp(201, take out)
+    }
+    gh_fail(404, "Not Found")
+}
+
+/// `rev` is a branch, a commit, a root tree or a directory's tree id. Paths are relative to
+/// that tree; `recursive` lists every level.
+fn gh_tree_get(m: GitHub, req: iface.GitHubRequest, ri: u64, rev: String) -> iface.GitHubResponse {
+    let deep = match gh_query(req, "recursive") {
+        Some(_) => true,
+        None => false,
+    }
+    let mut entries: Option[List[GhEntry]] = None
+    let mut prefix = string.new()
+    if let Some(commit) = gh_resolve(m.repos[ri], rev) {
+        entries = Some(gh_files_at(m.repos[ri], commit))
+    } else {
+        for t in m.repos[ri].trees {
+            if t.sha == rev {
+                entries = Some(clone(t.entries))
+                break
+            }
+            let mut hit = false
+            for node in gh_walk(t.entries, "", true) {
+                if node.dir && node.sha == rev {
+                    prefix = string.from(node.path)
+                    hit = true
+                    break
+                }
+            }
+            if hit {
+                entries = Some(clone(t.entries))
+                break
+            }
+        }
+    }
+    let Some(files) = entries else {
+        return gh_fail(404, "Not Found")
+    }
+    let mut out = string.from("{")
+    gh_str(mut out, "sha", gh_dir_sha(files, prefix))
+    gh_key(mut out, "tree")
+    string.push(mut out, "[")
+    for node in gh_walk(files, prefix, deep) {
+        gh_open(mut out, "{")
+        gh_str(mut out, "path", node.path)
+        gh_str(mut out, "sha", node.sha)
+        if node.dir {
+            gh_str(mut out, "mode", "040000")
+            gh_str(mut out, "type", "tree")
+        } else {
+            gh_str(mut out, "mode", "100644")
+            gh_str(mut out, "type", "blob")
+            gh_num(mut out, "size", node.size)
+        }
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]")
+    gh_bool(mut out, "truncated", false)
+    string.push(mut out, "}")
+    gh_resp(200, take out)
+}
+
+/// `base_tree` is a root tree or a commit. An entry with `sha: null` removes its path, one
+/// with `content` writes that text, and one with a `sha` names an existing blob.
+fn gh_tree_post(mut m: GitHub, ri: u64, body: String) -> iface.GitHubResponse {
+    let mut entries: List[GhEntry] = list.new()
+    region r {
+        let doc = match std.json.parse(r, body) {
+            Ok(d) => d,
+            Error(_) => return gh_fail(400, "Problems parsing JSON"),
+        }
+        if let Some(base) = gh_text_at(doc, "/base_tree") {
+            entries = match gh_tree_entries(m.repos[ri], base) {
+                Some(found) => found,
+                None => match gh_commit_index(m.repos[ri], base) {
+                    Some(_) => gh_files_at(m.repos[ri], base),
+                    None => return gh_fail(422, "base_tree is not a valid tree oid"),
+                },
+            }
+        }
+        let mut i: u64 = 0
+        while let Some(path) = gh_text_at(doc, "/tree/\(i)/path") {
+            std.list.retain(mut entries, fn(e: GhEntry) -> bool {
+                e.path != path
+            })
+            if let Some(text) = gh_text_at(doc, "/tree/\(i)/content") {
+                let data = string.into_bytes(take text)
+                let sha = gh_store_blob(mut m.repos[ri], data)
+                list.push(mut entries, GhEntry(path: take path, sha: take sha, size: list.len(
+                    data)))
+            } else if let Some(sha) = gh_text_at(doc, "/tree/\(i)/sha") {
+                let Some(data) = gh_blob(m.repos[ri], sha) else {
+                    return gh_fail(422, "tree.sha \(sha) is not a valid blob")
+                }
+                list.push(mut entries, GhEntry(path: take path, sha: take sha, size: list.len(
+                    data)))
+            }
+            i += 1
+        }
+    }
+    let sha = gh_store_tree(mut m.repos[ri], take entries)
+    let mut out = string.from("{")
+    gh_str(mut out, "sha", sha)
+    gh_bool(mut out, "truncated", false)
+    string.push(mut out, "}")
+    gh_resp(201, take out)
+}
+
+fn gh_actions(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, ri: u64, segs: List[String],
+    at: u64) -> iface.GitHubResponse {
+    let n = list.len(segs)
+    if gh_is(segs, at, "workflows") && n == at + 3 {
+        let workflow = string.from(segs[at + 1])
+        if !std.list.contains(m.repos[ri].workflows, workflow) {
+            return gh_fail(404, "Not Found")
+        }
+        if gh_is(segs, at + 2, "dispatches") {
+            let body = gh_body(req)
+            let mut branch = string.new()
+            let mut inputs = string.from("{}")
+            region r {
+                let doc = match std.json.parse(r, body) {
+                    Ok(d) => d,
+                    Error(_) => return gh_fail(400, "Problems parsing JSON"),
+                }
+                if let Some(text) = gh_text_at(doc, "/ref") {
+                    branch = take text
+                }
+                if let Some(node) = std.json.pointer(doc, "/inputs") {
+                    inputs = string.new()
+                    std.json.push_json(mut inputs, node)
+                }
+            }
+            let Some(bi) = gh_branch_index(m.repos[ri], branch) else {
+                return gh_fail(422, "No ref found for: \(branch)")
+            }
+            m.minted += 1
+            let run = GhRun(id: m.minted, workflow: take workflow, branch: take branch,
+                head: string.from(m.repos[ri].branches[bi].head), inputs: take inputs,
+                status: string.from("queued"), conclusion: None, created_ms: now_ms,
+                updated_ms: now_ms)
+            let event = gh_run_event(m.repos[ri], run)
+            list.push(mut m.repos[ri].runs, take run)
+            list.push(mut m.events, WorkflowRun(take event))
+            return iface.GitHubResponse(status: 204, etag: None, retry_after_s: None,
+                body: list.new())
+        }
+        if gh_is(segs, at + 2, "runs") {
+            let branch = gh_query(req, "branch")
+            let (lo, hi) = gh_page(req)
+            let mut seen: u64 = 0
+            let mut items = string.from("[")
+            let mut i = list.len(m.repos[ri].runs)
+            while i > 0 {
+                i -= 1
+                if m.repos[ri].runs[i].workflow != workflow {
+                    continue
+                }
+                if let Some(want) = branch {
+                    if m.repos[ri].runs[i].branch != want {
+                        continue
+                    }
+                }
+                if seen >= lo && seen < hi {
+                    gh_run_json(mut items, m.repos[ri], m.repos[ri].runs[i])
+                }
+                seen += 1
+            }
+            let mut out = string.from("{")
+            gh_num(mut out, "total_count", seen)
+            gh_raw(mut out, "workflow_runs", items)
+            string.push(mut out, "]}")
+            return gh_resp(200, take out)
+        }
+    }
+    if gh_is(segs, at, "runs") && n >= at + 2 {
+        let id = match gh_u64(segs[at + 1]) {
+            Some(x) => x,
+            None => 0,
+        }
+        let mut i: u64 = 0
+        while i < list.len(m.repos[ri].runs) {
+            if m.repos[ri].runs[i].id == id {
+                if n == at + 2 {
+                    let mut out = string.new()
+                    gh_run_json(mut out, m.repos[ri], m.repos[ri].runs[i])
+                    return gh_resp(200, take out)
+                }
+                if gh_is(segs, at + 2, "cancel") {
+                    if m.repos[ri].runs[i].status == "completed" {
+                        return gh_fail(409, "Cannot cancel a workflow run that is completed.")
+                    }
+                    m.repos[ri].runs[i].status = string.from("completed")
+                    m.repos[ri].runs[i].conclusion = Some(string.from("cancelled"))
+                    m.repos[ri].runs[i].updated_ms = now_ms
+                    let event = gh_run_event(m.repos[ri], m.repos[ri].runs[i])
+                    list.push(mut m.events, WorkflowRun(take event))
+                    return gh_resp(202, string.from("{}"))
+                }
+            }
+            i += 1
+        }
+    }
+    gh_fail(404, "Not Found")
+}
+
+/// `POST /repos/{template}/generate`: a new repository whose `main` holds the template's
+/// default branch as one commit.
+fn gh_generate(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, ri: u64) ->
+    iface.GitHubResponse {
+    let body = gh_body(req)
+    let mut owner = string.new()
+    let mut name = string.new()
+    let mut private_repo = false
+    region r {
+        let doc = match std.json.parse(r, body) {
+            Ok(d) => d,
+            Error(_) => return gh_fail(400, "Problems parsing JSON"),
+        }
+        if let Some(text) = gh_text_at(doc, "/owner") {
+            owner = take text
+        }
+        if let Some(text) = gh_text_at(doc, "/name") {
+            name = take text
+        }
+        if let Some(node) = std.json.pointer(doc, "/private") {
+            if let True = node {
+                private_repo = true
+            }
+        }
+    }
+    if let Some(_) = gh_repo_named(m, owner, name) {
+        return gh_fail(422, "Could not clone: Name already exists on this account")
+    }
+    let mut account: Option[iface.Account] = None
+    for u in m.users {
+        if std.string.eq_ignore_case(u.login, owner) {
+            account = Some(iface.Account(id: u.id, login: string.from(u.login), kind: Person))
+        }
+    }
+    for inst in m.installations {
+        if std.string.eq_ignore_case(inst.account.login, owner) {
+            account = Some(clone(inst.account))
+        }
+    }
+    let Some(target) = account else {
+        return gh_fail(404, "Not Found")
+    }
+    let mut changes: List[GhChange] = list.new()
+    let source = string.from(m.repos[ri].default_branch)
+    if let Some(bi) = gh_branch_index(m.repos[ri], source) {
+        for e in gh_files_at(m.repos[ri], m.repos[ri].branches[bi].head) {
+            if let Some(data) = gh_blob(m.repos[ri], e.sha) {
+                list.push(mut changes, Put(string.from(e.path), take data))
+            }
+        }
+    }
+    m.minted += 1
+    let id = 1000000 + m.minted
+    gh_add_repo(mut m, id, target, name, private_repo)
+    let Some(created) = gh_repo_index(m, id) else {
+        return gh_fail(500, "Server Error")
+    }
+    if let AsUser(u) = who {
+        list.push(mut m.repos[created].writers, u)
+    }
+    let (author, email) = gh_identity(m, who)
+    let _ = gh_commit(mut m, now_ms, created, "main", changes, "Initial commit", author, email, who)
+    let mut out = string.new()
+    gh_repo_json(mut out, m, who, m.repos[created])
+    gh_resp(201, take out)
+}
