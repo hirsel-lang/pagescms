@@ -290,6 +290,8 @@ export function startExecutor(options: {
             branch,
             before: { tag: 'Some', value: { hex: before } },
             after: { tag: 'Some', value: { hex: after } },
+            // The head commit is made just above, so its date is now.
+            head_ms: { tag: 'Some', value: BigInt(Date.now()) },
             added,
             modified,
             removed,
