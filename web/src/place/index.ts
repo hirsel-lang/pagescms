@@ -60,17 +60,7 @@ export {
   type RepoOpening,
 } from './providers'
 export { readSession, refreshSession } from './session'
-export type {
-  DraftKey,
-  DraftRow,
-  DraftView,
-  Overview,
-  OverviewItem,
-  Paging,
-  RepoCalls,
-  RepoViews,
-  WithDraft,
-} from './repo-api'
+export type * from './repo-api'
 export {
   some,
   type Frozen,

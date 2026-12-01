@@ -123,8 +123,143 @@ export type RunStatus =
   | { tag: 'Queued' }
   | { tag: 'InProgress' }
   | { tag: 'Completed' }
+  | { tag: 'Failed' }
 
 export type OpPhase =
   | { tag: 'Running'; value: number }
   | { tag: 'Succeeded' }
   | { tag: 'Failed'; value: string }
+
+export type NodeKind = { tag: 'File' } | { tag: 'Dir' }
+
+export interface BranchRow {
+  head: Sha
+  protected: Option<boolean>
+  sync: SyncState
+  synced_ms: bigint
+}
+
+export type DirStatus =
+  { tag: 'Fresh' } | { tag: 'Refreshing' } | { tag: 'Failed' }
+
+/** `dir_meta[(branch, area, parent_path)]`. */
+export interface DirMetaRow {
+  commit_sha: Option<Sha>
+  refreshed_ms: bigint
+  status: DirStatus
+  error: Option<string>
+}
+
+export type FieldValue =
+  | { tag: 'Null' }
+  | { tag: 'Bool'; value: boolean }
+  | { tag: 'Int'; value: bigint }
+  | { tag: 'Float'; value: number }
+  | { tag: 'Text'; value: string }
+  | { tag: 'Many'; value: FieldValue[] }
+
+export interface FieldCell {
+  name: string
+  value: FieldValue
+}
+
+/** `entries[(branch, collection, path)]`: the listing fields the collection's `view` names. */
+export interface EntryRow {
+  sha: Sha
+  fields: FieldCell[]
+  parse_error: Option<string>
+  commit_ms: Option<bigint>
+}
+
+export type ActivityKind =
+  | { tag: 'Added' }
+  | { tag: 'Edited' }
+  | { tag: 'Uploaded' }
+  | { tag: 'Deleted' }
+  | { tag: 'Renamed' }
+  | { tag: 'Invited' }
+  | { tag: 'Removed' }
+  | { tag: 'Updated' }
+  | { tag: 'Run' }
+
+export type ActivityArea =
+  | { tag: 'Collection' }
+  | { tag: 'File' }
+  | { tag: 'Media' }
+  | { tag: 'Configuration' }
+  | { tag: 'Collaborator' }
+  | { tag: 'Permissions' }
+  | { tag: 'Action' }
+
+/** `activity[(branch, occurred_ms, id)]`; branch `""` is repository-wide. */
+export interface ActivityRow {
+  kind: ActivityKind
+  area: ActivityArea
+  subject: string
+  path: string
+  previous_path: Option<string>
+  actor: Option<string>
+  actor_image: Option<string>
+  actor_id: Option<Uid>
+  title: Option<string>
+  commit_sha: Option<Sha>
+  origin: { tag: 'Cms' } | { tag: 'GitHub' }
+}
+
+export type ActionValue =
+  | { tag: 'Str'; value: string }
+  | { tag: 'Num'; value: number }
+  | { tag: 'Flag'; value: boolean }
+
+export type ContextKind =
+  | { tag: 'Repository' }
+  | { tag: 'Collection' }
+  | { tag: 'Entry' }
+  | { tag: 'File' }
+  | { tag: 'Media' }
+
+export interface ActionContext {
+  kind: ContextKind
+  name: Option<string>
+  path: Option<string>
+  data: { name: string; value: ActionValue }[]
+}
+
+/** `action_runs[run_key]`. */
+export interface ActionRunRow {
+  ref_name: string
+  workflow: string
+  workflow_run_id: Option<bigint>
+  action_name: string
+  context: ActionContext
+  status: RunStatus
+  conclusion: Option<string>
+  html_url: Option<string>
+  triggered_by: Uid
+  failure: Option<string>
+  created_ms: bigint
+  updated_ms: bigint
+}
+
+/** One problem found in a `.pages.yml`. `path` is the dotted YAML path, empty for the root. */
+export interface ConfigError {
+  path: string
+  message: string
+}
+
+export type NavKind =
+  { tag: 'Group' } | { tag: 'Collection' } | { tag: 'File' } | { tag: 'Media' }
+
+export interface NavNode {
+  kind: NavKind
+  name: string
+  label: string
+  icon: Option<string>
+  items: NavNode[]
+}
+
+/** The sidebar tree of the typed `Config`, already filtered to what the caller may see. */
+export interface Navigation {
+  content: NavNode[]
+  media: NavNode[]
+}

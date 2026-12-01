@@ -8,16 +8,8 @@ import { LoadError } from '#/components/operation-error'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
 import Trash2 from '@hugeicons/core-free-icons/Delete02Icon'
-import { invalidateRepositories } from '#/client/queries/repository-invalidation'
-import { repositoryRequest } from '#/lib/repository-identity'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
 import { useState } from 'react'
 import { formatDistanceToNow } from '#/i18n/dates'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,60 +28,80 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '#/components/ui/tooltip'
-import { updateCache } from '#/client/api/cache'
-import { queryKeys } from '#/client/queries/keys'
-import { cacheStatusQueryOptions } from '#/client/queries/repository'
+import { some, useRepoView, type CacheScope } from '#/place'
+import { useRepository } from '#/features/repository/repository-context'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import { useHeldView } from '#/features/repository/use-held-view'
+import { CacheSkeleton } from './cache-skeleton'
 import { cacheDescriptions } from './cache-copy'
-import { CacheFiles } from './cache-files'
+import { CACHE_FILES_PAGE, CacheFiles } from './cache-files'
 import { RepositoryAdminPage } from './repository-admin-page'
 
 type CacheAction = 'clear-content' | 'clear-configuration' | 'clear-all'
 type Confirmation = { action: CacheAction; title: string; description: string }
 
-export function CachePage({
-  owner,
-  repo,
-  branch,
-  repoId,
-}: {
-  owner: string
-  repo: string
-  branch: string
-  repoId?: string
-}) {
+const cacheScopes: Record<CacheAction, CacheScope> = {
+  'clear-content': { tag: 'Content' },
+  'clear-configuration': { tag: 'Configuration' },
+  'clear-all': { tag: 'All' },
+}
+
+export function CachePage() {
   const { t: _t, i18n: cacheI18n } = useUiMessages()
   const { i18n: dateI18n } = useLingui()
 
-  const params = { owner, repo, branch, repoId }
-  const { data, error, isFetching, refetch } = useSuspenseQuery(
-    cacheStatusQueryOptions(params),
+  const { branch } = useRepository()
+  const status = useHeldView(
+    useRepoView('cache_status', {
+      branch,
+      search: '',
+      page: 0,
+      size: CACHE_FILES_PAGE,
+    }),
   )
-  const queryClient = useQueryClient()
-  const operation = useOperation<Awaited<ReturnType<typeof updateCache>>>(
-    operationKey('cache-management', params),
-  )
+  const operation = useRepoOperation('cache.refresh')
   const [runningAction, setRunningAction] = useState<CacheAction | null>(null)
-  const running = operation.pending ? (runningAction ?? 'clear-all') : null
+  const running = operation.busy ? (runningAction ?? 'clear-all') : null
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   async function run(action: CacheAction) {
-    if (operation.pending) return
+    if (operation.busy) return
     setRunningAction(action)
     try {
-      await operation.run({
-        failureMessage: _t({ message: 'Could not update the cache.' }),
-        successMessage: (result) => result.message,
-        run: () => updateCache({ ...repositoryRequest(params), action }),
-        confirmed: (_result, active) => {
-          if (!active()) return
-          refreshQueries(queryClient, [queryKeys.branch(params)])
-          void invalidateRepositories(queryClient, params).catch(() => {})
+      await operation.run(
+        { branch, scope: cacheScopes[action] },
+        {
+          failureMessage: _t({ message: 'Could not update the cache.' }),
+          successMessage: _t({ message: 'Cache cleared.' }),
         },
-      })
+      )
     } catch {
-      // The operation boundary reports this failure.
+      // The operation reports this failure.
     } finally {
       setRunningAction(null)
     }
+  }
+  const image = status.value
+  if (!image)
+    return status.refusal ? (
+      <RepositoryAdminPage title={_t({ message: 'Cache' })}>
+        <LoadError
+          error={status.refusal}
+          message={_t({ message: 'Could not load cache status.' })}
+        />
+      </RepositoryAdminPage>
+    ) : (
+      <CacheSkeleton />
+    )
+  const checked = some(image.configuration)
+  const data = {
+    fileCount: Number(image.files),
+    directoryCount: Number(image.directories),
+    configuration: checked
+      ? {
+          sha: checked.sha.hex,
+          lastCheckedAt: new Date(Number(checked.checked_ms)).toISOString(),
+        }
+      : null,
   }
   const rows: Array<{
     key: 'content' | 'configuration'
@@ -171,11 +183,9 @@ export function CachePage({
       }
     >
       <LoadError
-        error={error}
+        error={status.refusal}
         message={_t({ message: 'Could not refresh cache status.' })}
         stale
-        onRetry={() => void refetch()}
-        retrying={isFetching}
       />
       <div className="divide-y rounded-xl border bg-card px-4">
         {rows.map((row) => (
@@ -265,7 +275,7 @@ export function CachePage({
                 ) : null}
               </Button>
             </div>
-            {row.key === 'content' ? <CacheFiles {...params} /> : null}
+            {row.key === 'content' ? <CacheFiles /> : null}
           </div>
         ))}
       </div>

@@ -1,14 +1,4 @@
 import { useLingui as useUiMessages } from '@lingui/react/macro'
-import { useLingui } from '@lingui/react'
-import { translateMessage } from '#/i18n/message'
-import { useQueryClient } from '@tanstack/react-query'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import deployment from '#pagescms/deployment/client'
-import { repositoryPageKey } from '#/lib/repository-page-path'
-import {
-  RepositoryAdminPage,
-  RepositoryAdminHeaderActions,
-} from '#/features/admin/repository-admin-page'
 import { CollaboratorsSkeleton } from '#/features/admin/collaborators-skeleton'
 import { ActionsSkeleton } from '#/features/admin/actions-skeleton'
 import { ConfigurationSkeleton } from '#/features/admin/configuration-skeleton'
@@ -118,31 +108,7 @@ export function RepositoryShellLoading() {
 function RepositoryContentSkeleton({ pathname }: { pathname: string }) {
   const { t: _t } = useUiMessages()
 
-  const { i18n } = useLingui()
-  const queryClient = useQueryClient()
-  const accountId = queryClient.getQueryData(
-    authenticationQueryOptions().queryKey,
-  )?.user?.id
-  const [, owner, repo, branch, section] = pathname
-    .split('/')
-    .filter(Boolean)
-    .map(decodeURIComponent)
-  const pageKey = repositoryPageKey(deployment.repositoryPages, section)
-  const page = pageKey ? deployment.repositoryPages[pageKey] : undefined
-  if (page?.loading) {
-    const Loading = page.loading
-    return (
-      <RepositoryAdminPage title={translateMessage(i18n, page.label)}>
-        <Loading
-          owner={owner}
-          repo={repo}
-          branch={branch}
-          accountId={accountId}
-          HeaderActions={RepositoryAdminHeaderActions}
-        />
-      </RepositoryAdminPage>
-    )
-  }
+  const section = pathname.split('/').filter(Boolean).map(decodeURIComponent)[4]
   if (section === 'collaborators') return <CollaboratorsSkeleton />
   if (section === 'actions') return <ActionsSkeleton />
   if (section === 'configuration') return <ConfigurationSkeleton />

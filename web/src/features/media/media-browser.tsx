@@ -782,7 +782,6 @@ export function MediaBrowser({
           output: data.media.output,
         },
       }}
-      coordinates={coordinates}
     />
   ) : null
   const tableResults = (

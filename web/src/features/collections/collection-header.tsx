@@ -146,7 +146,6 @@ export function CollectionHeader({
                   format: collection.format,
                 },
               }}
-              coordinates={params}
               disabled={pending}
             />
           ) : null}

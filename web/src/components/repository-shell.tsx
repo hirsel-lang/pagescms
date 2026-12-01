@@ -2,24 +2,12 @@ import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
-import { useLingui } from '@lingui/react'
-import { translateMessage } from '#/i18n/message'
-import { repositoryPagePath } from '#/lib/repository-page-path'
 import { HugeiconsIcon } from '@hugeicons/react'
-import deployment from '#pagescms/deployment/client'
-import {
-  RepositoryPluginSidebar,
-  RepositoryPluginBadge,
-  RepositoryPluginNavigation,
-} from '#/features/admin/plugin-page'
-import { useRepositoryCoordinates } from '#/hooks/use-repository-coordinates'
 import { ContentIcon } from '#/components/content-icon'
 import { RepositoryHeaderNavigation } from '#/components/repository-page-header'
 import { CreateBranchDialog } from '#/features/dashboard/create-branch-dialog'
 import { Fragment, useState } from 'react'
 import { Link, useRouterState } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
-import { repositoryBranchesQueryOptions } from '#/client/queries/repository'
 import ArrowUpRight from '@hugeicons/core-free-icons/ArrowUpRight01Icon'
 import Check from '@hugeicons/core-free-icons/CheckIcon'
 import ChevronRight from '@hugeicons/core-free-icons/ChevronRightIcon'
@@ -94,48 +82,42 @@ import {
 import type { CurrentUser } from '#/lib/authentication'
 import type { RecentRepository } from '#/features/dashboard/recent-repositories'
 import type { ConfigurationNavigationNode } from '#/shared/configuration-navigation'
-import type { AccessDiscoveryDecision } from '#/server/access/policy'
+import type { AccessDiscoveryDecision } from '#/shared/configuration-discovery'
 import type { RepositoryAction } from '#/lib/actions'
+import type { RepositoryData } from '#/features/repository/repository-context'
 
 interface RepositoryShellProps {
   children: ReactNode
-  owner: string
-  repo: string
-  branch: string
-  branches: readonly string[]
-  defaultBranch: string
-  configuration: {
-    object: Record<string, unknown>
-  } | null
-  configurationInvalid: boolean
-  discovery: AccessDiscoveryDecision
-  runnableActions: readonly string[]
-  canViewGitHub: boolean
-  canPush: boolean
+  data: RepositoryData
   isAdmin: boolean
   user: CurrentUser
 }
 
 export function RepositoryShell({
   children,
-  owner,
-  repo,
-  branch,
-  branches,
-  defaultBranch,
-  configuration,
-  configurationInvalid,
-  discovery,
-  runnableActions,
-  canViewGitHub,
-  canPush,
+  data,
   isAdmin,
   user,
 }: RepositoryShellProps) {
+  const {
+    owner,
+    repo,
+    branch,
+    branches,
+    defaultBranch,
+    configurationInvalid,
+    discovery,
+    runnableActions,
+    canViewGitHub,
+    canPush,
+  } = data
+  const configuration = data.configuration
+    ? { object: data.configuration }
+    : null
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   })
-  const canManage = canViewGitHub && canPush
+  const canManage = data.canManage
   const navigation = filterRepositoryNavigation(
     configuration
       ? getConfigurationNavigationGroups(configuration.object)
@@ -267,8 +249,6 @@ function RepositorySidebar({
 }) {
   const { t: _t } = useUiMessages()
 
-  const { i18n } = useLingui()
-  const coordinates = useRepositoryCoordinates({ owner, repo, branch })
   const { ref, scrolled, showFooterBorder } = useSidebarScroll()
 
   return (
@@ -347,7 +327,6 @@ function RepositorySidebar({
                   path: null,
                   data: {},
                 }}
-                coordinates={coordinates}
                 layout="sidebar"
               />
             </SidebarGroupContent>
@@ -426,68 +405,12 @@ function RepositorySidebar({
                         </SidebarMenuItem>
                       ),
                     })),
-                  ...(canManage
-                    ? Object.entries(deployment.repositoryPages).map(
-                        ([key, page]) => {
-                          const path = repositoryPagePath(key, page)
-                          return {
-                            group: 1,
-                            order: page.order ?? 100,
-                            node: (
-                              <RepositoryPluginNavigation
-                                key={key}
-                                pageKey={key}
-                                {...coordinates}
-                                accountId={user.id}
-                              >
-                                <SidebarMenuItem>
-                                  <SidebarMenuButton
-                                    asChild
-                                    isActive={pathname.endsWith(`/${path}`)}
-                                  >
-                                    <Link
-                                      to="/github/$owner/$repo/$branch/$page"
-                                      params={{
-                                        owner,
-                                        repo,
-                                        branch,
-                                        page: path,
-                                      }}
-                                    >
-                                      {page.icon ? (
-                                        <page.icon />
-                                      ) : (
-                                        <HugeiconsIcon
-                                          aria-hidden="true"
-                                          icon={Settings}
-                                        />
-                                      )}
-                                      <span>
-                                        {translateMessage(i18n, page.label)}
-                                      </span>
-                                      <RepositoryPluginBadge
-                                        pageKey={key}
-                                        {...coordinates}
-                                        accountId={user.id}
-                                      />
-                                    </Link>
-                                  </SidebarMenuButton>
-                                </SidebarMenuItem>
-                              </RepositoryPluginNavigation>
-                            ),
-                          }
-                        },
-                      )
-                    : []),
                 ]
                   .sort((a, b) => a.group - b.group || a.order - b.order)
                   .map((item) => item.node)}
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
-        ) : null}
-        {canManage ? (
-          <RepositoryPluginSidebar {...coordinates} accountId={user.id} />
         ) : null}
       </SidebarContent>
       <SidebarFooter
@@ -522,24 +445,15 @@ function RepositorySwitcher({
 }) {
   const { t: _t } = useUiMessages()
 
-  const coordinates = useRepositoryCoordinates({ owner, repo, branch })
   const canViewGitHub = useRepositoryGitHubLink()
   const [manageOpen, setManageOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
   const [switcherOpen, setSwitcherOpen] = useState(false)
   const [branchesOpen, setBranchesOpen] = useState(false)
-  const branchQuery = useQuery({
-    ...repositoryBranchesQueryOptions(coordinates),
-    enabled: switcherOpen && branchesOpen,
-  })
   const [recentRepositories, setRecentRepositories] = useState<
     RecentRepository[]
   >([])
-  const displayedBranches = compactBranches(
-    branchQuery.data ?? branches,
-    branch,
-    defaultBranch,
-  )
+  const displayedBranches = compactBranches(branches, branch, defaultBranch)
   const closeSwitcher = () => {
     setSwitcherOpen(false)
     setBranchesOpen(false)
@@ -621,11 +535,6 @@ function RepositorySwitcher({
                 </span>
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="min-w-56 max-w-80">
-                {branchQuery.isError ? (
-                  <DropdownMenuItem disabled>
-                    <UiTrans>Could not load branches.</UiTrans>
-                  </DropdownMenuItem>
-                ) : null}
                 {displayedBranches.map((value) => (
                   <DropdownMenuItem
                     key={value}
@@ -648,15 +557,6 @@ function RepositorySwitcher({
                     </Link>
                   </DropdownMenuItem>
                 ))}
-                {branchQuery.isPending ? (
-                  <div
-                    role="status"
-                    aria-label={_t({ message: 'Loading branches' })}
-                    className="px-2 py-1.5 text-sm text-muted-foreground"
-                  >
-                    <UiTrans>Loading branches…</UiTrans>
-                  </div>
-                ) : null}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onSelect={() => {
@@ -718,12 +618,16 @@ function RepositorySwitcher({
       <BranchManager
         open={manageOpen}
         onOpenChange={setManageOpen}
-        {...coordinates}
+        owner={owner}
+        repo={repo}
+        branch={branch}
       />
       <CreateBranchDialog
         open={createOpen}
         onOpenChange={setCreateOpen}
-        {...coordinates}
+        owner={owner}
+        repo={repo}
+        branch={branch}
       />
     </>
   )

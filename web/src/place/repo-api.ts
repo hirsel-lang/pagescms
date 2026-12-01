@@ -2,10 +2,31 @@
 // one record argument; a view's value and a call's reply are `Result[T, Refusal]`. Every view
 // is `query_as` the bound Caller, so none takes a user. Hand-written until `places/repo`
 // exists (see ./iface.ts). A lane that builds a page owns the value types of the entries it
-// reads and fills them in here.
-import type { CacheScope, DraftState, EntryId, OpId, Patch, Sha } from './iface'
+// reads and fills them in here: the page and row shapes follow the kernel's (`kernel/repo`), and the
+// view values the kernels do not build yet (`shell`, `entry`, `file`, `configuration`,
+// `actions`) follow §2.5's "Returns" column.
+import type {
+  ActionContext,
+  ActionRunRow,
+  ActionValue,
+  ActivityRow,
+  CacheScope,
+  ConfigError,
+  DraftState,
+  EntryId,
+  EntryRow,
+  Navigation,
+  NodeKind,
+  OpId,
+  Patch,
+  RepoId,
+  Sha,
+  Source,
+  SyncState,
+} from './iface'
 import type { Option } from './wire'
 
+/** `page` counts from 0; `size` is at most what keeps the first image under one frame (§7.3 P1). */
 export interface Paging {
   page: number
   size: number
@@ -53,8 +74,143 @@ export interface Overview {
   visits: OverviewItem[]
 }
 
+export type Order = { tag: 'Asc' } | { tag: 'Desc' }
+
+/** Text held as `file_parts` / `draft_parts` rows of at most `PART_MAX` bytes, in order. */
+export type Parts = Uint8Array[]
+
+/** What the caller may do on this repository (the kernel's policy decision, §2.5). */
+export interface Permissions {
+  /** Edit `.pages.yml`, manage the cache and collaborators. */
+  manage: boolean
+  /** Push access of the caller's own GitHub account (`source = User`). */
+  push: boolean
+  /** The configured actions this caller may run. */
+  runnable: string[]
+}
+
+/** The `shell` view: what the repository layout needs on every page of a branch. */
+export interface Shell {
+  repo_id: RepoId
+  owner: string
+  name: string
+  default_branch: string
+  source: Source
+  /** The branches the caller may open; the default branch first. */
+  branches: string[]
+  /** `branch` is one of them. */
+  branch_exists: boolean
+  sync: Option<SyncState>
+  /** The blob of `.pages.yml` on the branch; `None` when the file does not exist. */
+  config_sha: Option<Sha>
+  /** Problems of that file; non-empty means the configuration is invalid. */
+  config_errors: ConfigError[]
+  navigation: Navigation
+  permissions: Permissions
+}
+
+export type CollectionItem =
+  | { tag: 'Dir'; value: string }
+  | { tag: 'Entry'; values: [path: string, row: EntryRow] }
+
+/** `total` counts every item that matches, on every page. */
+export interface CollectionPage {
+  items: CollectionItem[]
+  total: bigint
+}
+
+export interface MediaItem {
+  path: string
+  sha: Sha
+  size: bigint
+  kind: NodeKind
+}
+
+export interface MediaPage {
+  items: MediaItem[]
+  total: bigint
+}
+
+/** A mirrored file of the content areas. */
+export interface CacheFile {
+  path: string
+  sha: Sha
+  /** The last commit that changed it, when the mirror knows it. */
+  commit_sha: Option<Sha>
+}
+
+/** The `cache_status` view: what the mirror holds for the branch and one page of its files. */
+export interface CacheStatus {
+  files: bigint
+  directories: bigint
+  /** `.pages.yml` as last read from GitHub. */
+  configuration: Option<{ sha: Sha; checked_ms: bigint }>
+  /** The files whose path contains `search`, by path. */
+  items: CacheFile[]
+  total: bigint
+}
+
+/** One row of the feed with its key; `id` breaks ties within a millisecond. */
+export interface ActivityItem {
+  branch: string
+  at_ms: bigint
+  id: bigint
+  row: ActivityRow
+}
+
+/** The state of the newest outbox op on this path, while it is not done. */
+export type PendingOp =
+  | { tag: 'Queued'; value: OpId }
+  | { tag: 'Running'; value: OpId }
+  | { tag: 'Failed'; values: [op: OpId, message: string] }
+
+/** The `entry` and `file` views: the mirror's text of one path (the caller's draft is §5.5's). */
+export interface EntryView {
+  path: string
+  /** `None` for a `New` entry and for a path the mirror does not hold. */
+  sha: Option<Sha>
+  text: Parts
+  pending: Option<PendingOp>
+}
+
+/** The `configuration` view: `.pages.yml` as text and its problems. */
+export interface ConfigurationView {
+  sha: Option<Sha>
+  text: Parts
+  errors: ConfigError[]
+}
+
+/** A run with the name of who triggered it, resolved from `users` in the view's transaction. */
+export interface ActionRunItem {
+  run_key: string
+  row: ActionRunRow
+  actor: { name: string; email: Option<string> }
+}
+
+export interface ReferenceOption {
+  path: string
+  row: EntryRow
+}
+
+export interface ReferencePage {
+  items: ReferenceOption[]
+  total: bigint
+}
+
+export interface Translation {
+  locale: string
+  path: string
+  sha: Sha
+}
+
+export interface Collaborator {
+  email: string
+  name: Option<string>
+  created_ms: bigint
+}
+
 export interface RepoViews {
-  shell: { args: { branch: string }; value: unknown }
+  shell: { args: { branch: string }; value: Shell }
   collection: {
     args: {
       branch: string
@@ -62,39 +218,67 @@ export interface RepoViews {
       folder: string
       search: string
       sort: string
-      dir: 'asc' | 'desc'
+      dir: Order
     } & Paging
-    value: unknown
+    value: CollectionPage
   }
-  entry: { args: { branch: string; entry_id: EntryId }; value: WithDraft }
-  file: { args: { branch: string; name: string }; value: WithDraft }
+  entry: {
+    args: { branch: string; entry_id: EntryId }
+    value: EntryView & WithDraft
+  }
+  file: { args: { branch: string; name: string }; value: EntryView & WithDraft }
   media: {
     args: { branch: string; name: string; folder: string } & Paging
-    value: unknown
+    value: MediaPage
   }
   references: {
     args: { branch: string; collection: string; search: string; page: number }
-    value: unknown
+    value: ReferencePage
   }
-  translations: { args: { branch: string; entry_id: EntryId }; value: unknown }
+  translations: {
+    args: { branch: string; entry_id: EntryId }
+    value: Translation[]
+  }
   overview: { args: { branch: string }; value: Overview }
-  collaborators: { args: undefined; value: unknown }
-  configuration: { args: { branch: string }; value: WithDraft }
-  cache_status: { args: { branch: string }; value: unknown }
-  activity: {
-    args: { branch: string; before: bigint | undefined; size: number }
-    value: unknown
+  collaborators: { args: undefined; value: Collaborator[] }
+  configuration: {
+    args: { branch: string }
+    value: ConfigurationView & WithDraft
   }
-  actions: { args: { branch: string; context: unknown }; value: unknown }
+  cache_status: {
+    args: { branch: string; search: string } & Paging
+    value: CacheStatus
+  }
+  activity: {
+    args: {
+      branch: string
+      before: Option<[at_ms: bigint, id: bigint]>
+      size: bigint
+    }
+    value: ActivityItem[]
+  }
+  /** The runs in `context`, newest first, at most 100; a `Repository` context names no
+   * resource and lists every run on the branch. */
+  actions: {
+    args: { branch: string; context: ActionContext }
+    value: ActionRunItem[]
+  }
+  /** The latest run of each configured action in `context`. */
   action_statuses: {
-    args: { branch: string; context: unknown }
-    value: unknown
+    args: { branch: string; context: ActionContext }
+    value: ActionRunItem[]
   }
 }
 
 export interface DraftKey {
   branch: string
   entry_id: EntryId
+}
+
+/** A path and the blob the author saw there; the commit is refused as a conflict otherwise. */
+export interface Based {
+  path: string
+  sha: Sha
 }
 
 export interface RepoCalls {
@@ -121,21 +305,68 @@ export interface RepoCalls {
     }
     reply: OpId
   }
-  'entry.create': { args: unknown; reply: OpId }
-  'entry.delete': { args: unknown; reply: OpId }
-  'entry.rename': { args: unknown; reply: OpId }
-  'entry.move': { args: unknown; reply: OpId }
+  /** Commits a `New` draft at `path`. */
+  'entry.create': {
+    args: {
+      key: DraftKey
+      rev: bigint
+      path: string
+      message: string | undefined
+    }
+    reply: OpId
+  }
+  'entry.delete': {
+    args: { branch: string; collection: string; file: Based }
+    reply: OpId
+  }
+  'entry.rename': {
+    args: {
+      branch: string
+      collection: string
+      file: Based
+      new_path: string
+      rewrite_references: boolean
+    }
+    reply: OpId
+  }
+  'entry.move': {
+    args: { branch: string; collection: string; file: Based; new_path: string }
+    reply: OpId
+  }
   'entry.rename_plan': {
     args: { key: DraftKey; new_path: string }
-    reply: unknown
+    reply: { paths: string[] }
   }
-  'folder.create': { args: unknown; reply: OpId }
-  'media.folder': { args: unknown; reply: OpId }
-  'media.rename': { args: unknown; reply: OpId }
-  'media.move': { args: unknown; reply: OpId }
-  'media.delete': { args: unknown; reply: OpId }
+  'folder.create': {
+    args: { branch: string; collection: string; path: string }
+    reply: OpId
+  }
+  'media.folder': {
+    args: { branch: string; media: string; path: string }
+    reply: OpId
+  }
+  'media.rename': {
+    args: { branch: string; media: string; file: Based; new_path: string }
+    reply: OpId
+  }
+  'media.move': {
+    args: { branch: string; media: string; file: Based; new_path: string }
+    reply: OpId
+  }
+  'media.delete': {
+    args: { branch: string; media: string; file: Based }
+    reply: OpId
+  }
   'config.save': { args: { branch: string; rev: bigint }; reply: OpId }
-  'action.run': { args: unknown; reply: OpId }
+  'action.run': {
+    args: {
+      branch: string
+      action: string
+      context: ActionContext
+      inputs: { name: string; value: ActionValue }[]
+    }
+    reply: { run_key: string; op: OpId }
+  }
   'action.cancel': { args: { run: string }; reply: OpId }
   'cache.refresh': {
     args: { branch: string; scope: CacheScope }

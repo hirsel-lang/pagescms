@@ -128,7 +128,6 @@ export function OverviewShortcuts({
         })}
         <RepositoryActionButtons
           actions={actions}
-          coordinates={coordinates}
           layout="inline"
           context={{ type: 'repository', name: null, path: null, data: {} }}
         />

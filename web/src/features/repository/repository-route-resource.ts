@@ -3,24 +3,29 @@ import {
   findContentSchema,
   findMediaSchema,
 } from '#/shared/configuration-content'
-import { repositoryQueryOptions } from '#/client/queries/repository'
-import type { QueryClient } from '@tanstack/react-query'
+import { useRepository } from './repository-context'
 
-/** Check only the already-authorized repositoryData snapshot; do not turn transport failures into 404s. */
-export function requireRepositoryResource(
-  client: QueryClient,
-  params: { owner: string; repo: string; branch: string; name: string },
-  type: 'collection' | 'file' | 'media',
+export type RepositoryResourceType = 'collection' | 'file' | 'media'
+
+/** Whether the visible configuration names `name` as a resource of `type`. */
+export function hasRepositoryResource(
+  configuration: Record<string, unknown> | null,
+  name: string,
+  type: RepositoryResourceType,
 ) {
-  const repositoryData = client.getQueryData(
-    repositoryQueryOptions(params).queryKey,
-  )
-  if (!repositoryData) return
-  const configuration = repositoryData.configuration?.object
   const schema =
     configuration &&
     (type === 'media'
-      ? findMediaSchema(configuration, params.name)
-      : findContentSchema(configuration, params.name))
-  if (!schema || (type !== 'media' && schema.type !== type)) throw notFound()
+      ? findMediaSchema(configuration, name)
+      : findContentSchema(configuration, name))
+  return Boolean(schema && (type === 'media' || schema.type === type))
+}
+
+/** A page of a resource the caller's configuration does not name is the route's 404. */
+export function useRepositoryResource(
+  name: string,
+  type: RepositoryResourceType,
+) {
+  const { configuration } = useRepository()
+  if (!hasRepositoryResource(configuration, name, type)) throw notFound()
 }

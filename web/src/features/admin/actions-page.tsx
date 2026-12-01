@@ -5,13 +5,6 @@ import {
 } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
-import { repositoryRequest } from '#/lib/repository-identity'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
-import { toast } from '#/lib/notifications'
 import { formatDistanceToNow } from '#/i18n/dates'
 import {
   Tooltip,
@@ -19,12 +12,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '#/components/ui/tooltip'
-import { useActionRunTracking } from './use-action-run-tracking'
 import { SearchInput } from '#/components/search-input'
 import { Fragment, useState } from 'react'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import Play from '@hugeicons/core-free-icons/PlayIcon'
-import ReloadIcon from '@hugeicons/core-free-icons/ReloadIcon'
 import EllipsisVertical from '@hugeicons/core-free-icons/EllipsisVerticalIcon'
 import ChevronDown from '@hugeicons/core-free-icons/ChevronDownIcon'
 import ArrowUpRight from '@hugeicons/core-free-icons/ArrowUpRight01Icon'
@@ -70,67 +60,142 @@ import {
   Table,
   TableBody,
   TableCell,
-  TableErrorRow,
   TableHead,
   TableHeader,
   TableRow,
 } from '#/components/ui/table'
 import { Textarea } from '#/components/ui/textarea'
-import { manageAction, runAction } from '#/client/api/actions'
-import { actionsQueryOptions } from '#/client/queries/repository'
+import { repositoryActions, type RepositoryAction } from '#/lib/actions'
+import { useRepository } from '#/features/repository/repository-context'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import { actionContext } from '#/components/repository-action-buttons'
+import {
+  some,
+  useRepoView,
+  type ActionContext,
+  type ActionRunItem,
+  type Frozen,
+  type RunStatus,
+} from '#/place'
 
 import { RepositoryAdminPage } from './repository-admin-page'
-import { useRepositoryGitHubLink } from '#/hooks/use-repository-github-link'
+import { ActionsSkeleton } from './actions-skeleton'
+
+/** A run as the page shows it; `status` and `conclusion` take GitHub's words. */
+interface ActionRun {
+  id: string
+  actionName: string
+  status: string
+  conclusion: string | null
+  htmlUrl: string | null
+  createdAt: string
+  triggeredBy: { name: string; email: string | null }
+  canRerun: boolean
+  canCancel: boolean
+}
+
+const runStatuses: Record<RunStatus['tag'], string> = {
+  Dispatching: 'pending',
+  Requested: 'requested',
+  Queued: 'queued',
+  InProgress: 'in_progress',
+  Completed: 'completed',
+  Failed: 'failure',
+}
+
+function actionRun(
+  item: Frozen<ActionRunItem>,
+  actions: readonly RepositoryAction[],
+): ActionRun {
+  const { row } = item
+  const action = actions.find((action) => action.name === row.action_name)
+  const finished = row.status.tag === 'Completed' || row.status.tag === 'Failed'
+  return {
+    id: item.run_key,
+    actionName: row.action_name,
+    status: runStatuses[row.status.tag],
+    conclusion: some(row.conclusion) ?? null,
+    htmlUrl: some(row.html_url) ?? null,
+    createdAt: new Date(Number(row.created_ms)).toISOString(),
+    triggeredBy: {
+      name: item.actor.name,
+      email: some(item.actor.email) ?? null,
+    },
+    // A run again repeats the action in its context; inputs are not kept on the run.
+    canRerun: finished && action !== undefined && !action.fields?.length,
+    canCancel: !finished && action?.cancelable !== false,
+  }
+}
+
+const repositoryContext = actionContext({
+  type: 'repository',
+  name: null,
+  path: null,
+  data: {},
+})
 
 export function ActionsPage({
-  owner,
-  repo,
-  branch,
-  repoId,
   actionName,
   onActionFilter,
 }: {
-  owner: string
-  repo: string
-  branch: string
-  repoId?: string
   actionName?: string
   onActionFilter?: (name?: string) => void
 }) {
+  const repository = useRepository()
+  const runsView = useRepoView('actions', {
+    branch: repository.branch,
+    context: repositoryContext,
+  })
+  if (runsView.status === 'pending') return <ActionsSkeleton />
+  return (
+    <ActionsPageContent
+      actionName={actionName}
+      onActionFilter={onActionFilter}
+      items={runsView.status === 'ready' ? runsView.value : []}
+      readError={runsView.status !== 'ready'}
+    />
+  )
+}
+
+function ActionsPageContent({
+  actionName,
+  onActionFilter,
+  items,
+  readError,
+}: {
+  actionName?: string
+  onActionFilter?: (name?: string) => void
+  items: readonly Frozen<ActionRunItem>[]
+  readError: boolean
+}) {
   const { t: _t } = useUiMessages()
   const { i18n: dateI18n } = useLingui()
-
-  const params = { owner, repo, branch, repoId }
-  const dispatch = useOperation<Awaited<ReturnType<typeof runAction>>>(
-    operationKey('workflow-dispatch', params),
-  )
-  const management = useOperation<Awaited<ReturnType<typeof manageAction>>>(
-    operationKey('workflow-management', params),
-  )
-  const {
-    data,
-    error: readError,
-    isFetching,
-    refetch,
-    dataUpdatedAt,
-  } = useSuspenseQuery(actionsQueryOptions(params))
-  useActionRunTracking(params, data.runs, dataUpdatedAt)
-  const canViewGitHub = useRepositoryGitHubLink()
+  const repository = useRepository()
+  const { branch, canViewGitHub } = repository
+  const actions = repository.configuration
+    ? repositoryActions(repository.configuration).filter((action) =>
+        repository.runnableActions.includes(action.name),
+      )
+    : []
+  const data = {
+    actions,
+    runs: items.map((item) => actionRun(item, actions)),
+  }
+  const dispatch = useRepoOperation('action.run')
+  const management = useRepoOperation('action.cancel')
   const [formAction, setFormAction] = useState<string | null>(null)
-  const queryClient = useQueryClient()
   const [values, setValues] = useState<
     Partial<Record<string, Record<string, string | number | boolean>>>
   >({})
   const [pendingAction, setPendingAction] = useState<
     (typeof data.actions)[number] | null
   >(null)
-  const [cancelRun, setCancelRun] = useState<number | null>(null)
+  const [cancelRun, setCancelRun] = useState<string | null>(null)
   const [running, setRunning] = useState<string | null>(null)
   const [managing, setManaging] = useState<{
-    id: number
+    id: string
     intent: 'cancel' | 'rerun'
   } | null>(null)
-  const [error, setError] = useState<unknown>(null)
   const [search, setSearch] = useState('')
   const filterKey = `${actionName ?? ''}:${search}`
   const [pagination, setPagination] = useState({ filter: filterKey, page: 0 })
@@ -172,78 +237,73 @@ export function ActionsPage({
     (pageIndex + 1) * pageSize,
   )
 
-  async function start(action: (typeof data.actions)[number]) {
-    if (dispatch.pending) return
+  async function start(action: RepositoryAction) {
+    if (dispatch.busy) return
     setPendingAction(null)
     setRunning(action.name)
-    setError(null)
     try {
-      await dispatch.run({
-        run: () =>
-          runAction({
-            ...repositoryRequest(params),
-            actionName: action.name,
-            inputs: values[action.name] ?? {},
-          }),
-        failureMessage: _t({ message: 'Could not run action.' }),
-        confirmed: async (run, active) => {
-          if (!active()) return
-          const { actionRunTracking } =
-            await import('#/lib/action-run-tracking')
-          if (!active()) return
-          actionRunTracking(queryClient).track(params, run, action.label)
-          refreshQueries(queryClient, [actionsQueryOptions(params).queryKey])
+      await dispatch.run(
+        {
+          branch,
+          action: action.name,
+          context: repositoryContext,
+          inputs: Object.entries(values[action.name] ?? {}).map(
+            ([name, value]) => ({
+              name,
+              value:
+                typeof value === 'boolean'
+                  ? { tag: 'Flag' as const, value }
+                  : typeof value === 'number'
+                    ? { tag: 'Num' as const, value }
+                    : { tag: 'Str' as const, value },
+            }),
+          ),
         },
-      })
+        {
+          failureMessage: _t({ message: 'Could not run action.' }),
+          successMessage: _t({ message: `${action.label} started.` }),
+        },
+      )
       setFormAction(null)
     } catch {
-      // The operation boundary reports this failure.
+      // The operation reports this failure.
     } finally {
       setRunning(null)
     }
   }
 
-  async function manage(runId: number, intent: 'cancel' | 'rerun') {
-    if (management.pending) return
+  async function manage(runId: string, intent: 'cancel' | 'rerun') {
+    if (management.busy || dispatch.busy) return
+    const run = items.find((item) => item.run_key === runId)
+    if (!run) return
     setCancelRun(null)
     setManaging({ id: runId, intent })
-    setError(null)
     try {
-      await management.run({
-        run: () =>
-          manageAction({ ...repositoryRequest(params), runId, intent }),
-        failureMessage: _t({ message: 'Could not manage action run.' }),
-        confirmed: async (run, active) => {
-          if (!active()) return
-          if (intent === 'rerun') {
-            const { actionRunTracking } =
-              await import('#/lib/action-run-tracking')
-            if (!active()) return
-            actionRunTracking(queryClient).track(
-              params,
-              run,
-              actionOptions.get(run.actionName) ?? run.actionName,
-            )
-          } else {
-            queryClient.setQueryData(
-              actionsQueryOptions(params).queryKey,
-              (previous) =>
-                previous
-                  ? {
-                      ...previous,
-                      runs: previous.runs.map((current) =>
-                        current.id === run.id ? run : current,
-                      ),
-                    }
-                  : previous,
-            )
-            toast.success(_t({ message: 'Cancellation requested' }))
-          }
-          refreshQueries(queryClient, [actionsQueryOptions(params).queryKey])
-        },
-      })
+      if (intent === 'rerun')
+        await dispatch.run(
+          {
+            branch,
+            action: run.row.action_name,
+            context: run.row.context as ActionContext,
+            inputs: [],
+          },
+          {
+            failureMessage: _t({ message: 'Could not manage action run.' }),
+            successMessage: _t({
+              message: `${actionOptions.get(run.row.action_name) ?? run.row.action_name} started.`,
+            }),
+          },
+        )
+      else
+        await management.run(
+          { run: runId },
+          {
+            failureMessage: _t({ message: 'Could not manage action run.' }),
+            successMessage: _t({ message: 'Cancellation requested' }),
+          },
+        )
     } catch {
-      // The operation boundary reports this failure.
+      // The operation reports this failure.
     } finally {
       setManaging(null)
     }
@@ -262,41 +322,8 @@ export function ActionsPage({
     })
   }
 
-  const refresh = (
-    <TooltipProvider>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span className="inline-flex">
-            <Button
-              aria-busy={isFetching}
-              aria-label={_t({ message: 'Refresh action runs' })}
-              size="icon"
-              variant="outline"
-              disabled={
-                isFetching || (!data.actions.length && !data.runs.length)
-              }
-              onClick={() =>
-                void refetch().then((result) => setError(result.error))
-              }
-            >
-              <HugeiconsIcon
-                aria-hidden="true"
-                icon={ReloadIcon}
-                className={isFetching ? 'animate-spin' : undefined}
-              />
-            </Button>
-          </span>
-        </TooltipTrigger>
-        <TooltipContent>
-          <UiTrans>Refresh</UiTrans>
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  )
-
   const toolbar = (
     <>
-      <span className="hidden md:contents">{refresh}</span>
       <Select
         disabled={!actionOptions.size}
         value={actionName ? `action:${actionName}` : 'all'}
@@ -348,22 +375,21 @@ export function ActionsPage({
       toolbar={toolbar}
       actions={
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-          <span className="md:hidden">{refresh}</span>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 aria-label={_t({ message: 'Run' })}
                 className="max-md:size-8 max-md:p-0 max-md:has-data-[icon=inline-start]:pl-0 max-md:has-data-[icon=inline-end]:pr-0"
-                aria-busy={dispatch.pending || running !== null}
+                aria-busy={dispatch.busy || running !== null}
                 disabled={
-                  !data.actions.length || dispatch.pending || running !== null
+                  !data.actions.length || dispatch.busy || running !== null
                 }
               >
                 <HugeiconsIcon
                   aria-hidden="true"
                   icon={Play}
                   className={
-                    dispatch.pending || running !== null
+                    dispatch.busy || running !== null
                       ? 'max-md:hidden'
                       : undefined
                   }
@@ -372,7 +398,7 @@ export function ActionsPage({
                 <span className="hidden md:inline">
                   <UiTrans>Run</UiTrans>
                 </span>
-                {dispatch.pending || running !== null ? (
+                {dispatch.busy || running !== null ? (
                   <Spinner aria-hidden="true" data-icon="inline-end" />
                 ) : (
                   <HugeiconsIcon
@@ -547,12 +573,12 @@ export function ActionsPage({
                   </FieldGroup>
                   <div className="flex justify-end">
                     <Button
-                      aria-busy={dispatch.pending && running === action.name}
-                      disabled={running !== null || dispatch.pending}
+                      aria-busy={dispatch.busy && running === action.name}
+                      disabled={running !== null || dispatch.busy}
                       type="submit"
                     >
                       <UiTrans>Run</UiTrans>
-                      {dispatch.pending && running === action.name ? (
+                      {dispatch.busy && running === action.name ? (
                         <Spinner aria-hidden="true" data-icon="inline-end" />
                       ) : null}
                     </Button>
@@ -654,9 +680,7 @@ export function ActionsPage({
                             managing.intent === 'rerun'
                           }
                           aria-label={_t({ message: 'Run action again' })}
-                          disabled={
-                            management.pending || managing?.id === run.id
-                          }
+                          disabled={management.busy || managing?.id === run.id}
                           size="sm"
                           variant="outline"
                           onClick={() => void manage(run.id, 'rerun')}
@@ -685,7 +709,7 @@ export function ActionsPage({
                               size="icon-sm"
                               variant="outline"
                               disabled={
-                                management.pending || managing?.id === run.id
+                                management.busy || managing?.id === run.id
                               }
                             >
                               {managing?.id === run.id &&
@@ -738,7 +762,7 @@ export function ActionsPage({
                   </TableCell>
                 </TableRow>
               ))
-            ) : !(error ?? readError) ? (
+            ) : !readError ? (
               <TableRow className="hover:bg-transparent">
                 <TableCell
                   className="text-center text-muted-foreground"
@@ -752,18 +776,12 @@ export function ActionsPage({
                 </TableCell>
               </TableRow>
             ) : null}
-            {(error ?? readError) ? (
-              <TableErrorRow
-                colSpan={5}
-                message={_t({
-                  message:
-                    'Could not refresh actions. The displayed results may be out of date.',
-                })}
-                onRetry={() =>
-                  void refetch().then((result) => setError(result.error))
-                }
-                retrying={isFetching}
-              />
+            {readError ? (
+              <TableRow className="hover:bg-transparent">
+                <TableCell className="text-center text-destructive" colSpan={5}>
+                  <UiTrans>Could not load action runs.</UiTrans>
+                </TableCell>
+              </TableRow>
             ) : null}
           </TableBody>
         </Table>

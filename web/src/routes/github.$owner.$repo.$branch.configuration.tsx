@@ -8,28 +8,24 @@ import {
 import { pageTitle } from '#/lib/page-title'
 import { createFileRoute } from '@tanstack/react-router'
 import { RepositoryConfigurationPage } from '#/features/admin/repository-configuration-page'
-import { ensureRepositoryAdmin } from '#/features/admin/repository-admin-access'
+import { RepositoryAdminGate } from '#/features/admin/repository-admin-access'
 import { ConfigurationSkeleton } from '#/features/admin/configuration-skeleton'
 import { loadCodeEditor } from '#/features/editor/editor-component-loaders'
-import { configurationEditorQueryOptions } from '#/client/queries/content'
 
 export const Route = createFileRoute(
   '/github/$owner/$repo/$branch/configuration',
 )({
-  loader: async ({ context, params }) => {
-    await ensureRepositoryAdmin(context.queryClient, params, 'configuration')
+  loader: () => {
     void loadCodeEditor().catch(() => {})
-    await context.queryClient.ensureQueryData(
-      configurationEditorQueryOptions({
-        ...params,
-        ...context.repositoryIdentity,
-      }),
-    )
   },
   pendingComponent: ConfigurationSkeleton,
   notFoundComponent: RepositoryNotFound,
   errorComponent: RepositoryError,
-  component: RepositoryConfigurationPage,
+  component: () => (
+    <RepositoryAdminGate page="configuration">
+      <RepositoryConfigurationPage />
+    </RepositoryAdminGate>
+  ),
   head: ({ params, matches, match }) =>
     match.status === 'notFound' || match._notFound
       ? pageTitle(

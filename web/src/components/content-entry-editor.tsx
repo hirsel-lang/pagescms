@@ -1058,7 +1058,6 @@ function EditorHeader({
               path: coordinates.path,
               data: actionData,
             }}
-            coordinates={coordinates}
             renderMenu={({ items, triggerRef, onCloseAutoFocus, busy }) => (
               <div className="flex items-center gap-1 md:gap-2">
                 {initial.editable !== false ? (

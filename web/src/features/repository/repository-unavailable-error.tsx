@@ -1,15 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { ErrorComponentProps } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
 
-import { ApiNotFoundError } from '#/client/api'
-import { authClient } from '#/place'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import { RepoOpenError, signOut } from '#/place'
 import { Button } from '#/components/ui/button'
 import {
   Empty,
@@ -22,29 +19,23 @@ import { RootError } from '#/components/root-error'
 import { getSignInUrl } from '#/lib/auth-redirect'
 import { notifyError } from '#/lib/notifications'
 
+/** The Directory refused to open the repository: it does not exist or the caller has no access. */
+export function isRepositoryUnavailable(error: unknown) {
+  const tag = error instanceof RepoOpenError ? error.refusal?.tag : undefined
+  return tag === 'NotFound' || tag === 'PermissionDenied'
+}
+
 export function RepositoryUnavailableError(props: ErrorComponentProps) {
   const { t } = useUiMessages()
-  const client = useQueryClient()
   const [pending, setPending] = useState(false)
   const [ready, setReady] = useState(false)
   useEffect(() => setReady(true), [])
-  if (
-    !(props.error instanceof Error) ||
-    !(
-      props.error instanceof ApiNotFoundError ||
-      props.error.name === 'AccessDeniedError' ||
-      props.error.message.startsWith('You do not have permission to access ')
-    )
-  )
-    return <RootError {...props} />
+  if (!isRepositoryUnavailable(props.error)) return <RootError {...props} />
 
   async function switchAccount() {
     setPending(true)
     try {
-      const account = client.getQueryData(authenticationQueryOptions().queryKey)
-        ?.user?.id
-      if (!account) throw new Error('Authentication required')
-      const result = await authClient.signOut()
+      const result = await signOut()
       if (result.error) throw new Error(result.error.message)
       window.location.assign(
         getSignInUrl(window.location.pathname + window.location.search),

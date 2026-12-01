@@ -5,21 +5,14 @@ import {
 
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
-import { repositoryRequest } from '#/lib/repository-identity'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
 import { useId, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import Play from '@hugeicons/core-free-icons/PlayIcon'
 
-import { runAction } from '#/client/api/actions'
-
 import type { RepositoryAction } from '#/lib/actions'
-import { actionsQueryOptions } from '#/client/queries/repository'
+import { useRepository } from '#/features/repository/repository-context'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import type { ActionContext, ActionValue as PlaceValue } from '#/place'
 
 import { Button } from './ui/button'
 import {
@@ -63,22 +56,59 @@ import {
 
 type ActionValue = string | number | boolean
 
+export interface ActionContextInput {
+  type: 'repository' | 'collection' | 'entry' | 'file' | 'media'
+  name: string | null
+  path: string | null
+  data: Record<string, unknown>
+}
+
+const contextKinds = {
+  repository: 'Repository',
+  collection: 'Collection',
+  entry: 'Entry',
+  file: 'File',
+  media: 'Media',
+} as const
+
+function placeValue(value: unknown): PlaceValue {
+  if (typeof value === 'boolean') return { tag: 'Flag', value }
+  if (typeof value === 'number') return { tag: 'Num', value }
+  return {
+    tag: 'Str',
+    value: typeof value === 'string' ? value : JSON.stringify(value),
+  }
+}
+
+function namedValues(values: Record<string, unknown>) {
+  return Object.entries(values)
+    .filter(([, value]) => value !== undefined)
+    .map(([name, value]) => ({ name, value: placeValue(value) }))
+}
+
+/** The context an action runs in, as the Repo's `action.run` and `actions` take it. */
+export function actionContext(context: ActionContextInput): ActionContext {
+  const option = (value: string | null) =>
+    value === null
+      ? ({ tag: 'None' } as const)
+      : ({ tag: 'Some', value } as const)
+  return {
+    kind: { tag: contextKinds[context.type] },
+    name: option(context.name),
+    path: option(context.path),
+    data: namedValues(context.data),
+  }
+}
+
 export function RepositoryActionButtons({
   actions,
-  coordinates,
   context,
   disabled = false,
   layout = 'header',
   renderMenu,
 }: {
   actions: RepositoryAction[]
-  coordinates: { owner: string; repo: string; branch: string }
-  context: {
-    type: 'repository' | 'collection' | 'entry' | 'file' | 'media'
-    name: string | null
-    path: string | null
-    data: Record<string, unknown>
-  }
+  context: ActionContextInput
   disabled?: boolean
   layout?: 'header' | 'sidebar' | 'inline'
   renderMenu?: (props: {
@@ -93,13 +123,11 @@ export function RepositoryActionButtons({
   const { t: _t } = useUiMessages()
 
   const fieldPrefix = useId()
-  const queryClient = useQueryClient()
+  const { branch } = useRepository()
   const [selected, setSelected] = useState<RepositoryAction | null>(null)
   const [values, setValues] = useState<Partial<Record<string, ActionValue>>>({})
-  const operation = useOperation<Awaited<ReturnType<typeof runAction>>>(
-    operationKey('workflow-dispatch', coordinates),
-  )
-  const running = operation.pending
+  const operation = useRepoOperation('action.run')
+  const running = operation.busy
   const [activeAction, setActiveAction] = useState<string | null>(null)
   const trigger = useRef<HTMLElement | null>(null)
   const mobileTrigger = useRef<HTMLButtonElement | null>(null)
@@ -111,26 +139,18 @@ export function RepositoryActionButtons({
     dispatching.current = true
     setActiveAction(action.name)
     try {
-      await operation.run({
-        run: () =>
-          runAction({
-            ...repositoryRequest(coordinates),
-            actionName: action.name,
-            inputs,
-            context,
-          }),
-        failureMessage: _t({ message: 'Could not run action.' }),
-        confirmed: async (run, active) => {
-          if (!active()) return
-          const { actionRunTracking } =
-            await import('#/lib/action-run-tracking')
-          if (!active()) return
-          actionRunTracking(queryClient).track(coordinates, run, action.label)
-          refreshQueries(queryClient, [
-            actionsQueryOptions(coordinates).queryKey,
-          ])
+      await operation.run(
+        {
+          branch,
+          action: action.name,
+          context: actionContext(context),
+          inputs: namedValues(inputs),
         },
-      })
+        {
+          failureMessage: _t({ message: 'Could not run action.' }),
+          successMessage: _t({ message: `${action.label} started.` }),
+        },
+      )
       setSelected(null)
       setValues({})
     } catch {

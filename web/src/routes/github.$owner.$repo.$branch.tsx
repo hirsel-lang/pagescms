@@ -1,9 +1,8 @@
 import {
   Link,
-  Navigate,
   Outlet,
   createFileRoute,
-  redirect,
+  useRouter,
   useRouterState,
 } from '@tanstack/react-router'
 import { Button } from '#/components/ui/button'
@@ -13,14 +12,9 @@ import { translateMessage } from '#/i18n/message'
 import { Trans as UiTrans } from '@lingui/react/macro'
 import { RepositoryNotFound } from '#/features/repository/repository-route-state'
 import { RepositoryUnavailableError } from '#/features/repository/repository-unavailable-error'
-import {
-  canonicalRepositoryHref,
-  externalRepositoryId,
-  rememberRepositoryIdentity,
-} from '#/lib/repository-identity'
+import { canonicalRepositoryHref } from '#/lib/repository-identity'
 import { pageTitle } from '#/lib/page-title'
-import { useEffect } from 'react'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import { useEffect, useMemo } from 'react'
 
 import { RepositoryShell } from '#/components/repository-shell'
 import { RepositoryShellLoading } from '#/features/repository/repository-shell-loading'
@@ -31,79 +25,25 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from '#/components/ui/empty'
-import { getSignInUrl } from '#/lib/auth-redirect'
-import { repositoryQueryOptions } from '#/client/queries/repository'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import { checkConfirmedProfile } from '#/features/account/require-profile'
+import {
+  RepositoryContext,
+  repositoryData,
+} from '#/features/repository/repository-context'
+import {
+  RepoOpenError,
+  RepoProvider,
+  refusalMessage,
+  useRepoView,
+  type Refusal,
+} from '#/place'
+import type { CurrentUser } from '#/lib/authentication'
 
 export const Route = createFileRoute('/github/$owner/$repo/$branch')({
-  beforeLoad: async ({ context, location, params }) => {
-    const redirectTo = location.href
-
-    try {
-      const [authenticationResult, repositoryResult] = await Promise.allSettled(
-        [
-          context.queryClient.ensureQueryData(authenticationQueryOptions()),
-          context.queryClient.ensureQueryData(
-            repositoryQueryOptions({
-              owner: params.owner,
-              repo: params.repo,
-              branch: params.branch,
-            }),
-          ),
-        ],
-      )
-      if (authenticationResult.status === 'rejected')
-        throw authenticationResult.reason
-      const authentication = authenticationResult.value
-      checkConfirmedProfile(authentication, location.href)
-      if (repositoryResult.status === 'rejected') throw repositoryResult.reason
-      const repositoryData = repositoryResult.value
-
-      rememberRepositoryIdentity(
-        { ...repositoryData.repository, source: repositoryData.source },
-        params,
-      )
-      context.queryClient.setQueryData(
-        repositoryQueryOptions({
-          ...params,
-          owner: repositoryData.repository.owner,
-          repo: repositoryData.repository.repo,
-        }).queryKey,
-        repositoryData,
-      )
-      const canonical = canonicalRepositoryHref(
-        location.href,
-        repositoryData.repository,
-      )
-      if (canonical !== location.href)
-        throw redirect({ href: canonical, replace: true })
-
-      if (repositoryData.branch && repositoryData.branch !== params.branch)
-        throw redirect({
-          href: `/github/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/${encodeURIComponent(repositoryData.branch)}`,
-        })
-
-      if (!authentication.user) {
-        throw redirect({ href: getSignInUrl(redirectTo) })
-      }
-      return {
-        repositoryIdentity: {
-          repoId: externalRepositoryId(repositoryData.repository.id),
-          source: repositoryData.source,
-        },
-      }
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === 'Authentication required'
-      ) {
-        throw redirect({
-          href: getSignInUrl(redirectTo),
-        })
-      }
-      throw error
-    }
+  beforeLoad: async ({ context, location }) => {
+    const authentication = await context.session()
+    checkConfirmedProfile(authentication, location.href)
+    return { authentication }
   },
   notFoundComponent: RepositoryNotFound,
   errorComponent: RepositoryUnavailableError,
@@ -129,32 +69,67 @@ export const Route = createFileRoute('/github/$owner/$repo/$branch')({
 })
 
 function RepositoryBranch() {
-  const params = Route.useParams()
-  const redirectTo = useRouterState({
-    select: (state) => state.location.href,
-  })
-  const { data: repositoryData } = useSuspenseQuery(
-    repositoryQueryOptions(params),
+  const { owner, repo } = Route.useParams()
+  return (
+    <RepoProvider
+      owner={owner}
+      repo={repo}
+      pending={<RepositoryShellLoading />}
+      failed={(error) => (
+        <RepositoryUnavailableError error={error} reset={() => {}} />
+      )}
+    >
+      <RepositoryBranchShell />
+    </RepoProvider>
   )
-  const { data: authentication } = useSuspenseQuery(
-    authenticationQueryOptions(),
+}
+
+function RepositoryBranchShell() {
+  const params = Route.useParams()
+  const { authentication } = Route.useRouteContext()
+  const user = authentication.user as CurrentUser
+  const href = useRouterState({ select: (state) => state.location.href })
+  const shell = useRepoView('shell', { branch: params.branch })
+  const configuration = useRepoView('configuration', { branch: params.branch })
+  const data = useMemo(
+    () =>
+      shell.status === 'ready' && configuration.status === 'ready'
+        ? repositoryData(shell.value, configuration.value, params.branch)
+        : undefined,
+    [shell, configuration, params.branch],
   )
   useEffect(() => {
-    if (
-      !repositoryData.branchExists ||
-      !repositoryData.branch ||
-      !authentication.user
-    )
-      return
-    trackRecentRepository(authentication.user.id, {
-      repoId: externalRepositoryId(repositoryData.repository.id),
-      source: repositoryData.source,
-      owner: repositoryData.repository.owner,
-      repo: repositoryData.repository.repo,
-      branch: repositoryData.branch,
+    if (!data?.branches.includes(data.branch)) return
+    trackRecentRepository(user.id, {
+      repoId: data.repoId,
+      source: data.source,
+      owner: data.owner,
+      repo: data.repo,
+      branch: data.branch,
     })
-  }, [repositoryData, authentication.user?.id])
-  if (!repositoryData.branchExists) {
+  }, [data, user.id])
+  const refused =
+    shell.status === 'refused'
+      ? shell.refusal
+      : configuration.status === 'refused'
+        ? configuration.refusal
+        : undefined
+  if (refused || shell.status === 'ended' || configuration.status === 'ended')
+    return (
+      <RepositoryUnavailableError
+        error={
+          new RepoOpenError(
+            refused as Refusal | undefined,
+            refused ? refusalMessage(refused) : 'The repository closed',
+          )
+        }
+        reset={() => {}}
+      />
+    )
+  if (!data) return <RepositoryShellLoading />
+  if (canonicalRepositoryHref(href, data) !== href)
+    return <CanonicalRedirect href={canonicalRepositoryHref(href, data)} />
+  if (shell.status === 'ready' && !shell.value.branch_exists) {
     return (
       <main className="flex min-h-screen items-center justify-center p-4 md:p-6">
         <Empty className="max-w-xs p-0">
@@ -178,26 +153,20 @@ function RepositoryBranch() {
       </main>
     )
   }
-  if (!authentication.user) {
-    return <Navigate replace search={{ redirect: redirectTo }} to="/sign-in" />
-  }
   return (
-    <RepositoryShell
-      owner={repositoryData.repository.owner}
-      repo={repositoryData.repository.repo}
-      branch={repositoryData.branch!}
-      branches={repositoryData.branches}
-      defaultBranch={repositoryData.repository.defaultBranch}
-      configuration={repositoryData.configuration}
-      configurationInvalid={repositoryData.configurationInvalid}
-      discovery={repositoryData.discovery}
-      runnableActions={repositoryData.runnableRepositoryActions}
-      canViewGitHub={repositoryData.canViewGitHub}
-      canPush={repositoryData.repository.canPush}
-      isAdmin={authentication.isAdmin}
-      user={authentication.user}
-    >
-      <Outlet />
-    </RepositoryShell>
+    <RepositoryContext value={data}>
+      <RepositoryShell data={data} isAdmin={authentication.isAdmin} user={user}>
+        <Outlet />
+      </RepositoryShell>
+    </RepositoryContext>
   )
+}
+
+/** The URL names the repository in another case, or by an old name: show it as GitHub does. */
+function CanonicalRedirect({ href }: { href: string }) {
+  const router = useRouter()
+  useEffect(() => {
+    void router.navigate({ href, replace: true })
+  }, [router, href])
+  return <RepositoryShellLoading />
 }

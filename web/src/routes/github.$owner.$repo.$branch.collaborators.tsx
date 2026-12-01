@@ -13,7 +13,7 @@ import { useRepositoryCoordinates } from '#/hooks/use-repository-coordinates'
 import { pageTitle } from '#/lib/page-title'
 import { createFileRoute } from '@tanstack/react-router'
 import { CollaboratorsPage } from '#/features/admin/collaborators-page'
-import { ensureRepositoryAdmin } from '#/features/admin/repository-admin-access'
+import { RepositoryAdminGate } from '#/features/admin/repository-admin-access'
 import { CollaboratorsSkeleton } from '#/features/admin/collaborators-skeleton'
 import { collaboratorsQueryOptions } from '#/client/queries/repository'
 
@@ -21,7 +21,6 @@ export const Route = createFileRoute(
   '/github/$owner/$repo/$branch/collaborators',
 )({
   loader: async ({ context, params }) => {
-    await ensureRepositoryAdmin(context.queryClient, params, 'collaborators')
     if (hasRepositoryCollaborators) {
       await preloadRepositoryCollaborators(
         { ...params, ...context.repositoryIdentity },
@@ -37,7 +36,9 @@ export const Route = createFileRoute(
   notFoundComponent: RepositoryNotFound,
   errorComponent: RepositoryError,
   component: () => (
-    <CollaboratorsPage {...useRepositoryCoordinates(Route.useParams())} />
+    <RepositoryAdminGate page="collaborators">
+      <CollaboratorsPage {...useRepositoryCoordinates(Route.useParams())} />
+    </RepositoryAdminGate>
   ),
   head: ({ params, matches, match }) =>
     match.status === 'notFound' || match._notFound
