@@ -2452,6 +2452,29 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.F
         21) {
         return Ok("a cache search did not list exactly the two files whose path contains it")
     }
+    // A sync of the same six files sealed at commit 27: each cached file names it.
+    let mut same: List[iface.MirrorItem] = list.new()
+    list.push(mut same, rf_node(".pages.yml", 20, string.byte_len("content: []")))
+    list.push(mut same, rf_node("posts/hello.json", 21, string.byte_len("{\"title\":\"Hello\"}")))
+    list.push(mut same, rf_node("posts/hello.fr.json", 22, string.byte_len(
+        "{\"title\":\"Bonjour\"}")))
+    list.push(mut same, rf_node("posts/other.json", 23, string.byte_len("{\"title\":\"Other\"}")))
+    list.push(mut same, rf_node("static/uploads/a-big.png", 24, 900))
+    list.push(mut same, rf_node("static/uploads/b-small.png", 25, 10))
+    let _ = repo_kernel.apply_batch(mut tx, t.k, RF_T, iface.MirrorBatch(branch: rd_branch(),
+        target: rd_sha_n(27), seq: 0, mode: Stage, by: None, items: take same),
+        repo_kernel.json_fields)?
+    let _ = repo_kernel.mirror_seal(mut tx, t.k.deps.mirror, RF_T, rd_branch(), rd_sha_n(27),
+        repo_kernel.json_fields)?
+    let read = repo_kernel.cache_status(tx, t.k.deps.mirror, 131072, rd_branch(), "", 0, 10)?
+    if read.files != 6 || list.len(read.items) != 6 {
+        return Ok("a sync of the files the mirror held changed what it holds")
+    }
+    for item in read.items {
+        if !rf_sha_is(clone(item.commit_sha), 27) {
+            return Ok("a cached file does not name the commit its folder was last read at")
+        }
+    }
     Ok(string.new())
 }
 

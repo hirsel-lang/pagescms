@@ -669,6 +669,25 @@ pub fn branches_page(tx: store.Tx, t: MirrorTables, image_max: u64, page: u32, s
     Ok(BranchPage(items: take items, total: total))
 }
 
+/// The commit the deepest of `roots` that holds `path` was read at.
+fn read_at(roots: List[(String, iface.Sha)], path: String) -> Option[iface.Sha] {
+    let mut best: Option[iface.Sha] = None
+    let mut depth: u64 = 0
+    let mut found = false
+    for root in roots {
+        let n = string.byte_len(root.0)
+        let mut under = string.from(root.0)
+        string.push(mut under, "/")
+        let holds = n == 0 || std.string.starts_with(path, under)
+        if holds && (n >= depth || !found) {
+            best = Some(sha_of(root.1))
+            depth = n
+            found = true
+        }
+    }
+    take best
+}
+
 /// `cache_status` (§2.5): what the mirror holds of `branch`. The counts are of every mirrored
 /// file and folder; the page is of the files whose path contains `search`, ASCII letters
 /// compared lowercased, by path.
@@ -681,6 +700,17 @@ pub fn cache_status(tx: store.Tx, t: MirrorTables, image_max: u64, branch: Strin
     let configuration = match st(store.fetch(tx, t.configs, string.from(branch)))? {
         Some(row) => Some(CacheConfig(sha: sha_of(row.sha), checked_ms: row.checked_ms)),
         None => None,
+    }
+    // The folders the mirror read, with the commit each was last read at.
+    let mut roots: List[(String, iface.Sha)] = list.new()
+    {
+        let mut metas = store.range_prefix(tx, t.dir_meta, string.from(branch),
+            std.codec.key_string()) ?=> |e| Store(take e)
+        while let Some((k, meta)) = st(store.next_in(tx, mut metas))? {
+            if let Some(commit) = meta.commit_sha {
+                list.push(mut roots, (string.from(k.2), sha_of(commit)))
+            }
+        }
     }
     let mut items: List[CacheFile] = list.new()
     let mut total: u64 = 0
@@ -699,7 +729,7 @@ pub fn cache_status(tx: store.Tx, t: MirrorTables, image_max: u64, branch: Strin
         }
         if total >= from && total < to {
             list.push(mut items, CacheFile(path: string.from(k.1), sha: sha_of(row.sha),
-                commit_sha: None))
+                commit_sha: read_at(roots, k.1)))
         }
         total += 1
     }
