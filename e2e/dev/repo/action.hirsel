@@ -51,10 +51,8 @@ fn run(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RunArgs)
     string.push_u64(mut run_key, now)
     string.push(mut run_key, "-")
     string.push(mut run_key, a.action)
-    let mut context: iface.ActionContext = clone(a.context)
-    context.data = clone(a.inputs)
     let ask = iface.ActionAsk(run_key: string.from(run_key), workflow: string.from(action.workflow),
-        ref_name: take ref_name, context: take context)
+        ref_name: take ref_name, context: clone(a.context), inputs: clone(a.inputs))
     let got = repo_kernel.action_run(mut tx, t.k, now, repo.uid_of(caller), a.action, ask)
     let op = repo.op_out(mut tx, t, now, take got)?
     Ok(Started(run_key: take run_key, op: take op))

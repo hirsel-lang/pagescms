@@ -176,9 +176,9 @@ export function startExecutor(options: {
       const run = kind.value as {
         workflow: string
         ref_name: string
-        context: { data: { name: string; value: { tag: 'Str' | 'Num' | 'Flag'; value: unknown } }[] }
+        inputs: { name: string; value: { tag: 'Str' | 'Num' | 'Flag'; value: unknown } }[]
       }
-      const inputs = Object.fromEntries(run.context.data.map((input) => [input.name, input.value.value]))
+      const inputs = Object.fromEntries(run.inputs.map((input) => [input.name, input.value.value]))
       await api(`actions/workflows/${encodeURIComponent(run.workflow)}/dispatches`, {
         method: 'POST',
         body: { ref: run.ref_name || branch, inputs },

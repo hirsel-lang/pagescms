@@ -500,8 +500,8 @@ pub type ActivityArgs: codec + send {
 fn activity_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ActivityArgs) -> Result[
     List[repo_kernel.ActivityItem], iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.activity_view(tx, t.k, VIEW_BYTES, now, uid_of(caller), a.branch, clone(
-        a.before), a.size) ?=> repo.fault)
+    Ok(repo_kernel.activity_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch, clone(a.before),
+        a.size) ?=> repo.fault)
 }
 
 fn activity(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ActivityArgs) -> Result[
