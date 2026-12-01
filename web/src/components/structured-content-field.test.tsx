@@ -2,10 +2,12 @@ import { TestI18n } from '#/i18n/test-provider'
 import { FieldValidationProvider } from '#/features/editor/fields/field-validation'
 import { renderToStaticMarkup as renderMarkup } from 'react-dom/server'
 import type { ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it } from 'vitest'
 import { RepositoryGitHubLinkContext } from '#/hooks/use-repository-github-link'
-import { mediaQueryOptions } from '#/client/queries/content'
+import {
+  RepositoryContext,
+  type RepositoryData,
+} from '#/features/repository/repository-context'
 
 import {
   StructuredContentField,
@@ -13,9 +15,14 @@ import {
   sortableItemStyle,
 } from './structured-content-field'
 
-function renderToStaticMarkup(element: ReactNode, client = new QueryClient()) {
+const repository = {
+  repoId: '1',
+  branch: 'main',
+} as RepositoryData
+
+function renderToStaticMarkup(element: ReactNode) {
   return renderMarkup(
-    <QueryClientProvider client={client}>{element}</QueryClientProvider>,
+    <RepositoryContext value={repository}>{element}</RepositoryContext>,
   )
 }
 
@@ -162,7 +169,6 @@ describe('StructuredContentField', () => {
     expect(html).not.toContain('/api/media-preview/')
     expect(html).toContain('data-state="loading"')
     expect(html).not.toContain('src="github.com"')
-    expect(html).not.toContain('View assets/photo.svg on GitHub')
   })
 
   it('provides sortable file handles and reports unknown field types', () => {
@@ -207,59 +213,6 @@ describe('StructuredContentField', () => {
     )
     expect(unknown).toContain('Unknown field type')
   })
-
-  it.each(['github', 's3'])(
-    'links media only when the effective provider is GitHub (%s)',
-    (provider) => {
-      const client = new QueryClient()
-      client.setQueryData(
-        [
-          ...mediaQueryOptions({
-            owner: 'pagescms',
-            repo: 'Test',
-            branch: 'feature/media',
-            name: 'default',
-            path: 'assets',
-          }).queryKey,
-        ],
-        { media: { provider } },
-      )
-      const html = renderToStaticMarkup(
-        <TestI18n>
-          {
-            <RepositoryGitHubLinkContext.Provider value={true}>
-              <StructuredContentField
-                field={{ name: 'file', type: 'file' }}
-                value="assets/folder/image.png"
-                referenceContext={{
-                  owner: 'pagescms',
-                  repo: 'Test',
-                  branch: 'feature/media',
-                  media: [
-                    {
-                      name: 'default',
-                      label: 'Default',
-                      input: 'assets',
-                      output: '/assets',
-                      extensions: [],
-                    },
-                  ],
-                }}
-                onChange={() => undefined}
-              />
-            </RepositoryGitHubLinkContext.Provider>
-          }
-        </TestI18n>,
-        client,
-      )
-      expect(
-        html.includes(
-          'https://github.com/pagescms/Test/blob/feature%2Fmedia/assets/folder/image.png',
-        ),
-      ).toBe(provider === 'github')
-      expect(html).toContain('>folder/image.png</span>')
-    },
-  )
 })
 
 describe('field validation presentation', () => {

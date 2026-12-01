@@ -200,8 +200,6 @@ export function CollectionCell({
         <MediaThumbnail
           owner={repository.owner}
           repo={repository.repo}
-          repoId={repository.repoId}
-          repositorySource={repository.source}
           branch={repository.branch}
           className="size-8"
           name={schema.name}

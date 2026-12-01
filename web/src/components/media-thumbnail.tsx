@@ -1,11 +1,9 @@
 import { useLingui as useUiMessages } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useContext, useEffect, useRef, useState } from 'react'
-import { QueryClientContext } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
 import { bindMediaImage } from '#/features/media/media-delivery'
 import type { MediaImageState } from '#/features/media/media-delivery'
 import type { MediaVariant } from '#/lib/media-variants'
-import type { MediaDeliveryLease } from '#/server/media/provider'
 import Ban from '@hugeicons/core-free-icons/BanIcon'
 import ImageOff from '@hugeicons/core-free-icons/ImageOffIcon'
 import LoaderIcon from '@hugeicons/core-free-icons/LoaderIcon'
@@ -15,8 +13,6 @@ import { cn } from 'cn'
 export function MediaThumbnail({
   owner,
   repo,
-  repoId,
-  repositorySource,
   branch,
   name,
   path,
@@ -24,14 +20,11 @@ export function MediaThumbnail({
   revision,
   variant = 'thumbnail',
   loadingSource = false,
-  initialLease,
   onSourceError,
   className = 'size-12',
 }: {
   owner: string
   repo: string
-  repoId?: string
-  repositorySource?: string
   branch: string
   name: string
   path?: string | null
@@ -39,7 +32,6 @@ export function MediaThumbnail({
   revision?: string | null
   variant?: MediaVariant
   loadingSource?: boolean
-  initialLease?: MediaDeliveryLease
   onSourceError?: (source: string) => void
   className?: string
 }) {
@@ -48,7 +40,6 @@ export function MediaThumbnail({
   const source =
     providedSource ?? (path && /^https?:\/\//i.test(path) ? path : undefined)
   const retryRef = useRef<(() => void) | null>(null)
-  const client = useContext(QueryClientContext)
   const imageRef = useRef<HTMLImageElement>(null)
   const [state, setState] = useState<MediaImageState>({
     source: source ?? null,
@@ -70,14 +61,10 @@ export function MediaThumbnail({
         retryRef.current = null
       }
     }
-    if (!client) return
     const binding = bindMediaImage(
-      client,
       {
         owner,
         repo,
-        repoId,
-        source: repositorySource,
         branch,
         name,
         path,
@@ -86,27 +73,13 @@ export function MediaThumbnail({
       },
       image,
       setState,
-      initialLease,
     )
     retryRef.current = binding.retry
     return () => {
       binding.destroy()
       retryRef.current = null
     }
-  }, [
-    client,
-    owner,
-    repo,
-    repoId,
-    repositorySource,
-    branch,
-    name,
-    path,
-    revision,
-    variant,
-    source,
-    initialLease,
-  ])
+  }, [owner, repo, branch, name, path, revision, variant, source])
   const loading =
     Boolean(path) && !state.loaded && (!state.failed || state.loading)
   const failed = state.failed

@@ -1,9 +1,7 @@
-import { findMediaSchema } from '#/shared/configuration-content'
-import { repositoryQueryOptions } from '#/client/queries/repository'
 import { msg } from '@lingui/core/macro'
 import { translateMessage } from '#/i18n/message'
 
-import { requireRepositoryResource } from '#/features/repository/repository-route-resource'
+import { useRepositoryResource } from '#/features/repository/repository-route-resource'
 import {
   RepositoryNotFound,
   RepositoryError,
@@ -14,7 +12,6 @@ import { createFileRoute } from '@tanstack/react-router'
 
 import { MediaPage } from '#/features/media/media-page'
 import { MediaPageSkeleton } from '#/features/media/media-skeleton'
-import { mediaQueryOptions } from '#/client/queries/content'
 
 export interface MediaSearch {
   path?: string
@@ -27,36 +24,15 @@ export const Route = createFileRoute(
     path:
       typeof search.path === 'string' && search.path ? search.path : undefined,
   }),
-  loader: ({ context, params, location, preload }) => {
-    requireRepositoryResource(context.queryClient, params, 'media')
-    if (!preload) return
-    const { path } = location.search as MediaSearch
-    return context.queryClient.prefetchQuery(
-      mediaQueryOptions({
-        ...params,
-        ...context.repositoryIdentity,
-        path: typeof path === 'string' ? path : undefined,
-      }),
-    )
-  },
   pendingMs: 0,
   pendingComponent: MediaPageSkeleton,
   notFoundComponent: RepositoryNotFound,
   errorComponent: RepositoryError,
   component: MediaRoute,
   head: ({ params, match, matches }) => {
-    const { i18n, queryClient } = matches[0].context
-    const configuration = queryClient.getQueryData(
-      repositoryQueryOptions(params).queryKey,
-    )?.configuration?.object
-    const media = configuration
-      ? findMediaSchema(configuration, params.name)
-      : undefined
-    const label =
-      typeof media?.label === 'string' && media.label
-        ? media.label
-        : params.name
-    const implicit = media?.name === 'default' && !media.label
+    const { i18n } = matches[0].context
+    const label = params.name
+    const implicit = params.name === 'default'
     return match.status === 'notFound' || match._notFound
       ? pageTitle(
           translateMessage(
@@ -88,7 +64,9 @@ export const Route = createFileRoute(
 })
 
 function MediaRoute() {
-  const coordinates = useRepositoryCoordinates(Route.useParams())
+  const params = Route.useParams()
+  const coordinates = useRepositoryCoordinates(params)
+  useRepositoryResource(params.name, 'media')
   const search = Route.useSearch()
   const navigate = Route.useNavigate()
 

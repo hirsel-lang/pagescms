@@ -1,7 +1,5 @@
 import { Trans } from '@lingui/react/macro'
-import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
-import { mediaQueryOptions } from '#/client/queries/content'
 import { Button } from '#/components/ui/button'
 import {
   Dialog,
@@ -38,13 +36,6 @@ export function MediaMoveDialog({
 }) {
   const source = mediaParent(entry.path)
   const [path, setPath] = useState<string | null>(source)
-  const query = useQuery({
-    ...mediaQueryOptions({
-      ...coordinates,
-      path: path === rootPath || path === null ? undefined : path,
-    }),
-    enabled: path !== null,
-  })
   const filename = entry.name
 
   return (
@@ -77,13 +68,7 @@ export function MediaMoveDialog({
             <Trans>Cancel</Trans>
           </Button>
           <Button
-            disabled={
-              moving ||
-              path === null ||
-              path === source ||
-              !query.isSuccess ||
-              !query.data.media.capabilities.move
-            }
+            disabled={moving || path === null || path === source}
             aria-busy={moving}
             onClick={() => path !== null && onMove(path)}
           >

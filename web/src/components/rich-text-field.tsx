@@ -1,8 +1,6 @@
 import { useUploadConflictDialog } from '#/features/media/upload-conflict-dialog'
 import { useLingui as useUiMessages } from '@lingui/react/macro'
 import { bindMediaImage } from '#/features/media/media-delivery'
-import { useQueryClient } from '@tanstack/react-query'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { Textarea } from '#/components/ui/textarea'
@@ -16,7 +14,7 @@ import { MediaPickerDialog } from '#/features/media/media-picker-dialog'
 import {
   MEDIA_UPLOAD_LIMIT,
   MediaUploadError,
-  uploadMediaFiles,
+  useMediaUpload,
 } from '#/features/media/media-upload'
 import { mediaAssetUrl } from '#/lib/media-assets'
 import { parseUploadRename } from '#/lib/media-upload-name'
@@ -106,7 +104,6 @@ export default function RichTextField({
   const { t: _t } = useUiMessages()
 
   const conflict = useUploadConflictDialog()
-  const queryClient = useQueryClient()
   const mounted = useRef(false)
   const options = fieldOptions(field)
   const preserve = useMemo(() => {
@@ -129,6 +126,7 @@ export default function RichTextField({
   const format = options.format === 'html' ? 'html' : 'markdown'
   const source = typeof value === 'string' ? value : ''
   const media = resolveFieldMedia(field, referenceContext?.media ?? [])
+  const uploadMedia = useMediaUpload(media?.name ?? '')
   const mediaContext =
     media && referenceContext
       ? { ...referenceContext, name: media.name }
@@ -170,27 +168,12 @@ export default function RichTextField({
     { editor, settle },
   ) => {
     if (!mediaContext || !pickerExtensions?.length) return
-    const account = queryClient.getQueryData(
-      authenticationQueryOptions().queryKey,
-    )?.user?.id
-    if (!account) return
-    const isActive = () =>
-      mounted.current &&
-      !editor.isDestroyed &&
-      queryClient.getQueryData(authenticationQueryOptions().queryKey)?.user
-        ?.id === account
+    const isActive = () => mounted.current && !editor.isDestroyed
     try {
-      await uploadMediaFiles({
+      await uploadMedia({
         resolveConflict: conflict.resolveConflict,
-        queryClient,
         isActive,
         rename: parseUploadRename(options.rename),
-        coordinates: {
-          owner: mediaContext.owner,
-          repo: mediaContext.repo,
-          branch: mediaContext.branch,
-          name: mediaContext.name,
-        },
         extensions: pickerExtensions,
         files,
         path: pickerPath,
@@ -248,7 +231,6 @@ export default function RichTextField({
               }
               image.classList.add('invisible')
               return bindMediaImage(
-                queryClient,
                 { ...mediaContext, path, variant: 'preview' },
                 image,
                 ({ loaded, failed, loading }) => {

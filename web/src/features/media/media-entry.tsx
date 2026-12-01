@@ -32,7 +32,6 @@ import type { MediaEntry, MediaView } from './media-model'
 export interface MediaEntryProps {
   coordinates: MediaCoordinates
   entry: MediaEntry
-  provider?: string
   /** Pending operation label; pending entries cannot be opened, selected or changed. */
   pending?: string
   selected: boolean
@@ -94,10 +93,8 @@ function EntryPreview({
     return (
       <MediaThumbnail
         {...coordinates}
-        repositorySource={coordinates.source}
         className={className}
         revision={entry.sha}
-        initialLease={entry.delivery}
         variant={variant === 'grid' ? 'card' : 'thumbnail'}
         path={entry.path}
         source={source}
@@ -125,7 +122,6 @@ function EntryPreview({
 
 function EntryActions({
   coordinates,
-  provider,
   entry,
   canDelete,
   canMove,
@@ -136,7 +132,6 @@ function EntryActions({
 }: Pick<
   MediaEntryProps,
   | 'coordinates'
-  | 'provider'
   | 'entry'
   | 'canDelete'
   | 'canRename'
@@ -147,7 +142,7 @@ function EntryActions({
 >) {
   const { t: _t } = useUiMessages()
 
-  const canViewGitHub = useRepositoryGitHubLink() && provider === 'github'
+  const canViewGitHub = useRepositoryGitHubLink()
   if (entry.type !== 'file') return null
   return (
     <DropdownMenu modal={false}>
@@ -209,7 +204,6 @@ function EntryActions({
 
 export const MediaGridEntry = memo(function MediaGridEntry({
   coordinates,
-  provider,
   entry,
   pending,
   selected,
@@ -303,7 +297,6 @@ export const MediaGridEntry = memo(function MediaGridEntry({
               </button>
               {!pending ? (
                 <EntryActions
-                  provider={provider}
                   canDelete={canDelete}
                   canMove={canMove}
                   onMove={onMove}
@@ -333,7 +326,6 @@ export const MediaGridEntry = memo(function MediaGridEntry({
 
 export const MediaTableRow = memo(function MediaTableRow({
   coordinates,
-  provider,
   entry,
   pending,
   selected,
@@ -399,7 +391,6 @@ export const MediaTableRow = memo(function MediaTableRow({
         <div className="flex justify-end">
           {!pending ? (
             <EntryActions
-              provider={provider}
               canDelete={canDelete}
               canMove={canMove}
               onMove={onMove}

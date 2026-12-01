@@ -1,8 +1,38 @@
 import { isGitPathWithin } from '#/shared/git-path'
-import type { readMediaDirectory as getMedia } from '#/server/services/media'
+import type { UploadRename } from '#/lib/media-upload-name'
+import type { schemaActions } from '#/lib/actions'
 
-export type MediaDirectoryData = Awaited<ReturnType<typeof getMedia>>
-export type MediaEntry = MediaDirectoryData['entries'][number]
+/** One row of a media folder; a row of a pending upload or folder has no `sha`. */
+export interface MediaEntry {
+  id: string
+  type: 'dir' | 'file'
+  name: string
+  path: string
+  sha: string | null
+  size: number | null
+  contentType: string | null
+}
+
+/** A media root as `.pages.yml` describes it, at the folder shown. */
+export interface MediaLibrary {
+  name: string
+  label: string
+  /** No label is configured and the root is `default`: the page says "Media". */
+  defaultLabel: boolean
+  path: string
+  rootPath: string
+  output: string | null
+  extensions: string[]
+  rename?: UploadRename
+  actions: ReturnType<typeof schemaActions>
+}
+
+/** One page of a media folder (docs/DESIGN.md §5.4): `total` counts every row of the folder. */
+export interface MediaDirectoryData {
+  media: MediaLibrary
+  entries: MediaEntry[]
+  total: number
+}
 export type MediaSort = 'name-asc' | 'name-desc' | 'size-asc' | 'size-desc'
 export type MediaView = 'grid' | 'list'
 

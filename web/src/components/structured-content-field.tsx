@@ -18,8 +18,6 @@ import {
   relativeLocaleFieldPath,
 } from '#/features/editor/field-locale-values'
 import { Spinner } from '#/components/ui/spinner'
-import { useQueryClient } from '@tanstack/react-query'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import {
   createContext,
   lazy,
@@ -104,10 +102,7 @@ import {
   TooltipTrigger,
 } from '#/components/ui/tooltip'
 import { MediaPickerDialog } from '#/features/media/media-picker-dialog'
-import {
-  MediaUploadError,
-  uploadMediaFiles,
-} from '#/features/media/media-upload'
+import { MediaUploadError, useMediaUpload } from '#/features/media/media-upload'
 import { useFieldIssues } from '#/features/editor/fields/field-validation'
 import {
   multipleFieldLimits,
@@ -1293,8 +1288,6 @@ function ImageFieldThumbnail({
         <MediaThumbnail
           owner={context.owner}
           repo={context.repo}
-          repoId={context.repoId}
-          repositorySource={context.source}
           branch={context.branch}
           className="size-28 rounded-lg"
           name={mediaName}
@@ -1395,7 +1388,6 @@ function MediaFieldControl({
   const { t: _t } = useUiMessages()
 
   const conflict = useUploadConflictDialog()
-  const queryClient = useQueryClient()
   const mounted = useRef(false)
   useEffect(() => {
     mounted.current = true
@@ -1417,6 +1409,7 @@ function MediaFieldControl({
   const [open, setOpen] = useState(false)
   const [uploading, setUploading] = useState(false)
   const uploadLock = useRef(false)
+  const uploadMedia = useMediaUpload(media?.name ?? '')
   const dndId = useId()
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -1457,26 +1450,13 @@ function MediaFieldControl({
 
   async function upload(files: FileList | null) {
     if (disabled || uploadLock.current || !files?.length) return
-    const account = queryClient.getQueryData(
-      authenticationQueryOptions().queryKey,
-    )?.user?.id
-    if (!account) return
-    const isActive = () =>
-      queryClient.getQueryData(authenticationQueryOptions().queryKey)?.user
-        ?.id === account
+    const isActive = () => mounted.current
     uploadLock.current = true
     setUploading(true)
     try {
-      const uploaded = await uploadMediaFiles({
+      const uploaded = await uploadMedia({
         resolveConflict: conflict.resolveConflict,
-        queryClient,
         isActive,
-        coordinates: {
-          owner: context.owner,
-          repo: context.repo,
-          branch: context.branch,
-          name: mediaName,
-        },
         extensions: allowedExtensions,
         files,
         rename: parseUploadRename(settings.rename),

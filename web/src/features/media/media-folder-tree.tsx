@@ -1,19 +1,43 @@
-import { useQueries } from '@tanstack/react-query'
 import { useLingui } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import ChevronRight from '@hugeicons/core-free-icons/ChevronRightIcon'
 import Check from '@hugeicons/core-free-icons/CheckIcon'
 import Folder from '@hugeicons/core-free-icons/Folder02Icon'
-import { Fragment, useId, useRef, useState } from 'react'
-import { mediaQueryOptions } from '#/client/queries/content'
+import { Fragment, useEffect, useId, useRef, useState } from 'react'
+import { useMediaDirectory } from './media-data'
 import { LoadError } from '#/components/operation-error'
 import { Spinner } from '#/components/ui/spinner'
 import { getGitParentPath, isGitPathWithin } from '#/shared/git-path'
 import { mediaEntries } from './media-model'
+import { refusalMessage } from '#/place'
 import type { MediaCoordinates } from './media-browser'
+import type { MediaEntry } from './media-model'
 import type { KeyboardEvent } from 'react'
 
 type FolderRow = { path: string; label: string; level: number }
+type FolderContents = { entries?: MediaEntry[]; error?: Error }
+
+/** Reads the first page of `path`'s folders (folders come first) for the tree. */
+function FolderLoad({
+  name,
+  path,
+  folder,
+  onChange,
+}: {
+  name: string
+  path: string
+  folder: string
+  onChange: (path: string, contents: FolderContents) => void
+}) {
+  const { view, data } = useMediaDirectory(name, folder, 0)
+  const refusal = view.status === 'refused' ? view.refusal : undefined
+  useEffect(() => {
+    if (data) onChange(path, { entries: data.entries })
+    else if (refusal)
+      onChange(path, { error: new Error(refusalMessage(refusal)) })
+  }, [data, refusal, path, onChange])
+  return null
+}
 
 export function MediaFolderTree({
   coordinates,
@@ -43,20 +67,17 @@ export function MediaFolderTree({
   })
   const paths = [...expanded]
   if (selected !== null && !expanded.has(selected)) paths.push(selected)
-  const queries = useQueries({
-    queries: paths.map((path) =>
-      mediaQueryOptions({
-        ...coordinates,
-        path: path === rootPath ? undefined : path,
-      }),
-    ),
-  })
-  const contents = new Map(paths.map((path, i) => [path, queries[i]]))
+  const [contents, setContents] = useState(
+    () => new Map<string, FolderContents>(),
+  )
+  const loaded = useRef((path: string, value: FolderContents) =>
+    setContents((current) => new Map(current).set(path, value)),
+  ).current
   const rows: FolderRow[] = []
   function visit(row: FolderRow) {
     rows.push(row)
     if (!expanded.has(row.path)) return
-    const entries = contents.get(row.path)?.data?.entries ?? []
+    const entries = contents.get(row.path)?.entries ?? []
     for (const folder of mediaEntries(
       entries.filter((entry) => entry.type === 'dir'),
       {},
@@ -84,11 +105,8 @@ export function MediaFolderTree({
     setExpanded(next)
   }
   function expandable(path: string) {
-    const query = contents.get(path)
-    return (
-      !query?.isSuccess ||
-      query.data.entries.some((entry) => entry.type === 'dir')
-    )
+    const entries = contents.get(path)?.entries
+    return !entries || entries.some((entry) => entry.type === 'dir')
   }
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     if (event.target !== tree.current) return
@@ -137,8 +155,19 @@ export function MediaFolderTree({
       className="group/tree max-h-[45dvh] overflow-y-auto rounded-md border p-1 outline-none"
       onKeyDown={navigate}
     >
+      {paths.map((path) => (
+        <FolderLoad
+          key={path}
+          name={coordinates.name}
+          path={path}
+          folder={path === rootPath ? '' : path}
+          onChange={loaded}
+        />
+      ))}
       {rows.map((row, i) => {
         const query = contents.get(row.path)
+        const fetching =
+          !query && (expanded.has(row.path) || selected === row.path)
         const open = expanded.has(row.path)
         const branch = expandable(row.path)
         return (
@@ -187,7 +216,7 @@ export function MediaFolderTree({
                 className="size-4 shrink-0"
               />
               <span className="truncate">{row.label}</span>
-              {query?.isFetching ? (
+              {fetching ? (
                 <Spinner aria-hidden="true" className="ml-auto" />
               ) : (
                 selected === row.path && (
@@ -199,13 +228,11 @@ export function MediaFolderTree({
                 )
               )}
             </div>
-            {query?.isError && (
+            {query?.error && (
               <LoadError
                 inline
                 error={query.error}
                 message={t({ message: 'Could not load media.' })}
-                onRetry={() => void query.refetch()}
-                retrying={query.isFetching}
               />
             )}
           </Fragment>

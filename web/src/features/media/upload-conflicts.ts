@@ -1,4 +1,3 @@
-import { ApiAccountChangedError } from '#/client/api'
 import { mediaUploadFilename } from '#/lib/media-upload-name'
 import { MediaUploadConflict } from '#/shared/media-error'
 import type { UploadRename } from '#/lib/media-upload-name'
@@ -159,7 +158,6 @@ export async function uploadInOrder<
       if ((await uploadFile(file, index)) === 'stop') return
     } catch (error) {
       options.checkActive()
-      if (error instanceof ApiAccountChangedError) throw error
       options.failed(file, index, error)
     }
   }
