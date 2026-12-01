@@ -6,6 +6,9 @@ set -euo pipefail
 hirsel=${HIRSEL:-hirsel}
 cd "$(dirname "$0")/.."
 members=$(sed -n '/members:/,/]/p' hirsel.hcfg | grep -o '"[^"]*"' | tr -d '"')
+echo "== fmt --check"
+# The e2e/dev Places are not workspace members but are formatted the same way.
+"$hirsel" fmt --check $members e2e/dev/repo e2e/dev/directory
 for m in $members; do
     echo "== check $m"
     "$hirsel" check "$m" --locked
