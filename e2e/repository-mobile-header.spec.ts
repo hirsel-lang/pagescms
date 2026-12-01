@@ -1,3 +1,4 @@
+import { placeWire, REPO_WIRE } from './place-wire'
 import { expect, test } from './test'
 import type { Locator } from '@playwright/test'
 
@@ -247,6 +248,7 @@ test('mobile workflow menu keeps confirmations, inputs and focus restoration', a
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  const wire = await placeWire(page, REPO_WIRE)
   await page.goto('/github/pagescms/fixture/main/file/groups')
   await page.waitForLoadState('networkidle')
   const run = page
@@ -278,25 +280,14 @@ test('mobile workflow menu keeps confirmations, inputs and focus restoration', a
   ).toBeVisible()
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
   await expect(run).toBeFocused()
-  let release!: () => void
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  let held = false
-  await page.route('**/api/action-runs', async (route) => {
-    if (route.request().method() === 'POST' && !held) {
-      held = true
-      await gate
-    }
-    await route.continue()
-  })
+  const held = wire.intercept()
   await run.click()
   await page
     .getByRole('menuitem', { name: 'Run immediately', exact: true })
     .click()
   await expect(run).toHaveAttribute('aria-busy', 'true')
   await expect(run).toBeDisabled()
-  release()
+  held.forward()
   await expect(run).toHaveAttribute('aria-busy', 'false')
   await expect(run).toBeEnabled()
 })
