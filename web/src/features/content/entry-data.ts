@@ -294,18 +294,19 @@ export function serializeEntry(
   )
 }
 
-/** How the editor's value of `entry` is stored as a draft: the file text a save commits. */
-export function entryCodec(
+/** How a raw editor's text is stored as a draft: as it is. */
+export const rawEntryCodec = {
+  schema: 'raw',
+  encode: (value: string) => value,
+  decode: (text: string) => text,
+}
+
+/** How a structured editor's value of `entry` is stored as a draft: the file text a save commits. */
+export function structuredEntryCodec(
   configuration: Record<string, unknown>,
   schema: ContentSchema,
-  entry: EntryData,
+  entry: StructuredEntryData,
 ) {
-  if (entry.mode === 'raw')
-    return {
-      schema: 'raw',
-      encode: (value: string) => value,
-      decode: (text: string) => text,
-    }
   const original = entry.sha === null ? undefined : entry.source
   return {
     schema: JSON.stringify([

@@ -28,14 +28,6 @@ import {
   useFieldValidation,
 } from '#/features/editor/fields/field-validation'
 import { useEntryActions } from '#/features/content/use-entry-actions'
-import type { DraftSession } from '#/features/drafts/draft-session'
-import {
-  confirmContentWrite,
-  confirmEntry,
-  refreshContent,
-  useContentActivity,
-  useContentMutation,
-} from '#/features/content/content-mutations'
 import { useCommitMessage } from '#/features/editor/commit-message-dialog'
 import { useContentDraft } from '#/features/drafts/use-content-draft'
 import { useDraftMerge } from '#/features/drafts/use-draft-merge'
@@ -52,7 +44,6 @@ import { useDuplicateEntry } from '#/features/drafts/use-duplicate-entry'
 import { FileEditorMenu } from '#/components/file-editor-menu'
 import { lazy, Suspense, useRef, useState, useMemo, useEffect } from 'react'
 import { useRouter } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
 
 import { StructuredContentField } from '#/components/structured-content-field'
 import { isContentField } from '#/lib/content-field'
@@ -95,13 +86,19 @@ import {
 } from '#/features/editor/entry-title'
 import { useUnsavedWarning } from '#/hooks/use-unsaved-warning'
 import { useRepositoryGitHubLink } from '#/hooks/use-repository-github-link'
-import { readEntry } from '#/client/api/entries'
-import { updateRawEntry, updateStructuredEntry } from '#/client/api/entry-write'
+import {
+  rawEntryCodec,
+  structuredEntryCodec,
+  type EntryData,
+  type StructuredEntryData,
+} from '#/features/content/entry-data'
+import { useDuplicateSource } from '#/features/content/use-entry-reader'
+import { useRepository } from '#/features/repository/repository-context'
+import type { ContentSchema } from '#/shared/configuration-content'
+import { notifyError } from '#/lib/notifications'
+import type { DraftView, EntryId, Frozen, Option, PendingOp } from '#/place'
 
 const CodeEditor = lazy(loadCodeEditor)
-
-type LoadedEntryData = Awaited<ReturnType<typeof readEntry>>
-type EntryData = LoadedEntryData
 
 export interface ContentEntryCoordinates {
   repoId?: string
@@ -113,14 +110,26 @@ export interface ContentEntryCoordinates {
   path: string
 }
 
+/** What the editor stores and saves through: the Repo's draft of `entryId` and its view. */
+export interface EntryStore {
+  schema: ContentSchema
+  entryId: EntryId
+  /** The view's `draft`; `undefined` while the view is pending. */
+  draft: Frozen<Option<DraftView>> | undefined
+  /** The newest outbox op on the path while it is not done. */
+  pending: Frozen<PendingOp> | undefined
+}
+
 export function ContentEntryEditor({
   initial: original,
+  store,
   locale,
   coordinates,
   afterDeleteHref,
   renameBaseHref,
 }: {
   initial: EntryData
+  store: EntryStore
   locale?: string
   coordinates: ContentEntryCoordinates
   afterDeleteHref: string
@@ -146,6 +155,7 @@ export function ContentEntryEditor({
       afterDeleteHref={afterDeleteHref}
       coordinates={coordinates}
       initial={initial}
+      store={store}
       renameBaseHref={renameBaseHref}
     />
   ) : (
@@ -154,15 +164,13 @@ export function ContentEntryEditor({
       afterDeleteHref={afterDeleteHref}
       coordinates={coordinates}
       initial={initial}
+      store={store}
       renameBaseHref={renameBaseHref}
     />
   )
 }
 
-type EntryDraftHandle = Pick<
-  DraftSession<unknown>,
-  'flush' | 'retain' | 'detach' | 'localError'
->
+type EntryDraftHandle = { flush(): Promise<void> }
 function useEntryDeletion(
   coordinates: ContentEntryCoordinates,
   sha: string | null,
@@ -170,17 +178,19 @@ function useEntryDeletion(
   draft?: EntryDraftHandle,
 ) {
   const actions = useEntryActions()
-  const activity = useContentActivity(coordinates)
+  const [deleting, setDeleting] = useState(false)
   return {
-    deleting: activity.pending && activity.kind === 'delete',
-    error: activity.error,
+    deleting,
     async remove() {
-      if (!sha || activity.pending) return false
+      if (!sha || deleting) return false
+      setDeleting(true)
       try {
         await actions.remove(coordinates, sha, href, draft)
         return true
       } catch {
         return false
+      } finally {
+        setDeleting(false)
       }
     },
   }
@@ -192,20 +202,20 @@ function useEntryRename(
   draft?: EntryDraftHandle,
 ) {
   const actions = useEntryActions()
-  const activity = useContentActivity(coordinates)
+  const [renaming, setRenaming] = useState(false)
   return {
     dialog: actions.confirmationDialog,
-    renaming: activity.pending && activity.kind === 'rename',
-    error: activity.error,
+    renaming,
     async rename(filename: string) {
       if (
         !hrefBase ||
         !sha ||
-        activity.pending ||
+        renaming ||
         !filename.trim() ||
         filename.trim() === coordinates.path.split('/').at(-1)
       )
         return false
+      setRenaming(true)
       try {
         const result = await actions.changeName(
           coordinates,
@@ -217,19 +227,31 @@ function useEntryRename(
         return result !== null
       } catch {
         return false
+      } finally {
+        setRenaming(false)
       }
     },
   }
 }
 
+/** The save failure the outbox reports for this path, as an error the fields can show. */
+function usePendingFailure(pending: Frozen<PendingOp> | undefined) {
+  const message = pending?.tag === 'Failed' ? pending.values[1] : undefined
+  return useMemo(
+    () => (message === undefined ? null : new Error(message)),
+    [message],
+  )
+}
+
 function RawEntryEditor({
   initial,
+  store,
   coordinates,
   afterDeleteHref,
   renameBaseHref,
 }: {
   initial: EntryData
-  localeControl?: React.ReactNode
+  store: EntryStore
   coordinates: ContentEntryCoordinates
   afterDeleteHref: string
   renameBaseHref?: string
@@ -238,24 +260,28 @@ function RawEntryEditor({
 
   const { t: _t } = useUiMessages()
 
-  const queryClient = useQueryClient()
   const commitMessage = useCommitMessage(initial.allowCustomMessage)
   const [messagePending, setMessagePending] = useState(false)
   const requestLock = useRef(false)
-  const mutation =
-    useContentMutation<Awaited<ReturnType<typeof updateRawEntry>>>()
-  const activity = useContentActivity(coordinates)
-  const saving =
-    messagePending || (activity.pending && activity.kind === 'save')
+  const message = useRef<string | undefined>(undefined)
   const draft = useContentDraft({
-    target: coordinates,
+    branch: coordinates.branch,
+    entryId: store.entryId,
+    view: store.draft,
+    codec: rawEntryCodec,
     title: initial.label,
-    schema: { mode: initial.mode },
     initialValue: initial.source,
     initialSha: initial.sha,
   })
+  const saving = messagePending || draft.phase === 'saving'
   const { value: source, baseline: savedSource, baseSha: sha, dirty } = draft
-  const merge = useDraftMerge(draft.session, remainingT({ message: 'Content' }))
+  const merge = useDraftMerge(
+    draft.session,
+    remainingT({ message: 'Content' }),
+    undefined,
+    undefined,
+    () => message.current,
+  )
   const setSource = draft.setValue
   const deletion = useEntryDeletion(
     coordinates,
@@ -266,76 +292,19 @@ function RawEntryEditor({
   const rename = useEntryRename(coordinates, sha, renameBaseHref, draft.session)
   useUnsavedWarning(dirty || saving)
 
-  async function persist(message?: string, handled = false) {
-    const session = draft.session
-    if (!session)
-      throw new Error('Your draft is not ready. Reload and try again.')
-    const { value: submitted, baseSha } = session.getSnapshot()
-    await mutation.run({
-      id: session.key,
-      coordinates,
-      kind: 'save',
-      handledError: (failure) => draft.reportSaveError(failure) || handled,
-      title: initial.label,
-      expectedAccount: session.summary.account,
-      retain: () => session.retain(),
-      prepare: () => session.beginSave(submitted),
-      run: () =>
-        updateRawEntry({
-          ...coordinates,
-          repoId: session.summary.target.repoId,
-          source: submitted,
-          sha: baseSha,
-          message,
-        }),
-      confirmed: async (result, isActiveAccount) => {
-        if (isActiveAccount())
-          confirmContentWrite(queryClient, coordinates, result)
-        await session.acknowledge(
-          submitted,
-          result.entry?.source ?? submitted,
-          result.sha,
-        )
-        if (isActiveAccount()) refreshContent(queryClient, coordinates)
-      },
-    })
-  }
-
   async function save() {
-    if (
-      initial.editable === false ||
-      requestLock.current ||
-      activity.pending ||
-      !draft.session
-    )
-      return
+    if (requestLock.current || saving || !draft.session) return
     requestLock.current = true
     setMessagePending(true)
     merge.clearError()
-    let message: string | undefined
     try {
       const requested = await commitMessage.request()
       if (requested === null) return
-      message = requested
-      await persist(message)
+      message.current = requested || undefined
+      await draft.save(message.current)
     } catch (cause) {
-      await merge.handle(
-        cause,
-        async () => {
-          const latest = await readEntry(coordinates)
-          if (latest.mode !== initial.mode)
-            throw new Error(
-              'The content configuration changed. Reload before reviewing your draft.',
-            )
-          return {
-            value: latest.source,
-            sha: latest.sha,
-            onApplied: () => confirmEntry(queryClient, coordinates, latest),
-          }
-        },
-        () => persist(message, true),
-      )
-      /* Mutation and draft state retain the failure across navigation. */
+      if (!draft.reportSaveError(cause))
+        notifyError(cause, _t({ message: 'Could not save changes.' }))
     } finally {
       requestLock.current = false
       setMessagePending(false)
@@ -359,13 +328,9 @@ function RawEntryEditor({
                 draftDirty={dirty}
                 saved={Boolean(sha)}
                 flush={draft.flush}
-                onCopy={
-                  initial.editable === false
-                    ? undefined
-                    : (value) => {
-                        if (typeof value === 'string') setSource(value)
-                      }
-                }
+                onCopy={(value) => {
+                  if (typeof value === 'string') setSource(value)
+                }}
               />
             ) : undefined
           }
@@ -405,9 +370,7 @@ function RawEntryEditor({
       {draft.ready ? (
         <Suspense fallback={<EditorSkeleton />}>
           <CodeEditor
-            disabled={
-              initial.editable === false || deletion.deleting || rename.renaming
-            }
+            disabled={deletion.deleting || rename.renaming}
             label={_t({ message: 'Entry source' })}
             format={coordinates.path.split('.').pop() ?? 'markdown'}
             value={source}
@@ -434,11 +397,13 @@ function RawEntryEditor({
 
 function StructuredEntryEditor({
   initial,
+  store,
   coordinates,
   afterDeleteHref,
   renameBaseHref,
 }: {
-  initial: Exclude<EntryData, { mode: 'raw' }>
+  initial: StructuredEntryData
+  store: EntryStore
   coordinates: ContentEntryCoordinates
   afterDeleteHref: string
   renameBaseHref?: string
@@ -448,25 +413,23 @@ function StructuredEntryEditor({
   const { t: _t } = useUiMessages()
 
   const router = useRouter()
-  const queryClient = useQueryClient()
+  const { configuration } = useRepository()
   const commitMessage = useCommitMessage(initial.allowCustomMessage)
   const [messagePending, setMessagePending] = useState(false)
   const requestLock = useRef(false)
-  const mutation =
-    useContentMutation<Awaited<ReturnType<typeof updateStructuredEntry>>>()
-  const activity = useContentActivity(coordinates)
-  const saving =
-    messagePending || (activity.pending && activity.kind === 'save')
-  const error = activity.error
+  const message = useRef<string | undefined>(undefined)
+  const [saveError, setSaveError] = useState<unknown>(null)
+  const failure = usePendingFailure(store.pending)
+  const error = saveError ?? failure
+  const codec = useMemo(
+    () => structuredEntryCodec(configuration ?? {}, store.schema, initial),
+    [configuration, store.schema, initial],
+  )
   const draft = useContentDraft({
-    target: coordinates,
-    schema: initial.i18n
-      ? {
-          fields: initial.fields,
-          i18n: initial.i18n,
-          localized: initial.localized,
-        }
-      : initial.fields,
+    branch: coordinates.branch,
+    entryId: store.entryId,
+    view: store.draft,
+    codec,
     initialValue: initial.content,
     initialSha: initial.sha,
     title: (value) =>
@@ -484,6 +447,7 @@ function StructuredEntryEditor({
         label: initial.label,
       }),
   })
+  const saving = messagePending || draft.phase === 'saving'
   const { value: content, baseline: savedContent, baseSha: sha, dirty } = draft
   const [locale, setLocale] = useState(
     initial.locale ?? initial.i18n?.default ?? '',
@@ -495,12 +459,7 @@ function StructuredEntryEditor({
     i18n: initial.i18n,
     fields: initial.fields,
     localized: initial.localized,
-    list:
-      initial.mode === 'structured-list'
-        ? initial.list
-        : 'list' in initial
-          ? initial.list
-          : undefined,
+    list: initial.list,
   }
   const pendingLocales = useMemo(
     () =>
@@ -533,6 +492,7 @@ function StructuredEntryEditor({
       ? localizedEditorFields({ ...localizationSchema, i18n: initial.i18n })
       : initial.fields,
     { ...coordinates, media: initial.media },
+    () => message.current,
   )
   const setContent = draft.setValue
   const fields = useMemo(
@@ -545,8 +505,6 @@ function StructuredEntryEditor({
   const referenceContext = useMemo(
     () => ({ ...coordinates, media: initial.media, locale }),
     [
-      coordinates.repoId,
-      coordinates.source,
       coordinates.owner,
       coordinates.repo,
       coordinates.branch,
@@ -592,61 +550,8 @@ function StructuredEntryEditor({
   const rename = useEntryRename(coordinates, sha, renameBaseHref, draft.session)
   useUnsavedWarning(dirty || saving)
 
-  async function persist(message?: string, handled = false) {
-    const session = draft.session
-    if (!session)
-      throw new Error('Your draft is not ready. Reload and try again.')
-    const { value: submitted, baseSha } = session.getSnapshot()
-    validation.assert(submitted)
-    await mutation.run({
-      id: session.key,
-      coordinates,
-      kind: 'save',
-      handledError: (failure) => draft.reportSaveError(failure) || handled,
-      title: getEntryTitle({
-        content: submitted,
-        schema: localizationSchema,
-        locale,
-        filename: initial.filename,
-        primaryField: initial.primaryField,
-        schemaType: initial.schemaType,
-        label: initial.label,
-      }),
-      fields: submitted,
-      expectedAccount: session.summary.account,
-      retain: () => session.retain(),
-      prepare: () => session.beginSave(submitted),
-      run: () =>
-        updateStructuredEntry({
-          ...coordinates,
-          repoId: session.summary.target.repoId,
-          content: submitted,
-          sha: baseSha,
-          message,
-        }),
-      confirmed: async (result, isActiveAccount) => {
-        if (isActiveAccount())
-          confirmContentWrite(queryClient, coordinates, result)
-        await session.acknowledge(
-          submitted,
-          result.entry && result.entry.mode !== 'raw'
-            ? result.entry.content
-            : submitted,
-          result.sha,
-        )
-        if (isActiveAccount()) refreshContent(queryClient, coordinates)
-      },
-    })
-  }
-
   async function save() {
-    if (
-      initial.editable === false ||
-      requestLock.current ||
-      activity.pending ||
-      !draft.session
-    )
-      return
+    if (requestLock.current || saving || !draft.session) return
     if (!validation.validate(draft.session.getSnapshot().value)) {
       const code = issueLocale(
         localizationSchema,
@@ -658,37 +563,19 @@ function StructuredEntryEditor({
     }
     requestLock.current = true
     setMessagePending(true)
+    setSaveError(null)
     merge.clearError()
-    let message: string | undefined
     try {
       const requested = await commitMessage.request()
       if (requested === null) return
-      message = requested
-      await persist(message)
+      message.current = requested || undefined
+      validation.assert(draft.session.getSnapshot().value)
+      await draft.save(message.current)
     } catch (cause) {
       if (validation.accept(cause)) return
-      await merge.handle(
-        cause,
-        async () => {
-          const latest = await readEntry(coordinates)
-          if (
-            latest.mode === 'raw' ||
-            latest.mode !== initial.mode ||
-            JSON.stringify([latest.fields, latest.i18n, latest.localized]) !==
-              JSON.stringify([initial.fields, initial.i18n, initial.localized])
-          )
-            throw new Error(
-              'The content configuration changed. Reload before reviewing your draft.',
-            )
-          return {
-            value: latest.content,
-            sha: latest.sha,
-            onApplied: () => confirmEntry(queryClient, coordinates, latest),
-          }
-        },
-        () => persist(message, true),
-      )
-      /* Mutation and draft state retain the failure across navigation. */
+      setSaveError(cause)
+      if (!draft.reportSaveError(cause))
+        notifyError(cause, _t({ message: 'Could not save changes.' }))
     } finally {
       requestLock.current = false
       setMessagePending(false)
@@ -707,7 +594,6 @@ function StructuredEntryEditor({
     locale,
     locales: initial.i18n?.locales ?? [],
     available: availableLocales,
-    account: draft.session?.summary.account,
     ready: draft.ready,
     onSelect: (code: string) => {
       setLocale(code)
@@ -798,13 +684,9 @@ function StructuredEntryEditor({
                 draftDirty={dirty}
                 saved={Boolean(sha)}
                 flush={draft.flush}
-                onCopy={
-                  initial.editable === false
-                    ? undefined
-                    : (value) => {
-                        if (typeof value !== 'string') setContent(value)
-                      }
-                }
+                onCopy={(value) => {
+                  if (typeof value !== 'string') setContent(value)
+                }}
               />
             ) : undefined
           }
@@ -868,11 +750,7 @@ function StructuredEntryEditor({
                     localized: true,
                     ...('list' in initial ? { list: initial.list } : {}),
                   }}
-                  inheritedReadonly={
-                    initial.editable === false ||
-                    deletion.deleting ||
-                    rename.renaming
-                  }
+                  inheritedReadonly={deletion.deleting || rename.renaming}
                   referenceContext={{
                     ...coordinates,
                     media: initial.media,
@@ -892,11 +770,7 @@ function StructuredEntryEditor({
                     fields,
                     list: initial.list ?? true,
                   }}
-                  inheritedReadonly={
-                    initial.editable === false ||
-                    deletion.deleting ||
-                    rename.renaming
-                  }
+                  inheritedReadonly={deletion.deleting || rename.renaming}
                   referenceContext={{
                     ...coordinates,
                     media: initial.media,
@@ -914,11 +788,7 @@ function StructuredEntryEditor({
                     <StructuredContentField
                       field={field}
                       key={name}
-                      inheritedReadonly={
-                        initial.editable === false ||
-                        deletion.deleting ||
-                        rename.renaming
-                      }
+                      inheritedReadonly={deletion.deleting || rename.renaming}
                       referenceContext={referenceContext}
                       value={Array.isArray(content) ? undefined : content[name]}
                       onChange={fieldHandlers.get(name)!}
@@ -980,8 +850,10 @@ function EditorHeader({
 }) {
   const { t: _t } = useUiMessages()
 
+  const duplicateSource = useDuplicateSource(coordinates.name)
   const duplicateEntry = useDuplicateEntry(
     coordinates,
+    duplicateSource,
     activeLocale ?? initial.locale ?? undefined,
   )
   const currentFilename = coordinates.path.split('/').at(-1) ?? ''
@@ -1060,14 +932,12 @@ function EditorHeader({
             }}
             renderMenu={({ items, triggerRef, onCloseAutoFocus, busy }) => (
               <div className="flex items-center gap-1 md:gap-2">
-                {initial.editable !== false ? (
-                  <DraftSaveButton
-                    draft={draft}
-                    busy={saving}
-                    disabled={deleting || renaming}
-                    onSave={onSave}
-                  />
-                ) : null}
+                <DraftSaveButton
+                  draft={draft}
+                  busy={saving}
+                  disabled={deleting || renaming}
+                  onSave={onSave}
+                />
                 <ButtonGroup
                   aria-label={_t({ message: 'History and entry actions' })}
                   className="empty:hidden"
@@ -1232,10 +1102,5 @@ function EntryHistoryButton({
 }: {
   coordinates: ContentEntryCoordinates
 }) {
-  return (
-    <FileEditorHistory
-      key={JSON.stringify(coordinates)}
-      coordinates={coordinates}
-    />
-  )
+  return <FileEditorHistory key={coordinates.path} path={coordinates.path} />
 }

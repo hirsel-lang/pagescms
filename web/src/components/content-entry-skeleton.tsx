@@ -17,8 +17,8 @@ import { ButtonGroup } from '#/components/ui/button-group'
 import { Field, FieldGroup } from '#/components/ui/field'
 import { Skeleton } from '#/components/ui/skeleton'
 import { useParams } from '@tanstack/react-router'
-import { useQueryClient } from '@tanstack/react-query'
-import { repositoryQueryOptions } from '#/client/queries/repository'
+import { useContext } from 'react'
+import { RepositoryContext } from '#/features/repository/repository-context'
 import { findContentSchema } from '#/shared/configuration-content'
 import { isContentField } from '#/lib/content-field'
 
@@ -118,20 +118,10 @@ export function ContentEntryFieldsSkeleton({
 export function ContentEntrySkeleton() {
   const { t: _t } = useUiMessages()
   const params = useParams({ strict: false })
-  const client = useQueryClient()
-  const repositoryData =
-    params.owner && params.repo && params.branch
-      ? client.getQueryData(
-          repositoryQueryOptions({
-            owner: params.owner,
-            repo: params.repo,
-            branch: params.branch,
-          }).queryKey,
-        )
-      : undefined
+  const repository = useContext(RepositoryContext)
   const schema =
-    params.name && repositoryData?.configuration?.object
-      ? findContentSchema(repositoryData.configuration.object, params.name)
+    params.name && repository?.configuration
+      ? findContentSchema(repository.configuration, params.name)
       : undefined
   // Reuse authorized schema labels, never cached file values. Lists and localized
   // structures have data-dependent shapes, so keep their placeholder bounded.

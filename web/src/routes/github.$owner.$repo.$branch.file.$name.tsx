@@ -1,58 +1,32 @@
 import { msg } from '@lingui/core/macro'
 import { translateMessage } from '#/i18n/message'
-import { requireRepositoryResource } from '#/features/repository/repository-route-resource'
 import {
   RepositoryNotFound,
   RepositoryError,
 } from '#/features/repository/repository-route-state'
 import { useRepositoryCoordinates } from '#/hooks/use-repository-coordinates'
 import { pageTitle } from '#/lib/page-title'
-import { createFileRoute, redirect } from '@tanstack/react-router'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import { createFileRoute, notFound } from '@tanstack/react-router'
+import { useRepositoryResource } from '#/features/repository/repository-route-resource'
+import { RepositoryUnavailableError } from '#/features/repository/repository-unavailable-error'
+import { useEditedEntry } from '#/features/content/use-edited-entry'
+import { RepoOpenError, refusalMessage, type Refusal } from '#/place'
 
 import { ContentEntryEditor } from '#/components/content-entry-editor'
 import { ContentEntrySkeleton } from '#/components/content-entry-skeleton'
-import { getSignInUrl } from '#/lib/auth-redirect'
-import { fixedFileQueryOptions } from '#/client/queries/content'
 
 export const Route = createFileRoute('/github/$owner/$repo/$branch/file/$name')(
   {
     validateSearch: (search: Record<string, unknown>): { locale?: string } => ({
       locale: typeof search.locale === 'string' ? search.locale : undefined,
     }),
-    loaderDeps: ({ search }) => ({ locale: search.locale }),
-    loader: async ({ context, params, deps }) => {
-      requireRepositoryResource(context.queryClient, params, 'file')
-      try {
-        const data = await context.queryClient.ensureQueryData(
-          fixedFileQueryOptions({
-            ...params,
-            ...context.repositoryIdentity,
-            locale: deps.locale,
-          }),
-        )
-        return { label: data.label }
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message === 'Authentication required'
-        ) {
-          throw redirect({
-            href: getSignInUrl(
-              `/github/${params.owner}/${params.repo}/${encodeURIComponent(params.branch)}/file/${encodeURIComponent(params.name)}`,
-            ),
-          })
-        }
-        throw error
-      }
-    },
     pendingMs: 100,
     pendingComponent: ContentEntrySkeleton,
     pendingMinMs: 0,
     notFoundComponent: RepositoryNotFound,
     errorComponent: RepositoryError,
     component: FixedFileEditor,
-    head: ({ params, loaderData, matches, match }) =>
+    head: ({ params, matches, match }) =>
       match.status === 'notFound' || match._notFound
         ? pageTitle(
             translateMessage(
@@ -61,21 +35,46 @@ export const Route = createFileRoute('/github/$owner/$repo/$branch/file/$name')(
             ),
             params,
           )
-        : pageTitle(loaderData?.label ?? params.name, params),
+        : pageTitle(params.name, params),
   },
 )
 
 function FixedFileEditor() {
   const params = useRepositoryCoordinates(Route.useParams())
-  const { data: initial } = useSuspenseQuery(
-    fixedFileQueryOptions({ ...params, locale: Route.useSearch().locale }),
-  )
+  const search = Route.useSearch()
+  useRepositoryResource(params.name, 'file')
+  const edited = useEditedEntry(params.name, undefined)
+  if (!edited.schema) throw notFound()
+  if (edited.view.status === 'refused' || edited.view.status === 'ended')
+    return (
+      <RepositoryUnavailableError
+        error={
+          new RepoOpenError(
+            (edited.view.status === 'refused'
+              ? edited.view.refusal
+              : undefined) as Refusal | undefined,
+            edited.view.status === 'refused'
+              ? refusalMessage(edited.view.refusal)
+              : 'The repository closed',
+          )
+        }
+        reset={() => {}}
+      />
+    )
+  if (!edited.entry) return <ContentEntrySkeleton />
+  const store = {
+    schema: edited.schema,
+    entryId: edited.entryId,
+    draft: edited.draft,
+    pending: edited.pending,
+  }
   return (
     <ContentEntryEditor
       afterDeleteHref={`/github/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/${encodeURIComponent(params.branch)}`}
-      coordinates={{ ...params, path: initial.path }}
-      initial={initial}
-      locale={Route.useSearch().locale}
+      coordinates={{ ...params, path: edited.entry.path }}
+      initial={edited.entry}
+      store={store}
+      locale={search.locale}
     />
   )
 }

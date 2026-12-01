@@ -13,7 +13,12 @@ import { canonicalEntryPath } from '#/lib/i18n'
 import { getContentPrimaryField } from '#/lib/content-filename'
 import { allowsCustomCommitMessage } from '#/lib/commit-message'
 import { some } from '#/place'
-import type { CollectionItem as ViewItem, FieldValue, Frozen } from '#/place'
+import type {
+  CollectionItem as ViewItem,
+  EntryRow,
+  FieldValue,
+  Frozen,
+} from '#/place'
 import type { JsonValue } from '#/shared/json'
 
 export type CollectionItem =
@@ -74,6 +79,24 @@ export function fieldJson(value: Frozen<FieldValue>): JsonValue {
   }
 }
 
+/** A row's `(path, value)` cells as the nested value they were read from. */
+export function rowFields(row: Frozen<EntryRow>): Record<string, JsonValue> {
+  const fields: Record<string, JsonValue> = {}
+  for (const cell of row.fields) {
+    const segments = cell.name.split('.')
+    let target = fields
+    for (const segment of segments.slice(0, -1)) {
+      const next = target[segment]
+      target = (isRecord(next) ? next : (target[segment] = {})) as Record<
+        string,
+        JsonValue
+      >
+    }
+    target[segments.at(-1)!] = fieldJson(cell.value)
+  }
+  return fields
+}
+
 function nodeFilename(collection: CollectionSchema) {
   const view = isRecord(collection.view) ? collection.view : {}
   const node = isRecord(view.node) ? view.node : undefined
@@ -110,19 +133,7 @@ export function collectionRows(
     const canonical = files ? canonicalEntryPath(collection.schema, path) : path
     const parentPath = parentOf(canonical)
     const name = path.slice(path.lastIndexOf('/') + 1)
-    const fields: Record<string, JsonValue> = { name }
-    for (const cell of row.fields) {
-      const segments = cell.name.split('.')
-      let target = fields
-      for (const segment of segments.slice(0, -1)) {
-        const next = target[segment]
-        target = (isRecord(next) ? next : (target[segment] = {})) as Record<
-          string,
-          JsonValue
-        >
-      }
-      target[segments.at(-1)!] = fieldJson(cell.value)
-    }
+    const fields: Record<string, JsonValue> = { name, ...rowFields(row) }
     return {
       type: 'file',
       sha: row.sha.hex,

@@ -121,9 +121,7 @@ import {
 } from '#/features/editor/fields/structured-field-options'
 import { useReferenceOptions } from '#/features/editor/fields/use-reference-options'
 import { initializeStructuredContent } from '#/lib/field-values'
-import { customFieldDefinition } from '#/fields/registry'
 import { parseUploadRename } from '#/lib/media-upload-name'
-import { customFieldEditors } from '#/features/editor/fields/custom-field-components'
 import {
   allowedMediaFieldExtensions,
   relativeMediaPath,
@@ -262,7 +260,6 @@ function initialFieldValue(field: JsonObject): JsonValue {
     { ...field, name: 'value', list: false },
   ])
   if ('value' in initialized) return initialized.value
-  if (customFieldDefinition(String(field.type ?? field.component))) return ''
   if (field.type === 'number') return 0
   if (field.type === 'object') {
     return initializeStructuredContent(
@@ -1141,9 +1138,6 @@ function ContentFieldControl({
     </Field>
   )
 
-  const customType =
-    typeof field.component === 'string' ? field.component : type
-  const CustomField = customFieldEditors.get(customType)
   let control: React.ReactNode
   if (field.list) {
     return (
@@ -1157,32 +1151,12 @@ function ContentFieldControl({
         onChange={onChange}
       />
     )
-  } else if (typeof field.component === 'string' && !CustomField) {
+  } else if (typeof field.component === 'string') {
     const component = field.component
     control = (
       <ErrorAlert>
         <UiTrans>Field component “{component}” is not installed.</UiTrans>
       </ErrorAlert>
-    )
-  } else if (CustomField) {
-    return renderField(
-      <Suspense fallback={<EditorSkeleton className="min-h-48" />}>
-        <CustomField
-          invalid={validation.hasErrors}
-          errorId={
-            validation.messages.length ? `${controlId}-error` : undefined
-          }
-          disabled={disabled}
-          field={field}
-          id={controlId}
-          label={label ?? name}
-          referenceContext={referenceContext}
-          required={required}
-          value={value}
-          onChange={onChange}
-          renderField={(node) => node}
-        />
-      </Suspense>,
     )
   } else if (type === 'object') {
     control = (

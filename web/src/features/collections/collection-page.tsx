@@ -15,7 +15,7 @@ import { Spinner } from '#/components/ui/spinner'
 import { HugeiconsIcon } from '@hugeicons/react'
 import ChevronDown from '@hugeicons/core-free-icons/ChevronDownIcon'
 import { useEntryActions } from '#/features/content/use-entry-actions'
-import { useEntryReader } from '#/features/content/use-entry-reader'
+import { useDuplicateSource } from '#/features/content/use-entry-reader'
 import {
   useCallback,
   useDeferredValue,
@@ -311,18 +311,7 @@ export function CollectionPage({
     [params, collection, currentDirectory],
   )
 
-  const readEntry = useEntryReader()
-  const duplicateSource = useMemo(
-    () => ({
-      configuration: repository.configuration ?? undefined,
-      entry: (path: string) => readEntry(params.name, path),
-      collection: async () => ({
-        ...collection,
-        list: Boolean(collection.list),
-      }),
-    }),
-    [repository.configuration, readEntry, params.name, collection],
-  )
+  const duplicateSource = useDuplicateSource(params.name)
   const duplicateEntry = useDuplicateEntry(
     params,
     duplicateSource,

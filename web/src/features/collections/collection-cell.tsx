@@ -2,14 +2,13 @@ import { useLingui as useUiMessages } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import Calendar from '@hugeicons/core-free-icons/Calendar01Icon'
 import File from '@hugeicons/core-free-icons/File01Icon'
-import { createContext, Suspense, use } from 'react'
+import { createContext, use } from 'react'
 import { marked } from 'marked'
 
 import { Badge } from '#/components/ui/badge'
 import { MediaThumbnail } from '#/components/media-thumbnail'
 import { mediaInputPath, resolveFieldMedia } from '#/lib/media-field-values'
 import { parseFieldDate } from '#/lib/date-field'
-import { customFieldViews } from '#/features/editor/fields/custom-field-components'
 import { referenceOption } from '#/lib/field-value-shapes'
 import { selectOptions } from '#/lib/select-options'
 
@@ -192,13 +191,6 @@ export function CollectionCell({
 }) {
   const { t: _t, i18n: cellI18n } = useUiMessages()
 
-  const CustomView = customFieldViews.get(column.type)
-  if (CustomView)
-    return (
-      <Suspense fallback={textValue(value)}>
-        <CustomView field={column.field} value={value} />
-      </Suspense>
-    )
   if (column.type === 'image') {
     const item = firstValue(value)
     const schema = resolveFieldMedia(column.field, media)

@@ -76,7 +76,6 @@ export function LocaleMenu({
   onSelect,
   onCopy,
   onStart,
-  account,
   ready = true,
   copySources,
   onRemove,
@@ -88,7 +87,6 @@ export function LocaleMenu({
   onSelect: (locale: string) => void
   onCopy?: (source: string, replace: boolean) => void
   onStart?: (target: string, copy: boolean) => void
-  account?: string
   ready?: boolean
   copySources?: string[]
   onRemove?: () => void
@@ -107,7 +105,6 @@ export function LocaleMenu({
     locale,
     locales,
     available: copySources,
-    account,
     ready,
     onSelect,
     onStart,

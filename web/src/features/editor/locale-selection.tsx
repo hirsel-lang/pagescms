@@ -7,7 +7,6 @@ export function useLocaleSelection({
   locale,
   locales,
   available,
-  account,
   ready = true,
   onSelect,
   onStart,
@@ -15,12 +14,11 @@ export function useLocaleSelection({
   locale: string
   locales: Locale[]
   available?: string[]
-  account?: string
   ready?: boolean
   onSelect: (code: string) => void
   onStart?: (code: string, copy: boolean) => void
 }) {
-  const preferences = useAccountPreferences(account)
+  const preferences = useAccountPreferences()
   const [target, setTarget] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
   return {
@@ -49,7 +47,6 @@ export function useLocaleSelection({
         onOpenChange={setOpen}
         language={locales.find((item) => item.code === target)?.label}
         source={locales.find((item) => item.code === locale)?.label ?? locale}
-        account={account}
         canCopy={ready && Boolean(available?.includes(locale))}
         onStart={(copy) => {
           if (!target || !ready) return

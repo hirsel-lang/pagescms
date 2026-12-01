@@ -1,6 +1,5 @@
 import { Trans as UiTrans } from '@lingui/react/macro'
-import { useQueryClient } from '@tanstack/react-query'
-import { accountIsActive } from '#/features/pending-writes/account-operation'
+import { useAuthentication } from '#/features/account/directory-session'
 import { useAccountPreferences } from '#/features/account/use-account-preferences'
 import { useEffect, useState } from 'react'
 import { Button } from '#/components/ui/button'
@@ -25,7 +24,6 @@ export function StartTranslationDialog({
   onOpenChange,
   language,
   source,
-  account,
   canCopy,
   busy = false,
   onStart,
@@ -34,13 +32,12 @@ export function StartTranslationDialog({
   onOpenChange: (open: boolean) => void
   language?: string
   source: string
-  account?: string
   canCopy: boolean
   busy?: boolean
   onStart: (copy: boolean) => void
 }) {
-  const client = useQueryClient()
-  const preferences = useAccountPreferences(account)
+  const account = useAuthentication().user?.id
+  const preferences = useAccountPreferences()
   const pending = busy || preferences.busy
   const [copy, setCopy] = useState(false)
   const [remember, setRemember] = useState(false)
@@ -120,7 +117,6 @@ export function StartTranslationDialog({
                 await preferences.save({
                   newTranslations: copy ? 'copy' : 'blank',
                 })
-              if (account && !accountIsActive(client, account)()) return
               onStart(copy && canCopy)
             }}
           >
