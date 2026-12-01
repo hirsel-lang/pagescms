@@ -1,0 +1,113 @@
+// The `translations` view (docs/DESIGN.md §2.5): which sibling files of an entry exist, by
+// locale. Only a content item whose locales are separate files has siblings; the languages
+// themselves are in the typed `Config` the SPA already holds.
+/// One existing translation of an entry: the file of `locale` and its blob.
+pub type Translation: codec + send {
+    locale: String,
+    path: String,
+    sha: iface.Sha
+}
+
+fn tr_ok[T](take r: Result[T, iface.Refusal]) -> Result[T, Fault] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take why) => Error(Refused(take why)),
+    }
+}
+
+/// The path an entry has before its locale is written into it: what every sibling is the
+/// encoding of.
+fn tr_canonical(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nPath,
+    root: String, physical: String) -> Result[String, Fault] {
+    let Some(take code) = tr_ok(locale_of(item, i18n, rule, root, physical))? else {
+        return refuse(Invalid(string.from("Entry path does not match its configured locale path")))
+    }
+    if code == default_locale(i18n) && omits_default(rule) {
+        return Ok(string.from(physical))
+    }
+    match tr_ok(strip_locale(rule, root, physical, code))? {
+        Some(take plain) => Ok(take plain),
+        None => refuse(Invalid(string.from("Entry path does not match its configured locale path"))),
+    }
+}
+
+fn tr_encoded(row: Translation) -> u64 {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[Translation]), row) {
+        Ok(n) => n,
+        Error(_) => 18446744073709551615,
+    }
+}
+
+/// The `translations` view: for `Entry(collection, path)` or `File(name)`, one row per
+/// configured locale whose file the mirror holds, in the config's locale order. Each sibling is
+/// the entry's canonical path encoded for that locale, so every row is a path the item owns.
+/// An item without separate-file locales, an entry with no path yet and `.pages.yml` have no
+/// siblings. The rows of one item fit one image; a config with more locales than that is
+/// refused as `TooLarge` instead of being answered in part.
+pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, entry: iface.EntryId) -> Result[List[Translation], Fault] {
+    ob_live(tx, t)?
+    let cfg = load_config(tx, t.deps.mirror, branch)?
+    let mut out: List[Translation] = list.new()
+    let (name, sent): (String, Option[String]) = match entry {
+        Entry(collection, path) => (string.from(collection), Some(string.from(path))),
+        File(file) => (string.from(file), None),
+        _ => {
+            let _ = ob_admitted(tx, t, uid, now)?
+            return Ok(take out)
+        },
+    }
+    let want: Ask = match view sent {
+        Some(path) => Entry(Look, string.from(name), string.from(path)),
+        None => Open,
+    }
+    let (_, take allowed) = tr_ok(authorize(tx, t.deps.access, uid, now, cfg, want))?
+    let Some(c) = view cfg else {
+        return refuse(NotFound(string.from("Repository configuration not found")))
+    }
+    let item = view c.content[tr_ok(content_of(c, name))?]
+    let Some(i18n) = view item.i18n else {
+        return Ok(take out)
+    }
+    let Files = i18n.scheme else {
+        return Ok(take out)
+    }
+    let Some(rule) = view i18n.path else {
+        return Ok(take out)
+    }
+    let root = tr_ok(canon_path(item.path))?
+    let canonical = match view sent {
+        Some(_) => tr_canonical(item, i18n, rule, root, allowed.path)?,
+        None => {
+            let File = item.kind else {
+                return refuse(NotFound(named("Content schema ", name, " was not found")))
+            }
+            string.from(root)
+        },
+    }
+    let budget = if image_max > PAGE_HEAD_MAX {
+        image_max - PAGE_HEAD_MAX
+    } else {
+        0
+    }
+    let mut used: u64 = 0
+    for locale in i18n.locales {
+        let path = tr_ok(localized(item, i18n, rule, root, canonical, locale.code))?
+        let Some(node) = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(
+            path))))? else {
+            continue
+        }
+        if !is_file(node.kind) {
+            continue
+        }
+        let row = Translation(locale: string.from(locale.code), path: take path, sha: sha_of(
+            node.sha))
+        let cost = tr_encoded(row)
+        if cost > budget - used {
+            return refuse(TooLarge(image_max))
+        }
+        used += cost
+        list.push(mut out, take row)
+    }
+    Ok(take out)
+}

@@ -1,0 +1,220 @@
+// The `activity` view and the feed row of an uploaded media file (docs/DESIGN.md §2.5, §5.4).
+//
+// The feed a caller reads is the `activity` rows of `access.hirsel` and the branch's action
+// runs, which are not copied into `activity`: a run is shown from its `action_runs` row for as
+// long as the branch's typed `Config` still defines its action, as upstream does.
+/// The ids of run rows are above every `access_seq` id, so the two never collide in a cursor.
+const AV_RUN_BIT: u64 = 9223372036854775808
+
+/// The id of a run's feed row: 63 bits of SHA-256 over its run key. A view is re-run from the
+/// tables, so the id has to be a function of the row.
+fn av_run_id(run_key: String) -> u64 {
+    let sum = std.sha256.hash(string.as_bytes(run_key))
+    let mut id: u64 = 0
+    let mut taken: u64 = 0
+    for octet in sum {
+        if taken < 8 {
+            id = id << 8 | int.widen(octet)
+            taken += 1
+        }
+    }
+    id | AV_RUN_BIT
+}
+
+fn av_label(actions: List[iface.Action], name: String) -> Option[String] {
+    for a in actions {
+        if a.name == name {
+            return Some(string.from(a.label))
+        }
+    }
+    None
+}
+
+/// Whether any level of the config defines an action called `name`.
+fn av_defined(cfg: iface.Config, name: String) -> bool {
+    if let Some(_) = av_label(cfg.actions, name) {
+        return true
+    }
+    for item in cfg.content {
+        if let Some(_) = av_label(item.actions, name) {
+            return true
+        }
+    }
+    for root in cfg.media {
+        if let Some(_) = av_label(root.actions, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// The title of a run's feed row, or `None` when the row is not shown: the config no longer
+/// defines the action, or the content item or media root the run was started on is gone. The
+/// title is the label the run's own context gives the action, else the action's name.
+fn av_run_title(cfg: iface.Config, run: iface.ActionRunRow) -> Option[String] {
+    if !av_defined(cfg, run.action_name) {
+        return None
+    }
+    let label = match view run.context.name {
+        Some(owner) => {
+            let on_media = match run.context.kind {
+                Media => true,
+                _ => false,
+            }
+            if on_media {
+                let Some(at) = find_media(cfg, owner) else {
+                    return None
+                }
+                av_label(cfg.media[at].actions, run.action_name)
+            } else {
+                let Some(at) = find_content(cfg, owner) else {
+                    return None
+                }
+                av_label(cfg.content[at].actions, run.action_name)
+            }
+        },
+        None => av_label(cfg.actions, run.action_name),
+    }
+    match take label {
+        Some(take text) => Some(take text),
+        None => Some(string.from(run.action_name)),
+    }
+}
+
+/// The branch's action runs as feed rows, at the time each was started.
+fn av_runs(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], branch: String) -> Result[List[
+    ActivityItem], Fault] {
+    let mut out: List[ActivityItem] = list.new()
+    let Some(c) = view cfg else {
+        return Ok(take out)
+    }
+    let mut rows = store.range(tx, t.action_runs, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((key, run)) = st(store.next_in(tx, mut rows))? {
+        if run.ref_name != branch {
+            continue
+        }
+        let Some(take title) = av_run_title(c, run) else {
+            continue
+        }
+        let (actor, actor_image) = match st(store.fetch(tx, t.deps.access.admissions, clone(
+            run.triggered_by)))? {
+            Some(a) => (Some(string.from(a.name)), Some(string.from(a.image))),
+            None => (None, None),
+        }
+        list.push(mut out, ActivityItem(branch: string.from(branch), at_ms: run.created_ms,
+            id: av_run_id(key), row: iface.ActivityRow(kind: Run, area: Action,
+            subject: string.from(run.action_name), path: string.from(run.action_name),
+            previous_path: None, actor: take actor, actor_image: take actor_image,
+            actor_id: Some(clone(run.triggered_by)), title: Some(take title), commit_sha: None,
+            origin: Cms)))
+    }
+    Ok(take out)
+}
+
+fn av_encoded(item: ActivityItem) -> u64 {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[ActivityItem]), item) {
+        Ok(n) => n,
+        Error(_) => 18446744073709551615,
+    }
+}
+
+/// The `activity` view (§2.5): one page of the feed of `branch`, newest first. The feed is the
+/// branch's events, for a manager the repository-wide ones too, and the branch's action runs;
+/// the newest `ACTIVITY_KEPT` of them together are what pages. `before` is the `(at_ms, id)` of
+/// the previous page's last row. A page holds at most `size` rows and never more bytes than one
+/// image may take: a page cut short by its bytes is continued from its last row like any other.
+pub fn activity_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, before: Option[(u64, u64)], size: u32) -> Result[List[ActivityItem], Fault] {
+    ob_live(tx, t)?
+    let who = ob_admitted(tx, t, uid, now)?
+    if size == 0 || size > PAGE_SIZE_MAX {
+        return refuse(Invalid(string.from("The page size is out of range.")))
+    }
+    let mut all = st(activity_rows(tx, t.deps.access, who, branch))?
+    if branch != "" {
+        let cfg = load_config(tx, t.deps.mirror, branch)?
+        let mut runs = av_runs(tx, t, cfg, branch)?
+        while let Some(take item) = list.pop(mut runs) {
+            list.push(mut all, take item)
+        }
+    }
+    let feed = activity_newest(take all, ACTIVITY_KEPT)
+    let budget = if image_max > PAGE_HEAD_MAX {
+        image_max - PAGE_HEAD_MAX
+    } else {
+        0
+    }
+    let mut used: u64 = 0
+    let mut out: List[ActivityItem] = list.new()
+    for item in feed {
+        if list.len(out) >= ob_wide(size) {
+            break
+        }
+        if !activity_after(item, before) {
+            continue
+        }
+        let cost = av_encoded(item)
+        if cost > budget - used {
+            if list.len(out) == 0 {
+                return refuse(Invalid(string.from("The frame is too small for a page.")))
+            }
+            break
+        }
+        used += cost
+        list.push(mut out, clone(item))
+    }
+    Ok(take out)
+}
+
+/// `MirrorApply`, whole: the mirror's part (`mirror_apply`) and, for a `Patch` batch that names
+/// who caused it, one `Uploaded` feed row for each media file whose blob the batch changed
+/// (§5.4). A batch applied twice finds the blob in place the second time and adds no row.
+pub fn apply_batch(mut tx: store.Tx, t: DraftTables, now: u64, batch: iface.MirrorBatch,
+    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String])
+    -> Result[Out[iface.RepoReply], Fault] {
+    let mut uploads: List[(String, String)] = list.new()
+    let patching = match batch.mode {
+        Patch => true,
+        Stage => false,
+    }
+    if let Some(_) = view batch.by {
+        if patching {
+            let cfg = load_config(tx, t.deps.mirror, batch.branch)?
+            for item in batch.items {
+                let Node(node) = item else {
+                    continue
+                }
+                if string.byte_len(node.path) == 0 || string.byte_len(node.path) > PATH_MAX ||
+                    string.byte_len(node.sha.hex) > 64 || !is_file(node.kind) {
+                    continue
+                }
+                let Media(root) = area_of(cfg, node.path, node.kind) else {
+                    continue
+                }
+                let same = match st(store.fetch(tx, t.deps.mirror.tree, (string.from(
+                    batch.branch), string.from(node.path))))? {
+                    Some(old) => same_sha(old.sha, node.sha),
+                    None => false,
+                }
+                if !same {
+                    list.push(mut uploads, (take root, string.from(node.path)))
+                }
+            }
+        }
+    }
+    let applied = mirror_apply(mut tx, t.deps.mirror, batch, extract)?
+    if let Some(by) = view batch.by {
+        let (actor, actor_image) = match st(store.fetch(tx, t.deps.access.admissions, clone(by)))? {
+            Some(a) => (Some(string.from(a.name)), Some(string.from(a.image))),
+            None => (None, None),
+        }
+        for upload in uploads {
+            st(activity_add(mut tx, t.deps.access, batch.branch, now, iface.ActivityRow(
+                kind: Uploaded, area: Media, subject: string.from(upload.0),
+                path: string.from(upload.1), previous_path: None, actor: clone(actor),
+                actor_image: clone(actor_image), actor_id: Some(clone(by)), title: None,
+                commit_sha: Some(sha_of(batch.target)), origin: Cms)))?
+        }
+    }
+    Ok(take applied)
+}

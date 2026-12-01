@@ -1,0 +1,375 @@
+// Commit messages, upload names and `authorize_media` (docs/DESIGN.md §2.5, §5.4). The
+// Directory asks before it touches GitHub for a media file: the answer is the policy decision
+// for one path, the path the file gets after the root's rename policy, the blob the mirror
+// holds there, and for a change the commit message and author. Nothing is written.
+//
+// Templates, tokens, the rename rules and the refusal text are upstream's.
+/// Which of the four commit templates a change uses.
+pub type CommitAction: send = Creating | Updating | Deleting | Renaming
+
+/// What a template may name. `user` is the caller's email for a media change.
+pub type CommitTokens: send {
+    action: CommitAction,
+    owner: String,
+    repo: String,
+    branch: String,
+    name: String,
+    user: String,
+    user_name: String,
+    user_email: String,
+    path: String,
+    old_path: String,
+    new_path: String
+}
+
+/// Length of a commit message in UTF-16 code units, as upstream cuts it.
+pub const COMMIT_MESSAGE_MAX: u64 = 200
+
+fn md_action_word(action: CommitAction) -> String {
+    match action {
+        Creating => "create",
+        Updating => "update",
+        Deleting => "delete",
+        Renaming => "rename",
+    }
+}
+
+fn md_default_template(action: CommitAction) -> String {
+    match action {
+        Creating => "Create {path} (via Pages CMS)",
+        Updating => "Update {path} (via Pages CMS)",
+        Deleting => "Delete {path} (via Pages CMS)",
+        Renaming => "Rename {oldPath} to {newPath} (via Pages CMS)",
+    }
+}
+
+/// The template written at one level for `action`, when it is not blank.
+fn md_written(t: iface.CommitTemplates, action: CommitAction) -> Option[String] {
+    let chosen = match action {
+        Creating => view t.create,
+        Updating => view t.update,
+        Deleting => view t.delete,
+        Renaming => view t.rename,
+    }
+    match chosen {
+        Some(text) => if string.byte_len(string.trim(text)) == 0 {
+            None
+        } else {
+            Some(string.from(text))
+        },
+        None => None,
+    }
+}
+
+fn md_token(tk: CommitTokens, name: String) -> String {
+    if name == "action" {
+        return string.from(md_action_word(tk.action))
+    }
+    if name == "owner" {
+        return string.from(tk.owner)
+    }
+    if name == "repo" {
+        return string.from(tk.repo)
+    }
+    if name == "branch" {
+        return string.from(tk.branch)
+    }
+    if name == "name" {
+        return string.from(tk.name)
+    }
+    if name == "user" {
+        return string.from(tk.user)
+    }
+    if name == "userName" {
+        return string.from(tk.user_name)
+    }
+    if name == "userEmail" {
+        return string.from(tk.user_email)
+    }
+    if name == "path" {
+        return string.from(tk.path)
+    }
+    if name == "filename" {
+        return file_name(tk.path)
+    }
+    if name == "oldPath" {
+        return string.from(tk.old_path)
+    }
+    if name == "oldFilename" {
+        return file_name(tk.old_path)
+    }
+    if name == "newPath" {
+        return string.from(tk.new_path)
+    }
+    if name == "newFilename" {
+        return file_name(tk.new_path)
+    }
+    string.new()
+}
+
+fn md_word_byte(b: u8) -> bool {
+    b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95
+}
+
+/// `template` with every `{token}` replaced; a token nothing defines is replaced by nothing.
+fn md_render(template: String, tk: CommitTokens) -> String {
+    let raw = string.as_bytes(template)
+    let n = list.len(raw)
+    let mut out = string.new()
+    let mut from = 0u64
+    let mut i = 0u64
+    while i < n {
+        if raw[i] == 123 {
+            let mut j = i + 1
+            while j < n && md_word_byte(raw[j]) {
+                j += 1
+            }
+            if j > i + 1 && j < n && raw[j] == 125 {
+                string.push(mut out, string.slice(template, from, i))
+                string.push(mut out, md_token(tk, string.slice(template, i + 1, j)))
+                i = j + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    string.push(mut out, string.slice(template, from, n))
+    take out
+}
+
+/// White space as the upstream pattern `\s` has it.
+fn md_space(c: char) -> bool {
+    let u = char.to_u32(c)
+    u >= 9 && u <= 13 || u == 32 || u == 160 || u == 5760 || u >= 8192 && u <= 8202 || u == 8232
+        || u == 8233 || u == 8239 || u == 8287 || u == 12288 || u == 65279
+}
+
+/// Runs of white space become one space, the ends are trimmed, and the result is cut to
+/// `COMMIT_MESSAGE_MAX` UTF-16 code units.
+fn md_squash(s: String) -> String {
+    let mut out = string.new()
+    let mut units = 0u64
+    let mut gap = false
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        at = next
+        if md_space(c) {
+            gap = units > 0
+            continue
+        }
+        if gap {
+            if units >= COMMIT_MESSAGE_MAX {
+                break
+            }
+            string.push(mut out, " ")
+            units += 1
+            gap = false
+        }
+        let wide: u64 = if char.to_u32(c) >= 65536 {
+            2
+        } else {
+            1
+        }
+        if units + wide > COMMIT_MESSAGE_MAX {
+            break
+        }
+        string.push_char(mut out, c)
+        units += wide
+    }
+    take out
+}
+
+/// The commit message of a change: the template of the content item or media root (`local`),
+/// else the one of `settings`, else the built-in one, with its tokens filled in.
+pub fn commit_message(settings: iface.Commit, local: iface.Commit, tk: CommitTokens) -> String {
+    let template = match md_written(local.templates, tk.action) {
+        Some(take text) => take text,
+        None => match md_written(settings.templates, tk.action) {
+            Some(take text) => take text,
+            None => string.from(md_default_template(tk.action)),
+        },
+    }
+    md_squash(md_render(template, tk))
+}
+
+/// Who a commit is made as: the caller when the item or, failing that, `settings` says `User`,
+/// else the app. A caller with no name commits under their email.
+pub fn commit_author(settings: iface.Commit, local: iface.Commit, who: Who) -> iface.Author {
+    let chosen = match view local.identity {
+        Some(identity) => identity,
+        None => match view settings.identity {
+            Some(identity) => identity,
+            None => return App,
+        },
+    }
+    match chosen {
+        App => App,
+        User => {
+            let name = if string.byte_len(who.name) == 0 {
+                string.from(who.email.lower)
+            } else {
+                string.from(who.name)
+            }
+            Person(take name, clone(who.email))
+        },
+    }
+}
+
+/// The stem of a `Safe` name: compatibility-decomposed, combining marks U+0300 to U+036F
+/// dropped, lowercased, every run of anything but `a-z0-9` one `-`, no `-` at either end, and
+/// `file` when nothing is left.
+fn md_safe_stem(stem: String) -> String {
+    let spread = string.to_lower(string.normalize(stem, NFKD))
+    let raw = string.as_bytes(spread)
+    let n = list.len(raw)
+    let mut out = string.new()
+    let mut dash = false
+    let mut i = 0u64
+    while i < n {
+        let b = raw[i]
+        if i + 1 < n && (b == 204 || b == 205 && raw[i + 1] <= 175) {
+            i += 2
+            continue
+        }
+        if b >= 48 && b <= 57 || b >= 97 && b <= 122 {
+            if dash && string.byte_len(out) > 0 {
+                string.push(mut out, "-")
+            }
+            dash = false
+            string.push(mut out, string.slice(spread, i, i + 1))
+        } else {
+            dash = true
+        }
+        i += 1
+    }
+    if string.byte_len(out) == 0 {
+        return string.from("file")
+    }
+    take out
+}
+
+/// The name an uploaded file gets under a root's rename policy. `Random` is the first 24 hex
+/// digits of SHA-256 over the upload key, a zero byte and the name, so every retry of one upload
+/// names the same path. The extension is the text from the last dot that is not the first
+/// byte, lowercased.
+pub fn upload_name(name: String, rule: iface.Rename, upload_key: Option[String]) -> Result[String,
+    iface.Refusal] {
+    if let Keep = rule {
+        return Ok(string.from(name))
+    }
+    let cut = match last_dot(name) {
+        Some(dot) => dot,
+        None => string.byte_len(name),
+    }
+    let mut out = match rule {
+        Random => {
+            let key = match view upload_key {
+                Some(k) => string.from(k),
+                None => string.new(),
+            }
+            if string.byte_len(key) == 0 {
+                return Error(Invalid(string.from("Random upload names require an idempotency key")))
+            }
+            let mut fed: Bytes = list.new()
+            list.append(mut fed, string.as_bytes(key))
+            list.push(mut fed, 0u8)
+            list.append(mut fed, string.as_bytes(name))
+            let sum = std.sha256.hash(fed)
+            let mut head: Bytes = list.new()
+            for octet in sum {
+                if list.len(head) < 12 {
+                    list.push(mut head, octet)
+                }
+            }
+            std.hex.encode(head)
+        },
+        _ => md_safe_stem(string.slice(name, 0, cut)),
+    }
+    string.push(mut out, string.to_lower(string.slice(name, cut, string.byte_len(name))))
+    Ok(take out)
+}
+
+fn md_root(cfg: iface.Config, name: String) -> Result[u64, Fault] {
+    match find_media(cfg, name) {
+        Some(at) => Ok(at),
+        None => refuse(NotFound(named("Media ", name, " was not found"))),
+    }
+}
+
+/// `AuthorizeMedia` (§2.5): a read. `Write` and `Replace` name the file as the browser sent it
+/// and get the path after the root's rename policy; `Read` and `Delete` name the file as it is.
+/// `sha` is the blob the mirror holds at that path. `Write` commits with the create template,
+/// `Replace` with the update one, or the create one when nothing is there to replace.
+pub fn authorize_media(tx: store.Tx, t: DraftTables, now: u64, ask: iface.MediaAsk) -> Result[
+    iface.MediaGrant, Fault] {
+    ob_live(tx, t)?
+    let cfg = load_config(tx, t.deps.mirror, ask.branch)?
+    let want: Ask = Media(clone(ask.verb), string.from(ask.media), string.from(ask.path))
+    let (take who, take allowed) = match authorize(tx, t.deps.access, ask.uid, now, cfg, want) {
+        Ok(take pair) => take pair,
+        Error(take why) => return Error(Refused(take why)),
+    }
+    let Some(c) = view cfg else {
+        return refuse(NotFound(string.from("Repository configuration not found")))
+    }
+    let root = view c.media[md_root(c, ask.media)?]
+    let uploading = match ask.verb {
+        Write => true,
+        Replace => true,
+        _ => false,
+    }
+    let path = if uploading {
+        let sent = string.from(string.trim(file_name(allowed.path)))
+        if string.byte_len(sent) == 0 {
+            return refuse(Invalid(string.from("Media filename must be a non-empty file name")))
+        }
+        let made = match upload_name(sent, root.rename, ask.upload_key) {
+            Ok(take name) => take name,
+            Error(take why) => return Error(Refused(take why)),
+        }
+        join_two(parent_path(allowed.path), made)
+    } else {
+        string.from(allowed.path)
+    }
+    if !extension_allowed(root, path) {
+        return refuse(Invalid(string.from("This file extension is not allowed")))
+    }
+    let sha: Option[iface.Sha] = match st(store.fetch(tx, t.deps.mirror.tree, (string.from(
+        ask.branch), string.from(path))))? {
+        Some(row) => if is_file(row.kind) {
+            Some(clone(row.sha))
+        } else {
+            None
+        },
+        None => None,
+    }
+    let action: Option[CommitAction] = match ask.verb {
+        Read => None,
+        Write => Some(Creating),
+        Replace => match sha {
+            Some(_) => Some(Updating),
+            None => Some(Creating),
+        },
+        Delete => Some(Deleting),
+    }
+    let Some(take doing) = take action else {
+        return Ok(iface.MediaGrant(path: take path, sha: take sha, source: who.source,
+            message: string.new(), author: App))
+    }
+    let (owner, repo) = match st(store.cell_fetch(tx, t.deps.identity))? {
+        Some(id) => match view id.facts {
+            Some(f) => (string.from(f.owner), string.from(f.name)),
+            None => (string.new(), string.new()),
+        },
+        None => (string.new(), string.new()),
+    }
+    let message = commit_message(c.settings.commit, root.commit, CommitTokens(action: take doing,
+        owner: take owner, repo: take repo, branch: string.from(ask.branch),
+        name: string.from(root.name), user: string.from(who.email.lower),
+        user_name: string.from(who.name), user_email: string.from(who.email.lower),
+        path: string.from(path), old_path: string.new(), new_path: string.new()))
+    let author = commit_author(c.settings.commit, root.commit, who)
+    Ok(iface.MediaGrant(path: take path, sha: take sha, source: who.source, message: take message,
+        author: take author))
+}

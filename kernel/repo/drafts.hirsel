@@ -1527,7 +1527,7 @@ pub fn queued(mut tx: store.Tx, t: DraftTables, now: u64, effects: List[iface.Re
 pub fn ingest_event(mut tx: store.Tx, t: DraftTables, now: u64, delivery: String,
     event: iface.RepoEvent) -> Result[Out[iface.RepoReply], Fault] {
     ob_live(tx, t)?
-    let got = ingest(mut tx, t.deps.mirror, t.deps.access, delivery, clone(event))?
+    let got = ingest(mut tx, t.deps.mirror, t.deps.access, now, delivery, clone(event))?
     if let Some(run) = got.run {
         workflow_run(mut tx, t, now, clone(run))?
     }
@@ -1784,6 +1784,7 @@ pub fn purge_step(mut tx: store.Tx, t: DraftTables, _now: u64, budget: u64) -> R
     left = drain(mut tx, t.deps.mirror.tree, left)?
     left = drain(mut tx, t.deps.mirror.entry_order, left)?
     left = drain(mut tx, t.deps.mirror.entries, left)?
+    left = drain(mut tx, t.deps.mirror.commit_times, left)?
     left = drain(mut tx, t.deps.mirror.dir_meta, left)?
     left = drain(mut tx, t.deps.mirror.stage_parts, left)?
     left = drain(mut tx, t.deps.mirror.stage_tree, left)?

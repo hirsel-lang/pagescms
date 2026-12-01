@@ -11,7 +11,7 @@
 // (`MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4) and the drafts, outbox and
 // queue half (`Ingest` with its workflow runs, `Forget`, `Claim`, `Complete`, `Release`, the
 // outbox reads, `Purge`, the two browser calls and `Tick`: K5), and genesis (`Start`),
-// `Identify`, `CacheReset` and `Keys`. It lacks `AuthorizeMedia`. A lane that lands an entry replaces
+// `Identify`, `AuthorizeMedia`, `CacheReset` and `Keys`. A lane that lands an entry replaces
 // the matching arm here, adds its tables to `DirTables` or `RepoTables`, and declares them in
 // `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
@@ -235,7 +235,7 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
             Ok(RepoOut(reply: Some(take reply), effects: take effects))
         },
         MirrorApply(batch) => {
-            let got = repo_kernel.mirror_apply(mut tx, t.k.deps.mirror, clone(batch),
+            let got = repo_kernel.apply_batch(mut tx, t.k, now_ms, clone(batch),
                 repo_kernel.json_fields)
             rk_mirror(mut tx, t, now_ms, take got)
         },
@@ -283,7 +283,11 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
             let got = repo_kernel.identify(mut tx, t.k, clone(facts))
             rk_mirror(mut tx, t, now_ms, take got)
         },
-        AuthorizeMedia(_) => Error(Unlanded("kernel/repo has no authorize_media entry")),
+        AuthorizeMedia(ask) => {
+            let reply: iface.RepoReply = Media(rk(repo_kernel.authorize_media(tx, t.k, now_ms,
+                clone(ask)))?)
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
         CacheReset(scope) => {
             let got = repo_kernel.cache_reset(mut tx, t.k, clone(scope))
             rk_mirror(mut tx, t, now_ms, take got)

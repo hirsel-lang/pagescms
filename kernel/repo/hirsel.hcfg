@@ -10,6 +10,9 @@ pkg_v1.Package(
         ("mirror_views.hirsel", "repo_kernel"),
         ("extract_json.hirsel", "repo_kernel"),
         ("drafts.hirsel", "repo_kernel"),
+        ("media.hirsel", "repo_kernel"),
+        ("activity.hirsel", "repo_kernel"),
+        ("translations.hirsel", "repo_kernel"),
         ("identity.hirsel", "repo_kernel"),
     ],
     dependencies: [

@@ -1649,3 +1649,554 @@ fn purge_leaves_nothing(c: Clock, r: Random) -> Result[(), String] waits {
     rd_reached(t.purged_live, "purge_leaves_nothing, ops live at the purge")?
     rd_reached(t.purge_steps, "purge_leaves_nothing, a purge of more than one commit")
 }
+
+// ---- Genesis, media grants, the feed, siblings and the overview (§2.5) -------------------------
+//
+// Scripted cases over one typed config, each run as one commit. The expected values are written
+// out from §2.5 and upstream's documented rules (commit templates and their tokens, the `safe`
+// rename, `<name>.<locale>.<ext>` sibling files, runs shown under their action's label); none
+// is read back from the kernel.
+
+const RF_T: u64 = 5000000
+
+type RfEnv: send {
+    t: RdSimTables,
+    part: u64
+}
+
+fn rf_text(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(s))
+    take out
+}
+
+fn rf_no_commit() -> iface.Commit {
+    iface.Commit(templates: iface.CommitTemplates(create: None, update: None, delete: None,
+        rename: None), allow_custom_message: None, identity: None)
+}
+
+fn rf_action(name: String, label: String, workflow: String) -> iface.Action {
+    iface.Action(name: string.from(name), label: string.from(label), workflow: string.from(
+        workflow), ref_name: None, cancelable: false, scope: None, confirm: Off, fields: list.new())
+}
+
+/// `posts`: JSON entries, one file per locale as `<name>.<locale>.json`, English unmarked.
+/// `uploads`: PNG only, `safe` names, its own create template, commits as the user.
+fn rf_config() -> iface.Config {
+    let mut langs: List[iface.Locale] = list.new()
+    list.push(mut langs, iface.Locale(code: "en", label: None))
+    list.push(mut langs, iface.Locale(code: "fr", label: None))
+    list.push(mut langs, iface.Locale(code: "de", label: None))
+    let mut post_actions: List[iface.Action] = list.new()
+    list.push(mut post_actions, rf_action("rebuild", "Rebuild posts", "rebuild.yml"))
+    let mut items: List[iface.ContentItem] = list.new()
+    list.push(mut items, iface.ContentItem(name: "posts", label: "Posts", icon: None,
+        kind: Collection, path: "posts", format: Json, extension: "json", delimiters: None,
+        filename: None, filename_field: None, subfolders: false, exclude: list.new(), large: false,
+        operations: iface.Operations(create: true, rename: true, delete: true),
+        listing: iface.View(layout: None, folders_first: None, node: None, fields: list.new(),
+        primary: Some("title"), sort: list.new(), search: list.new(), default_search: None,
+        default_sort: None, default_order: None), fields: list.new(), list: false,
+        i18n: Some(iface.ContentI18n(scheme: Files, default: Some("en"), locales: take langs,
+        path: Some(Filename(iface.I18nFilename(position: Suffix, separator: None, default: Some(
+        Omit)))))), commit: rf_no_commit(), actions: take post_actions))
+    let mut exts: List[String] = list.new()
+    list.push(mut exts, "png")
+    let mut media: List[iface.MediaRoot] = list.new()
+    list.push(mut media, iface.MediaRoot(name: "uploads", label: "Uploads", icon: None,
+        input: "static/uploads", output: "/uploads", path: None, extensions: Some(take exts),
+        rename: Safe, commit: iface.Commit(templates: iface.CommitTemplates(create: Some(
+        "add {filename} to {repo} by {userName}"), update: None, delete: None, rename: None),
+        allow_custom_message: None, identity: Some(User)), actions: list.new()))
+    let mut actions: List[iface.Action] = list.new()
+    list.push(mut actions, rf_action("deploy", "Deploy site", "deploy.yml"))
+    iface.Config(content: take items, media: take media, actions: take actions,
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: iface.Commit(
+        templates: iface.CommitTemplates(create: None, update: Some("  chg   {path}\n({branch}) "),
+        delete: None, rename: None), allow_custom_message: None, identity: None)), i18n: None,
+        navigation: iface.Navigation(content: list.new(), media: list.new()))
+}
+
+fn rf_key(n: u8) -> Bytes {
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. 32 {
+        list.push(mut out, n)
+    }
+    take out
+}
+
+fn rf_seed(repo: u64) -> iface.Seed {
+    iface.Seed(repo_id: iface.RepoId(id: repo), epoch: 1, issuer: "https://directory.example",
+        directory_store: list.new(), genesis_key: rf_key(7), origin: "https://cms.example")
+}
+
+fn rf_facts(name: String, version: u64) -> iface.RepoFacts {
+    iface.RepoFacts(owner_id: 9, owner: "acme", name: string.from(name), default_branch: "main",
+        version: version)
+}
+
+fn rf_node(path: String, n: u64, size: u64) -> iface.MirrorItem {
+    Node(iface.TreeNode(path: string.from(path), sha: rd_sha_n(n), size: size, kind: File))
+}
+
+/// One `Patch` batch: the nodes, and the whole text of the first when `text` is given.
+fn rf_patch(mut tx: store.Tx, t: RdSimTables, now: u64, target: u64, take by: Option[iface.Uid],
+    take items: List[iface.MirrorItem]) -> Result[(), repo_kernel.Fault] {
+    let _ = repo_kernel.apply_batch(mut tx, t.k, now, iface.MirrorBatch(branch: rd_branch(),
+        target: rd_sha_n(target), seq: 0, mode: Patch, by: take by, items: take items),
+        repo_kernel.json_fields)?
+    Ok(())
+}
+
+fn rf_file(mut tx: store.Tx, t: RdSimTables, now: u64, path: String, n: u64, text: String) ->
+    Result[(), repo_kernel.Fault] {
+    let data = rf_text(text)
+    let mut items: List[iface.MirrorItem] = list.new()
+    list.push(mut items, rf_node(path, n, list.len(data)))
+    list.push(mut items, Text(iface.TextPart(path: string.from(path), sha: rd_sha_n(n), n: 0, of: 1,
+        data: take data)))
+    rf_patch(mut tx, t, now, n, None, take items)
+}
+
+/// Genesis, the first facts, both users, `.pages.yml` with its typed config, and one post.
+fn rf_setup(mut tx: store.Tx, t: RdSimTables) -> Result[List[iface.RepoEffect], repo_kernel.Fault] {
+    let _ = repo_kernel.start(mut tx, t.k, RF_T, rf_seed(42))?
+    let first = repo_kernel.identify(mut tx, t.k, rf_facts("site", 3))?
+    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(0), rd_admission(0)))?
+    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(1), rd_admission(1)))?
+    rd_access_write(mut tx, t, 1, true)?
+    rf_file(mut tx, t, RF_T, ".pages.yml", 20, "content: []")?
+    let _ = repo_kernel.config_put(mut tx, t.k.deps.mirror, RF_T, iface.ConfigPut(branch: rd_branch(),
+        sha: rd_sha_n(20), config: Some(rf_config()), errors: list.new()), repo_kernel.json_fields)?
+    rf_file(mut tx, t, RF_T, "posts/hello.json", 21, "{\"title\":\"Hello\"}")?
+    Ok(clone(first.effects))
+}
+
+fn rf_stranger() -> iface.Uid {
+    iface.Uid(ulid: string.from("01HZZZZZZZZZZZZZZZZZZZZZZC"))
+}
+
+/// A media request names the repository path, as upstream's media routes do.
+fn rf_ask(take uid: iface.Uid, path: String, take verb: iface.MediaVerb) -> iface.MediaAsk {
+    let mut full = string.from("static/uploads/")
+    string.push(mut full, path)
+    iface.MediaAsk(uid: take uid, branch: rd_branch(), media: "uploads", path: take full,
+        verb: take verb, upload_key: None)
+}
+
+fn rf_is_person(a: iface.Author, name: String, email: String) -> bool {
+    match a {
+        Person(n, e) => n == name && e.lower == email,
+        App => false,
+    }
+}
+
+fn rf_sha_is(got: Option[iface.Sha], n: u64) -> bool {
+    rd_same_sha(got, Some(rd_sha_n(n)))
+}
+
+fn rf_queues(effects: List[iface.RepoEffect]) -> (u64, u64, u64) {
+    let mut syncs: u64 = 0
+    let mut lists: u64 = 0
+    let mut other: u64 = 0
+    for e in effects {
+        let Queue(item) = e else {
+            other += 1
+            continue
+        }
+        match item {
+            Sync(branch, why) => {
+                let opened = match why {
+                    Opened => true,
+                    _ => false,
+                }
+                if opened && branch == "main" {
+                    syncs += 1
+                } else {
+                    other += 1
+                }
+            },
+            Branches => {
+                lists += 1
+            },
+            _ => {
+                other += 1
+            },
+        }
+    }
+    (syncs, lists, other)
+}
+
+/// Genesis, `identify`, `keys` and `authorize_media`.
+fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let first = rf_setup(mut tx, t)?
+    let q = rf_queues(first)
+    if q.0 != 1 || q.1 != 1 || q.2 != 0 {
+        return Ok("the first identify did not queue the default branch's sync and the branch list, once each")
+    }
+    if let Ok(_) = repo_kernel.start(mut tx, t.k, RF_T, rf_seed(43)) {
+        return Ok("a seed of another repository was accepted")
+    }
+    let _ = repo_kernel.start(mut tx, t.k, RF_T, rf_seed(42))?
+    let old = repo_kernel.identify(mut tx, t.k, rf_facts("older", 2))?
+    match old.reply {
+        Superseded => {},
+        _ => return Ok("facts of an older version were not answered Superseded"),
+    }
+    let next = repo_kernel.identify(mut tx, t.k, rf_facts("site2", 4))?
+    if list.len(next.effects) != 0 {
+        return Ok("a later identify queued the first sync again")
+    }
+    let mut other: List[iface.VerifyKey] = list.new()
+    list.push(mut other, iface.VerifyKey(kid: "next", ed25519: rf_key(9)))
+    let mut unsigned: Bytes = list.new()
+    for _ in 0u64 .. 64 {
+        list.push(mut unsigned, 0u8)
+    }
+    if let Ok(_) = repo_kernel.rotate_keys(mut tx, t.k, iface.KeySet(
+        issuer: "https://directory.example", keys: take other, version: 1), unsigned) {
+        return Ok("a key set no current key signed was accepted")
+    }
+    let held = match rd_sto(store.cell_fetch(tx, t.k.deps.directory_keys))? {
+        Some(k) => k.issuer == "https://directory.example" && k.version == 0 && list.len(k.keys)
+            == 1 && k.keys[0].ed25519 == rf_key(7),
+        None => false,
+    }
+    if !held {
+        return Ok("directory_keys is not the seed's issuer and genesis key")
+    }
+    // An upload: the `safe` name, the root's create template, the user as author.
+    let up = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "Été Photo.PNG",
+        Write))?
+    if up.path != "static/uploads/ete-photo.png" {
+        return Ok("a safe upload name is not the lowercased, unaccented, dashed one")
+    }
+    if up.message != "add ete-photo.png to site2 by Person" {
+        return Ok("an upload's message is not the root's create template with its tokens")
+    }
+    if !rf_is_person(up.author, "Person", "a@example.com") {
+        return Ok("a root that commits as the user did not name the caller as author")
+    }
+    if let Some(_) = up.sha {
+        return Ok("a new upload was given a blob to replace")
+    }
+    match up.source {
+        User => {},
+        Installation => return Ok("the grant does not carry the caller's token source"),
+    }
+    // A replace of a mirrored file: its blob, and the settings' update template, squashed.
+    let mut logo: List[iface.MirrorItem] = list.new()
+    list.push(mut logo, rf_node("static/uploads/logo.png", 30, 3))
+    rf_patch(mut tx, t, RF_T, 30, None, take logo)?
+    let swap = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(1), "logo.png",
+        Replace))?
+    if swap.path != "static/uploads/logo.png" || !rf_sha_is(swap.sha, 30) {
+        return Ok("a replace does not name the mirrored file and its blob")
+    }
+    if swap.message != "chg static/uploads/logo.png (main)" {
+        return Ok("a replace's message is not the settings' update template, white space squashed")
+    }
+    if !rf_is_person(swap.author, "Person", "b@example.com") {
+        return Ok("a replace by a collaborator did not name them as author")
+    }
+    let fresh = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "new.png",
+        Replace))?
+    if fresh.message != "add new.png to site2 by Person" {
+        return Ok("a replace of nothing does not commit as a create")
+    }
+    let gone = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "logo.png",
+        Delete))?
+    if gone.message != "Delete static/uploads/logo.png (via Pages CMS)" || !rf_sha_is(gone.sha, 30) {
+        return Ok("a delete does not use the built-in template and the mirrored blob")
+    }
+    let read = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "logo.png", Read))?
+    if read.message != "" || !rf_sha_is(read.sha, 30) {
+        return Ok("a read is not the mirrored blob with no commit")
+    }
+    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "notes.txt",
+        Write)) {
+        return Ok("an extension the root does not allow was granted")
+    }
+    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rf_stranger(), "logo.png",
+        Read)) {
+        return Ok("a user who was never admitted was granted a media read")
+    }
+    Ok(string.new())
+}
+
+fn rf_run(mut tx: store.Tx, t: RdSimTables, now: u64, key: String, action: String,
+    workflow: String, on: Option[String]) -> Result[(), repo_kernel.Fault] {
+    let kind: iface.ContextKind = match on {
+        Some(_) => Collection,
+        None => Repository,
+    }
+    let _ = repo_kernel.action_run(mut tx, t.k, now, rd_uid_of(0), action, iface.ActionAsk(
+        run_key: string.from(key), workflow: string.from(workflow), ref_name: rd_branch(),
+        context: iface.ActionContext(kind: take kind, name: clone(on), path: None,
+        data: list.new())))?
+    Ok(())
+}
+
+fn rf_run_event(run: u64, workflow: String, take status: iface.RunStatus, conclusion: Option[
+    String], at: u64) -> iface.RepoEvent {
+    WorkflowRun(iface.WorkflowRunEvent(repo: iface.RepoRef(id: iface.RepoId(id: 42), owner_id: 9,
+        owner: "acme", name: "site"), run_id: run, workflow: string.from(workflow),
+        head_branch: rd_branch(), head_sha: rd_sha_n(40), status: take status,
+        conclusion: clone(conclusion), html_url: "https://github.example/run", updated_ms: at))
+}
+
+fn rf_push(n: u64, take changed: List[String]) -> iface.RepoEvent {
+    Push(iface.PushEvent(repo: iface.RepoRef(id: iface.RepoId(id: 42), owner_id: 9, owner: "acme",
+        name: "site"), branch: rd_branch(), before: Some(rd_sha_n(n)), after: Some(rd_sha_n(n + 1)),
+        added: list.new(), modified: take changed, removed: list.new(), truncated: false))
+}
+
+/// What one feed row is, as the cases compare it: 1 the upload, 2 the `rebuild` run, 3 the
+/// `deploy` run, 0 anything else.
+fn rf_row_tag(item: repo_kernel.ActivityItem) -> u64 {
+    let titled = match view item.row.title {
+        Some(title) => string.from(title),
+        None => string.new(),
+    }
+    match item.row.kind {
+        Uploaded => if item.row.path == "static/uploads/ete-photo.png" && item.row.subject
+            == "uploads" && item.at_ms == RF_T + 10 && rf_sha_is(item.row.commit_sha, 31) {
+            1
+        } else {
+            0
+        },
+        Run => if item.row.path == "rebuild" && titled == "Rebuild posts" && item.at_ms == RF_T + 30 {
+            2
+        } else if item.row.path == "deploy" && titled == "Deploy site" && item.at_ms == RF_T + 20 {
+            3
+        } else {
+            0
+        },
+        _ => 0,
+    }
+}
+
+fn rf_run_is(tx: store.Tx, t: RdSimTables, key: String, id: Option[u64], status: u8,
+    conclusion: String) -> Result[bool, repo_kernel.Fault] {
+    let Some(row) = rd_sto(store.fetch(tx, t.k.action_runs, string.from(key)))? else {
+        return Ok(false)
+    }
+    let tag: u8 = match row.status {
+        Dispatching => 0,
+        InProgress => 1,
+        Completed => 2,
+        _ => 9,
+    }
+    let said = match view row.conclusion {
+        Some(c) => string.from(c),
+        None => string.new(),
+    }
+    Ok(row.workflow_run_id == id && tag == status && said == conclusion)
+}
+
+/// The feed: an uploaded media file once, the runs of configured actions, one cursor over both;
+/// the intake of `workflow_run`; an entry's `commit_ms`.
+fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let _ = rf_setup(mut tx, t)?
+    for _ in 0u64 .. 2 {
+        let mut items: List[iface.MirrorItem] = list.new()
+        list.push(mut items, rf_node("static/uploads/ete-photo.png", 32, 3))
+        rf_patch(mut tx, t, RF_T + 10, 31, Some(rd_uid_of(0)), take items)?
+    }
+    rf_run(mut tx, t, RF_T + 20, "r1", "deploy", "deploy.yml", None)?
+    rf_run(mut tx, t, RF_T + 30, "r2", "rebuild", "rebuild.yml", Some("posts"))?
+    rf_run(mut tx, t, RF_T + 40, "r3", "retired", "retired.yml", None)?
+    let image: u64 = 65536
+    let all = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(), None,
+        50)?
+    let mut tags: List[u64] = list.new()
+    for item in all {
+        let tag = rf_row_tag(item)
+        if tag != 0 {
+            list.push(mut tags, tag)
+        }
+        if let Run = item.row.kind {
+            if item.row.path == "retired" {
+                return Ok("a run of an action the config does not define is in the feed")
+            }
+        }
+    }
+    if list.len(tags) != 3 || tags[0] != 2 || tags[1] != 3 || tags[2] != 1 {
+        return Ok("the feed is not the rebuild run, the deploy run and one upload, newest first")
+    }
+    // The same three rows, one a page.
+    let mut before: Option[(u64, u64)] = None
+    let mut paged: List[u64] = list.new()
+    for _ in 0u64 .. 8 {
+        let page = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
+            before, 1)?
+        if list.len(page) != 1 {
+            break
+        }
+        let tag = rf_row_tag(page[0])
+        if tag != 0 {
+            list.push(mut paged, tag)
+        }
+        before = Some((page[0].at_ms, page[0].id))
+    }
+    if list.len(paged) != 3 || paged[0] != 2 || paged[1] != 3 || paged[2] != 1 {
+        return Ok("paging the feed one row at a time skipped or repeated a run or the upload")
+    }
+    // A run event binds the waiting run of its own workflow, and an older event changes nothing.
+    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 60, "d1", rf_run_event(900, "deploy.yml",
+        InProgress, None, RF_T + 60))?
+    if !rf_run_is(tx, t, "r1", Some(900), 1, "")? || !rf_run_is(tx, t, "r2", None, 0, "")? {
+        return Ok("a workflow_run event did not bind the dispatched run of its workflow, and only it")
+    }
+    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 70, "d2", rf_run_event(900, "deploy.yml",
+        Completed, Some("success"), RF_T + 70))?
+    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 80, "d3", rf_run_event(900, "deploy.yml",
+        InProgress, None, RF_T + 65))?
+    if !rf_run_is(tx, t, "r1", Some(900), 2, "success")? {
+        return Ok("a run is not at its newest event: completed, with its conclusion")
+    }
+    // A push that names an entry dates it.
+    let mut changed: List[String] = list.new()
+    list.push(mut changed, "posts/hello.json")
+    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 90, "d4", rf_push(50, take changed))?
+    let dated = match rd_sto(store.fetch(tx, t.k.deps.mirror.entries, (rd_branch(), string.from(
+        "posts"), string.from("posts/hello.json"))))? {
+        Some(row) => row.commit_ms == Some(RF_T + 90),
+        None => false,
+    }
+    if !dated {
+        return Ok("an entry a push changed does not carry the push's time as commit_ms")
+    }
+    Ok(string.new())
+}
+
+fn rf_entry(path: String) -> iface.EntryId {
+    Entry(string.from("posts"), string.from(path))
+}
+
+/// `translations` and `overview`.
+fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let _ = rf_setup(mut tx, t)?
+    rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
+    let image: u64 = 65536
+    for asked in 0u64 .. 2 {
+        let from = if asked == 0 {
+            "posts/hello.json"
+        } else {
+            "posts/hello.fr.json"
+        }
+        let got = repo_kernel.translations(tx, t.k, image, RF_T, rd_uid_of(1), rd_branch(),
+            rf_entry(from))?
+        if list.len(got) != 2 || got[0].locale != "en" || got[0].path != "posts/hello.json" ||
+            !rf_sha_is(Some(clone(got[0].sha)), 21) || got[1].locale != "fr" || got[1].path
+            != "posts/hello.fr.json" || !rf_sha_is(Some(clone(got[1].sha)), 22) {
+            return Ok("the siblings of a post are not its English and French files, asked from either")
+        }
+    }
+    if let Ok(_) = repo_kernel.translations(tx, t.k, image, RF_T, rf_stranger(), rd_branch(),
+        rf_entry("posts/hello.json")) {
+        return Ok("a user who was never admitted read an entry's siblings")
+    }
+    if let Ok(_) = repo_kernel.translations(tx, t.k, 80, RF_T, rd_uid_of(1), rd_branch(), rf_entry(
+        "posts/hello.json")) {
+        return Ok("siblings that do not fit the frame were answered instead of refused")
+    }
+    // The caller's own draft, titled from what they typed, and their own visits, newest first.
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, repo_kernel.DraftRef(uid: rd_uid_of(0),
+        branch: rd_branch(), entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
+        "{\"title\":\"Typed\"}")))?
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 20, rd_uid_of(0), rd_branch(), rf_entry(
+        "posts/hello.fr.json"), "Bonjour")?
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 30, rd_uid_of(0), rd_branch(), rf_entry(
+        "posts/hello.json"), "Hello")?
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 40, rd_uid_of(1), rd_branch(), rf_entry(
+        "posts/hello.json"), "Theirs")?
+    let mine = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
+        repo_kernel.json_fields)?
+    let drafted = list.len(mine.drafts) == 1 && mine.drafts[0].title == Some(string.from("Typed"))
+        && mine.drafts[0].updated_ms == RF_T + 10
+    if !drafted {
+        return Ok("the overview's drafts are not the caller's one draft under the title they typed")
+    }
+    if list.len(mine.visits) != 2 || mine.visits[0].title != Some(string.from("Hello")) ||
+        mine.visits[1].title != Some(string.from("Bonjour")) {
+        return Ok("the overview's visits are not the caller's own, newest first")
+    }
+    let theirs = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+        repo_kernel.json_fields)?
+    if list.len(theirs.drafts) != 0 || list.len(theirs.visits) != 1 {
+        return Ok("the overview showed one user another user's draft or visits")
+    }
+    Ok(string.new())
+}
+
+fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] waits {
+    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
+        ?=> |_| string.from("harness: no memory store")
+    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
+        "harness: schema refused")
+    let env = RfEnv(t: take t, part: part)
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[String, repo_kernel.Fault] {
+        if e.part == 0 {
+            rf_grants(mut tx, e.t)
+        } else if e.part == 1 {
+            rf_feed(mut tx, e.t)
+        } else {
+            rf_views(mut tx, e.t)
+        }
+    }) ?=> |_| string.from("harness: store.run failed")
+    match take outcome {
+        Committed(done) => if string.byte_len(done.value) == 0 {
+            Ok(())
+        } else {
+            let mut m = string.from(law)
+            string.push(mut m, ": ")
+            string.push(mut m, done.value)
+            Error(take m)
+        },
+        Aborted(undone) => match undone.value {
+            Refused(why) => {
+                let mut m = string.from(law)
+                string.push(mut m, ": the kernel refused a call the model allows: ")
+                match why {
+                    PermissionDenied(text) => string.push(mut m, text),
+                    NotFound(text) => string.push(mut m, text),
+                    Invalid(text) => string.push(mut m, text),
+                    Conflict(text) => string.push(mut m, text),
+                    Unavailable(text) => string.push(mut m, text),
+                    _ => string.push_u64(mut m, int.widen(rd_code_of(why))),
+                }
+                Error(take m)
+            },
+            Store(_) => Error(rd_fault(law, "a Store error aborted the case", 0)),
+        },
+        _ => Error(string.from("harness: the store refused a commit")),
+    }
+}
+
+/// Bug: an upload keeps the browser's file name where the root renames, or two retries of it
+/// name two paths; a media commit carries the wrong template, an unfilled token or the app as
+/// author where the root says the user; a grant is given for an extension the root forbids or
+/// to a user who was never admitted; a Repo takes a second seed, old facts, or a key set that
+/// no current Directory key signed.
+@test
+fn media_grant_follows_policy(c: Clock, r: Random) -> Result[(), String] waits {
+    rf_case(c, r, 0, "media_grant_follows_policy")
+}
+
+/// Bug: an action run never reaches the feed, or stays in it after its action left the config;
+/// a retried upload batch is listed twice; a cursor over runs and events skips or repeats a
+/// row; a `workflow_run` event binds another workflow's run or an older event undoes a newer
+/// one; an entry a push changed keeps no commit time.
+@test
+fn feed_shows_runs_and_uploads_once(c: Clock, r: Random) -> Result[(), String] waits {
+    rf_case(c, r, 1, "feed_shows_runs_and_uploads_once")
+}
+
+/// Bug: an entry's siblings depend on which locale's file was asked, miss the unmarked default
+/// file, or are answered to a stranger or cut short by the frame; the overview titles a draft
+/// from the mirror instead of the typed text, or shows one user another's visits.
+@test
+fn siblings_and_overview_are_the_callers(c: Clock, r: Random) -> Result[(), String] waits {
+    rf_case(c, r, 2, "siblings_and_overview_are_the_callers")
+}

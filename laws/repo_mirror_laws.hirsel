@@ -722,7 +722,7 @@ fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
             out.effects = replace(mut done.effects, list.new())
         },
         Ingest(delivery, event) => {
-            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, delivery, event)?
+            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, e.now, delivery, event)?
             out.reply = replace(mut done.reply, Done)
             out.effects = replace(mut done.effects, list.new())
             out.run = match done.run {
