@@ -1,5 +1,5 @@
 import { expect, test } from './test'
-import { configuration } from './github-fixture.server'
+import { configuration } from './fake-github/seed'
 
 test('raw files use the same CodeMirror editor and persist source exactly', async ({
   page,

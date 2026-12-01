@@ -189,7 +189,7 @@ test('Overview receives another tab’s draft even without first opening an edit
 test('editing a referenced entry refreshes its cached display label', async ({
   page,
 }) => {
-  const { configuration } = await import('./github-fixture.server')
+  const { configuration } = await import('./fake-github/seed')
   const marker =
     '      - name: related\n        label: Related post\n        type: reference\n        options:\n          collection: posts'
   const source = configuration.replace(

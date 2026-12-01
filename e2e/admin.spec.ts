@@ -8,7 +8,7 @@ import {
   collaboratorTable,
   userTable,
 } from '#/server/db/schema'
-import { configuration } from './github-fixture.server'
+import { configuration } from './fake-github/seed'
 
 const repository = '/github/pagescms/fixture/main'
 test.describe.configure({ mode: 'serial' })

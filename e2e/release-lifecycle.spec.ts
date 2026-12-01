@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test'
 import { expect, test } from './test'
-import { configuration } from './github-fixture.server'
+import { configuration } from './fake-github/seed'
 
 test.setTimeout(60_000)
 

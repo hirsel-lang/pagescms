@@ -157,7 +157,7 @@ test('server validation after a configuration change stays inline without duplic
   page,
   context,
 }) => {
-  const { configuration } = await import('./github-fixture.server')
+  const { configuration } = await import('./fake-github/seed')
   await page.goto(
     '/github/pagescms/fixture/main/collection/posts/entry/content/posts/hello.md',
   )
@@ -199,7 +199,7 @@ test('server errors for fields absent from the loaded form remain visible', asyn
   page,
   context,
 }) => {
-  const { configuration } = await import('./github-fixture.server')
+  const { configuration } = await import('./fake-github/seed')
   await page.goto(
     '/github/pagescms/fixture/main/collection/posts/entry/content/posts/hello.md',
   )
