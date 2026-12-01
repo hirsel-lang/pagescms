@@ -74,6 +74,9 @@ export function useMediaDirectory(name: string, folder: string, page: number) {
     branch,
     name,
     folder,
+    search: '',
+    sort: '',
+    dir: { tag: 'Asc' },
     page,
     size: MEDIA_PAGE_SIZE,
   })
