@@ -216,6 +216,8 @@ Note (F4, SPA pages): the pages call `admin_allowlist(search, page)` (upstream's
 
 Note (11027, iface): `iface.image_max_of(max_frame)` is the one frame bound both kernels page under, and `AuthError.OAuthCallback(CallbackFailure)` carries the §3.10 E5 codes `invalid_code`, `unable_to_get_user_info`, `email_not_found` and `internal_server_error`. `RepoCall.CollabRevoke(op, CollabMatch)` and the op body `RevokeCollaborators(CollabMatch, repos)` end the members of a repository whose installation was removed, or that was transferred, in the Repo's own transaction (D4), as upstream's `revokeCollaborators` does; §2.8 did not list it.
 
+Note (11028, iface): `PushEvent.head_ms` is the push payload's `head_commit.timestamp`, so an entry's `commit_ms` is the head commit's date and not the delivery's arrival.
+
 #### Raw HTTP routes
 
 Raw routes exist where a cookie is set or cleared, where a third party calls, or where

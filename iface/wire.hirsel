@@ -58,12 +58,14 @@ pub type RepositoryEvent: codec + send {
 
 /// `push` to `refs/heads/<branch>`. The three path lists are the union over the delivery's
 /// commits. Above 3,000 paths, or when they would take the event over 64 KiB, they are empty and `truncated` is
-/// set, which forces a tree sync.
+/// set, which forces a tree sync. `head_ms` is the payload's `head_commit.timestamp`: when the
+/// commit `after` was made. A push that deletes the branch has none.
 pub type PushEvent: codec + send {
     repo: RepoRef,
     branch: String,
     before: Option[Sha],
     after: Option[Sha],
+    head_ms: Option[u64],
     added: List[String],
     modified: List[String],
     removed: List[String],
