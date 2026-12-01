@@ -12,7 +12,7 @@
 //                               another's flag (`Replace` as `Write`), an action run by a member
 //                               it was not delegated to, and a permission the shell reports that
 //                               the call it stands for refuses.
-type Tables = repo_kernel.DraftTables
+type RlTables = DraftTables
 
 fn ra_done[R, E](take outcome: store.Outcome[R, E]) -> R {
     let Committed(take d) = take outcome else {
@@ -22,11 +22,11 @@ fn ra_done[R, E](take outcome: store.Outcome[R, E]) -> R {
     take value
 }
 
-fn open_repo() -> (store.Db, Tables) waits {
+fn open_repo() -> (store.Db, RlTables) waits {
     let (c, _) = provide.clock(1000, 100)
     let mut db = result.unwrap(store.memory(c, provide.random(7), store.writer_opening(Memory,
         134217728, store.default_settings())))
-    let t = result.unwrap(store.bind_declaration(mut db, Migrate, repo_kernel.declare_repo))
+    let t = result.unwrap(store.bind_declaration(mut db, Migrate, declare_repo))
     (take db, take t)
 }
 
@@ -40,96 +40,96 @@ fn ra_email(text: String) -> iface.Email {
 
 /// The Caller of a Directory-only entry, and of a call by the user `who`.
 fn ra_directory() -> store.Caller {
-    store.Caller(issuer: 3u8, subject: string.into_bytes(string.from(repo_kernel.DIRECTORY)))
+    store.Caller(issuer: 3u8, subject: string.into_bytes(string.from(DIRECTORY)))
 }
 
 fn ra_user(who: String) -> store.Caller {
     store.Caller(issuer: 3u8, subject: string.into_bytes(string.from(who)))
 }
 
-fn ra_dir(p: repo_kernel.Principal) -> repo_kernel.Directory in p {
-    match repo_kernel.directory(p) {
+fn ra_dir(p: Principal) -> Directory in p {
+    match directory(p) {
         Ok(take d) => take d,
         Error(_) => fail("the Directory's Caller was refused as the Directory"),
     }
 }
 
-fn admission(who: String, mail: String, source: iface.Source, version: u64) -> iface.Admission {
+fn rl_admission(who: String, mail: String, source: iface.Source, version: u64) -> iface.Admission {
     iface.Admission(uid: ra_uid(who), name: string.from(who), image: string.new(), email: ra_email(
         mail), email_verified: true, github_login: None, source: source, version: version,
         good_until_ms: 900000)
 }
 
-fn admit(mut db: store.Db, t: Tables, take a: iface.Admission) -> iface.RepoReply waits {
+fn ra_admit(mut db: store.Db, t: RlTables, take a: iface.Admission) -> iface.RepoReply waits {
     let env = (store.copy_env(t), take a)
-    let (take reply, _) = ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_directory(),
-        take env, fn(mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.Admission)) ->
-        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
-        repo_kernel.admit(mut tx, e.0 .deps.access, ra_dir(p), e.1)
+    let (take reply, _) = ra_done(result.unwrap(as_runner(mut db, None, ra_directory(), take env,
+        fn(mut tx: store.Tx, p: Principal, e: (RlTables, iface.Admission)) -> Result[(
+        iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        admit(mut tx, e.0, ra_dir(p), e.1)
     })))
     take reply
 }
 
-fn revoke(mut db: store.Db, t: Tables, who: String, version: u64) -> iface.RepoReply waits {
+fn ra_revoke(mut db: store.Db, t: RlTables, who: String, version: u64) -> iface.RepoReply waits {
     let env = (store.copy_env(t), ra_uid(who), version)
-    ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_directory(), take env, fn(
-        mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.Uid, u64)) -> Result[
-        iface.RepoReply, store.Error] {
-        repo_kernel.revoke(mut tx, e.0 .deps.access, ra_dir(p), e.1, e.2)
+    ra_done(result.unwrap(as_runner(mut db, None, ra_directory(), take env, fn(mut tx: store.Tx,
+        p: Principal, e: (RlTables, iface.Uid, u64)) -> Result[iface.RepoReply, store.Error] {
+        revoke(mut tx, e.0, ra_dir(p), e.1, e.2)
     })))
 }
 
-fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.RepoReply waits {
+fn ra_collab_put(mut db: store.Db, t: RlTables, op: String, mail: String) -> iface.RepoReply waits {
     collab_put_under(mut db, t, op, mail, 1, 2)
 }
 
 /// An invitation made under one installation while the repository had one owner.
-fn collab_put_under(mut db: store.Db, t: Tables, op: String, mail: String, installation: u64,
+fn collab_put_under(mut db: store.Db, t: RlTables, op: String, mail: String, installation: u64,
     owner: u64) -> iface.RepoReply waits {
     collab_put_as(mut db, t, op, mail, installation, owner, iface.collaborator())
 }
 
 /// The same invitation, of a member with `role`.
-fn collab_put_as(mut db: store.Db, t: Tables, op: String, mail: String, installation: u64,
+fn collab_put_as(mut db: store.Db, t: RlTables, op: String, mail: String, installation: u64,
     owner: u64, take role: iface.Role) -> iface.RepoReply waits {
     let mut items: List[iface.CollabItem] = list.new()
     list.push(mut items, iface.CollabItem(email: ra_email(mail), uid: None, name: None,
         invited_by: ra_uid("manager"), installation_id: installation, owner_id: owner,
         role: take role))
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
-    let (take reply, _) = ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_directory(),
-        take env, fn(mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.DirOp, List[
-        iface.CollabItem])) -> Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
-        repo_kernel.collab_put(mut tx, e.0 .deps.access, ra_dir(p), e.1, e.2, 5000)
+    let (take reply, _) = ra_done(result.unwrap(as_runner(mut db, None, ra_directory(), take env,
+        fn(mut tx: store.Tx, p: Principal, e: (RlTables, iface.DirOp, List[iface.CollabItem])) ->
+        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        collab_put(mut tx, e.0, ra_dir(p), e.1, e.2, 5000)
     })))
     take reply
 }
 
-fn collab_remove(mut db: store.Db, t: Tables, op: String, mail: String) waits {
+fn ra_collab_remove(mut db: store.Db, t: RlTables, op: String, mail: String) waits {
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), ra_email(mail))
-    let _ = ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_directory(), take env, fn(
-        mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.DirOp, iface.Email)) ->
-        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
-        repo_kernel.collab_remove(mut tx, e.0 .deps.access, ra_dir(p), e.1, e.2, 6000)
+    let _ = ra_done(result.unwrap(as_runner(mut db, None, ra_directory(), take env, fn(
+        mut tx: store.Tx, p: Principal, e: (RlTables, iface.DirOp, iface.Email)) -> Result[(
+        iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        collab_remove(mut tx, e.0, ra_dir(p), e.1, e.2, 6000)
     })))
 }
 
-fn collab_revoke(mut db: store.Db, t: Tables, op: String, take which: iface.CollabMatch) waits {
+fn ra_collab_revoke(mut db: store.Db, t: RlTables, op: String,
+    take which: iface.CollabMatch) waits {
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take which)
-    let _ = ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_directory(), take env, fn(
-        mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.DirOp, iface.CollabMatch)) ->
-        Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
-        repo_kernel.collab_revoke(mut tx, e.0 .deps.access, ra_dir(p), e.1, e.2, 7000)
+    let _ = ra_done(result.unwrap(as_runner(mut db, None, ra_directory(), take env, fn(
+        mut tx: store.Tx, p: Principal, e: (RlTables, iface.DirOp, iface.CollabMatch)) -> Result[(
+        iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        collab_revoke(mut tx, e.0, ra_dir(p), e.1, e.2, 7000)
     })))
 }
 
 /// The `collaborators` view as the manager sees it, one line a member.
-fn ra_listed(mut db: store.Db, t: Tables) -> String waits {
+fn ra_listed(mut db: store.Db, t: RlTables) -> String waits {
     let env = store.copy_env(t)
-    let rows = ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_user("manager"),
-        take env, fn(mut tx: store.Tx, p: repo_kernel.Principal, e: Tables) -> Result[Result[List[
-        repo_kernel.Member], iface.Refusal], store.Error] {
-        Ok(repo_kernel.collaborators_list(tx, e.deps.access, p, 2000))
+    let rows = ra_done(result.unwrap(as_runner(mut db, None, ra_user("manager"), take env, fn(
+        mut tx: store.Tx, p: Principal, e: RlTables) -> Result[Result[List[Member], iface.Refusal],
+        store.Error] {
+        Ok(collaborators_list(tx, e, p, 2000))
     })))
     let Ok(members) = rows else {
         fail("the manager was refused the collaborators view")
@@ -151,29 +151,27 @@ fn ra_listed(mut db: store.Db, t: Tables) -> String waits {
 
 /// What the kernel's proofs say of one call: the caller's capability set (`caller`) and what
 /// `authorize` allowed (its path and destination), or the refusal.
-type RaAnswer = Result[(repo_kernel.Can, repo_kernel.Decision), iface.Refusal]
+type RaAnswer = Result[(Can, Decision), iface.Refusal]
 
 /// Asks `what` on `main` as the user `who`, with `config` as `main`'s parsed `.pages.yml`.
-fn ra_ask(mut db: store.Db, t: Tables, who: String, config: iface.Config,
-    take what: repo_kernel.Ask) -> RaAnswer waits {
+fn ra_ask(mut db: store.Db, t: RlTables, who: String, config: iface.Config, take what: Ask) ->
+    RaAnswer waits {
     let held: iface.Config = clone(config)
     let env = (store.copy_env(t), take held, take what)
-    ra_done(result.unwrap(repo_kernel.as_runner(mut db, None, ra_user(who), take env, fn(
-        mut tx: store.Tx, p: repo_kernel.Principal, e: (Tables, iface.Config, repo_kernel.Ask)) ->
-        Result[RaAnswer, store.Error] {
+    ra_done(result.unwrap(as_runner(mut db, None, ra_user(who), take env, fn(mut tx: store.Tx,
+        p: Principal, e: (RlTables, iface.Config, Ask)) -> Result[RaAnswer, store.Error] {
         store.put(mut tx, e.0 .deps.mirror.configs, string.from("main"), iface.ConfigRow(
             sha: iface.Sha(hex: string.new()), version: 0, config: Some(clone(e.1)),
             errors: list.new(), checked_ms: 0))?
-        let can = match repo_kernel.caller(tx, e.0 .deps.access, p, 2000) {
-            Ok(take w) => repo_kernel.can_of(w),
+        let can = match caller(tx, e.0, p, 2000) {
+            Ok(take w) => can_of(w),
             Error(take why) => return Ok(Error(take why)),
         }
-        let decided = match repo_kernel.authorize(tx, e.0, p, 2000, "main", clone(e.2)) {
-            Ok(take g) => repo_kernel.Decision(path: repo_kernel.allowed_path(g),
-                dest: repo_kernel.allowed_dest(g)),
+        let verdict = match authorize(tx, e.0, p, 2000, "main", clone(e.2)) {
+            Ok(take g) => Decision(path: allowed_path(g), dest: allowed_dest(g)),
             Error(take why) => return Ok(Error(take why)),
         }
-        Ok(Ok((take can, take decided)))
+        Ok(Ok((take can, take verdict)))
     })))
 }
 
@@ -189,8 +187,8 @@ fn added_one(reply: iface.RepoReply) -> bool {
 }
 
 /// One request of every kind a member may make under `site_config`.
-fn member_asks() -> List[repo_kernel.Ask] {
-    let mut out: List[repo_kernel.Ask] = list.new()
+fn member_asks() -> List[Ask] {
+    let mut out: List[Ask] = list.new()
     list.push(mut out, Open)
     list.push(mut out, Listing("posts", ""))
     list.push(mut out, Entry(Look, "posts", "content/posts/a.md"))
@@ -209,7 +207,7 @@ fn member_asks() -> List[repo_kernel.Ask] {
     take out
 }
 
-fn expect_all(mut db: store.Db, t: Tables, who: String, config: iface.Config, granted: bool,
+fn expect_all(mut db: store.Db, t: RlTables, who: String, config: iface.Config, granted: bool,
     when: String) waits {
     let asks = member_asks()
     let mut i = 0u64
@@ -233,26 +231,26 @@ fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
     let (take opened, t) = open_repo()
     let mut db = take opened
     let config = site_config()
-    let _ = admit(mut db, t, admission("manager", "boss@x.io", User, 1))
-    let first = collab_put(mut db, t, "op-1", "ann@x.io")
+    let _ = ra_admit(mut db, t, rl_admission("manager", "boss@x.io", User, 1))
+    let first = ra_collab_put(mut db, t, "op-1", "ann@x.io")
     // An invitation is pending until its user exists; then the list shows their avatar.
     if ra_listed(mut db, t) != "ann@x.io invited, no image; " {
         fail("an invitation nobody has taken up is not listed as invited")
     }
-    let mut ann = admission("ann", "ann@x.io", Installation, 2)
+    let mut ann = rl_admission("ann", "ann@x.io", Installation, 2)
     ann.image = "https://img.test/ann"
-    let _ = admit(mut db, t, take ann)
+    let _ = ra_admit(mut db, t, take ann)
     if ra_listed(mut db, t) != "ann@x.io joined as ann, https://img.test/ann; " {
         fail("a member who signed in is not listed as joined with their avatar")
     }
     expect_all(mut db, t, "ann", config, true, "a member is refused before removal")
-    collab_remove(mut db, t, "op-2", "ann@x.io")
+    ra_collab_remove(mut db, t, "op-2", "ann@x.io")
     expect_all(mut db, t, "ann", config, false, "a removed member is still served")
     // A token minted just before the removal delivers its admission after it.
-    let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 3))
+    let _ = ra_admit(mut db, t, rl_admission("ann", "ann@x.io", Installation, 3))
     expect_all(mut db, t, "ann", config, false, "a late admission restored a removed member")
     // The Directory retries the invite op it never saw answered.
-    let again = collab_put(mut db, t, "op-1", "ann@x.io")
+    let again = ra_collab_put(mut db, t, "op-1", "ann@x.io")
     if !added_one(first) || !added_one(again) {
         fail("a retried invite answered differently from its first run")
     }
@@ -261,29 +259,29 @@ fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
         fail("removing a member refused the manager")
     }
     // Membership is the row, not a flag about the user: a new invite serves them again.
-    let _ = collab_put(mut db, t, "op-3", "ann@x.io")
+    let _ = ra_collab_put(mut db, t, "op-3", "ann@x.io")
     expect_all(mut db, t, "ann", config, true, "a re-invited member is refused")
     // Access ends when what granted it ends, as upstream revokes: a deleted installation takes
     // the members invited under it and no others.
     let _ = collab_put_under(mut db, t, "op-4", "bea@x.io", 7, 2)
-    let _ = admit(mut db, t, admission("bea", "bea@x.io", Installation, 1))
+    let _ = ra_admit(mut db, t, rl_admission("bea", "bea@x.io", Installation, 1))
     let _ = collab_put_under(mut db, t, "op-5", "cy@x.io", 1, 3)
-    let _ = admit(mut db, t, admission("cy", "cy@x.io", Installation, 1))
-    collab_revoke(mut db, t, "op-6", OfInstallation(7))
+    let _ = ra_admit(mut db, t, rl_admission("cy", "cy@x.io", Installation, 1))
+    ra_collab_revoke(mut db, t, "op-6", OfInstallation(7))
     expect_all(mut db, t, "bea", config, false, "a member of a deleted installation is served")
     expect_all(mut db, t, "ann", config, true, "a deleted installation took another's member")
-    let _ = admit(mut db, t, admission("bea", "bea@x.io", Installation, 2))
+    let _ = ra_admit(mut db, t, rl_admission("bea", "bea@x.io", Installation, 2))
     expect_all(mut db, t, "bea", config, false, "a late admission restored a revoked member")
     // A transfer to owner 3 ends the members invited under any earlier owner.
-    collab_revoke(mut db, t, "op-7", NotOfOwner(3))
+    ra_collab_revoke(mut db, t, "op-7", NotOfOwner(3))
     expect_all(mut db, t, "ann", config, false, "a member of the old owner outlived a transfer")
     expect_all(mut db, t, "cy", config, true, "a transfer took the new owner's member")
     // The Directory retries the revocation it never saw answered, after a new invitation.
     let _ = collab_put_under(mut db, t, "op-8", "ann@x.io", 1, 2)
-    collab_revoke(mut db, t, "op-7", NotOfOwner(3))
+    ra_collab_revoke(mut db, t, "op-7", NotOfOwner(3))
     expect_all(mut db, t, "ann", config, true, "a retried revocation took a later invitation")
     // A repository taken out of the installation keeps no member.
-    collab_revoke(mut db, t, "op-9", AllMembers)
+    ra_collab_revoke(mut db, t, "op-9", AllMembers)
     expect_all(mut db, t, "ann", config, false, "a member outlived the repository's removal")
     expect_all(mut db, t, "cy", config, false, "a member outlived the repository's removal")
     if ra_listed(mut db, t) != "" {
@@ -353,9 +351,9 @@ fn old_admission_is_inert() -> Result[(), store.Error] waits {
             k = 0
             while k < length {
                 if steps[k].0 {
-                    let _ = admit(mut db, t, admission(who, "x@x.io", User, steps[k].1))
+                    let _ = ra_admit(mut db, t, rl_admission(who, "x@x.io", User, steps[k].1))
                 } else {
-                    let _ = revoke(mut db, t, who, steps[k].1)
+                    let _ = ra_revoke(mut db, t, who, steps[k].1)
                 }
                 k += 1
             }
@@ -375,7 +373,7 @@ fn old_admission_is_inert() -> Result[(), store.Error] waits {
     Ok(())
 }
 
-fn locales() -> List[iface.Locale] {
+fn rl_locales() -> List[iface.Locale] {
     let mut out: List[iface.Locale] = list.new()
     list.push(mut out, iface.Locale(code: string.from("en"), label: None))
     list.push(mut out, iface.Locale(code: string.from("fr"), label: None))
@@ -383,7 +381,7 @@ fn locales() -> List[iface.Locale] {
 }
 
 fn files_i18n(take rule: iface.I18nPath) -> Option[iface.ContentI18n] {
-    Some(iface.ContentI18n(scheme: Files, default: Some(string.from("en")), locales: locales(),
+    Some(iface.ContentI18n(scheme: Files, default: Some(string.from("en")), locales: rl_locales(),
         path: Some(take rule)))
 }
 
@@ -414,9 +412,9 @@ fn name_rule(position: iface.AffixPosition, omit: bool) -> Option[iface.ContentI
 fn policy_config(subfolders: bool, able: bool, take i18n: Option[iface.ContentI18n],
     take extensions: Option[List[String]]) -> Option[iface.Config] {
     let mut items: List[iface.ContentItem] = list.new()
-    list.push(mut items, content("posts", Collection, "content/posts", "md", subfolders, able, able,
-        able, take i18n))
-    list.push(mut items, content("about", File, "content/a.md", "md", false, true, true, true,
+    list.push(mut items, rl_content("posts", Collection, "content/posts", "md", subfolders, able,
+        able, able, take i18n))
+    list.push(mut items, rl_content("about", File, "content/a.md", "md", false, true, true, true,
         None))
     let mut roots: List[iface.MediaRoot] = list.new()
     list.push(mut roots, ra_media("images", "static", take extensions))
@@ -425,7 +423,7 @@ fn policy_config(subfolders: bool, able: bool, take i18n: Option[iface.ContentI1
 
 fn policy_configs() -> List[Option[iface.Config]] {
     let mut out: List[Option[iface.Config]] = list.new()
-    list.push(mut out, policy_config(true, true, None, Some(strings("png", "jpg"))))
+    list.push(mut out, policy_config(true, true, None, Some(rl_strings("png", "jpg"))))
     list.push(mut out, policy_config(false, false, None, None))
     list.push(mut out, policy_config(true, true, name_rule(Suffix, true), None))
     list.push(mut out, policy_config(true, true, name_rule(Prefix, false), None))
@@ -438,7 +436,7 @@ fn policy_configs() -> List[Option[iface.Config]] {
     take out
 }
 
-fn words(text: String) -> List[String] {
+fn rl_words(text: String) -> List[String] {
     let mut out: List[String] = list.new()
     let mut piece = string.new()
     let mut at = 0u64
@@ -458,9 +456,9 @@ fn words(text: String) -> List[String] {
 /// Folders around the configured roots (inside, beside, sharing a string prefix, with a locale
 /// folder at each insertion point) joined with file names of each shape, some not canonical.
 fn policy_paths() -> List[String] {
-    let dirs = words(
+    let dirs = rl_words(
         " content content/posts content/posts/guides content/posts2 content/fr/posts fr/content/posts content/posts/fr content/posts/fr/guides content/posts/guides/fr content/posts/en posts static static/img static2")
-    let names = words(
+    let names = rl_words(
         " a.md a.fr.md fr.a.md a.en.md en.a.md fr.md a.MD a.txt a .md a.png a.JPG .gitkeep ../a.md ./a.md /a.md")
     let mut out: List[String] = list.new()
     let mut d = 0u64
@@ -487,7 +485,7 @@ fn or_refused(take answer: Option[String]) -> String {
     }
 }
 
-fn shown(answer: Result[repo_kernel.Decision, iface.Refusal]) -> Option[String] {
+fn rl_shown(answer: Result[Decision, iface.Refusal]) -> Option[String] {
     match answer {
         Ok(allowed) => {
             let mut out = string.from(allowed.path)
@@ -502,10 +500,10 @@ fn shown(answer: Result[repo_kernel.Decision, iface.Refusal]) -> Option[String] 
 }
 
 fn agree(config: Option[iface.Config], at: u64, kind: String, a: String, b: String,
-    take what: repo_kernel.Ask) {
+    take what: Ask) {
     let member = iface.collaborator()
-    let got = shown(repo_kernel.decide(config, Member(clone(member)), what))
-    let want = model(config, Some(take member), what)
+    let got = rl_shown(decide(config, Member(clone(member)), what))
+    let want = rl_model(config, Some(take member), what)
     if got != want {
         let mut text = string.from("config ")
         string.push_u64(mut text, at)
@@ -523,8 +521,8 @@ fn agree(config: Option[iface.Config], at: u64, kind: String, a: String, b: Stri
     }
 }
 
-fn expect(config: Option[iface.Config], take what: repo_kernel.Ask, want: String) {
-    let got = or_refused(shown(repo_kernel.decide(config, Member(iface.collaborator()), what)))
+fn expect(config: Option[iface.Config], take what: Ask, want: String) {
+    let got = or_refused(rl_shown(decide(config, Member(iface.collaborator()), what)))
     if got != want {
         let mut text = string.from("expected ")
         string.push(mut text, want)
@@ -538,7 +536,7 @@ fn expect(config: Option[iface.Config], take what: repo_kernel.Ask, want: String
 fn policy_is_per_path() -> Result[(), store.Error] {
     let configs = policy_configs()
     let paths = policy_paths()
-    let targets = words(
+    let targets = rl_words(
         "content/posts/b.md content/posts/b.fr.md content/posts/guides/b.md content/posts/fr/b.md content/fr/posts/b.md fr/content/posts/b.md content/posts2/b.md content/posts/b.txt content/a.md static/b.png static/img/b.JPG static2/b.png static/b static")
     let mut c = 0u64
     while c < list.len(configs) {
@@ -599,8 +597,8 @@ fn policy_is_per_path() -> Result[(), store.Error] {
     expect(view configs[7], Entry(Look, "posts", "content/fr/posts/guides/about.md"),
         "content/fr/posts/guides/about.md|")
     // Managing is a manager's, whatever the configuration and the role.
-    if shown(repo_kernel.decide(plain, Manager, Manage)) != model(plain, None, Manage) || shown(
-        repo_kernel.decide(plain, Member(iface.collaborator()), Manage)) != None {
+    if rl_shown(decide(plain, Manager, Manage)) != rl_model(plain, None, Manage) || rl_shown(decide(
+        plain, Member(iface.collaborator()), Manage)) != None {
         fail("only a GitHub user with push access manages the repository")
     }
     Ok(())
@@ -636,11 +634,11 @@ fn ra_roles() -> List[iface.Role] {
         list.push(mut out, ra_role(255 - bit, list.new()))
         bit = bit * 2
     }
-    list.push(mut out, ra_role(16, strings("deploy", "")))
+    list.push(mut out, ra_role(16, rl_strings("deploy", "")))
     take out
 }
 
-fn ra_role_asks() -> List[repo_kernel.Ask] {
+fn ra_role_asks() -> List[Ask] {
     let mut out = member_asks()
     list.push(mut out, Manage)
     list.push(mut out, Run("deploy"))
@@ -659,25 +657,25 @@ fn ra_role_fail(what: String, at: u64, ask: u64) {
 
 /// Asks everything as `who` through the tables and compares each decision, and the permissions
 /// the shell reports for that caller, with the model's for `role` (`None`: a manager).
-fn ra_role_agrees(mut db: store.Db, t: Tables, who: String, config: iface.Config, role: Option[
+fn ra_role_agrees(mut db: store.Db, t: RlTables, who: String, config: iface.Config, role: Option[
     iface.Role], at: u64) waits {
     let held: Option[iface.Config] = Some(clone(config))
     let asks = ra_role_asks()
     let mut i = 0u64
     while i < list.len(asks) {
-        let decided: Result[repo_kernel.Decision, iface.Refusal] = match ra_ask(mut db, t, who,
-            config, clone(asks[i])) {
+        let verdict: Result[Decision, iface.Refusal] = match ra_ask(mut db, t, who, config, clone(
+            asks[i])) {
             Ok((_, take allowed)) => Ok(take allowed),
             Error(take why) => Error(take why),
         }
-        let denied = match decided {
+        let denied = match verdict {
             Error(PermissionDenied(_)) => true,
             _ => false,
         }
         if denied == m_can(role, asks[i]) {
             ra_role_fail("a role's operation was decided against the role", at, i)
         }
-        if shown(decided) != model(held, role, asks[i]) {
+        if rl_shown(verdict) != rl_model(held, role, asks[i]) {
             ra_role_fail("a decision differs from the model's", at, i)
         }
         i += 1
@@ -685,7 +683,7 @@ fn ra_role_agrees(mut db: store.Db, t: Tables, who: String, config: iface.Config
     let Ok((seen, _)) = ra_ask(mut db, t, who, config, Open) else {
         fail("an admitted caller was refused")
     }
-    let p = repo_kernel.permissions(held, seen)
+    let p = permissions(held, seen)
     let runnable: String = if m_can(role, Run("deploy")) {
         "deploy"
     } else {
@@ -711,7 +709,7 @@ fn role_is_the_capability_set() -> Result[(), store.Error] waits {
     let mut db = take opened
     let mut config = site_config()
     list.push(mut config.actions, ra_action("deploy"))
-    let _ = admit(mut db, t, admission("manager", "boss@x.io", User, 1))
+    let _ = ra_admit(mut db, t, rl_admission("manager", "boss@x.io", User, 1))
     ra_role_agrees(mut db, t, "manager", config, None, 0)
     // Every member is in the table at once, each under their own role.
     let roles = ra_roles()
@@ -724,7 +722,7 @@ fn role_is_the_capability_set() -> Result[(), store.Error] waits {
         let mut op = string.from("op-")
         string.push_u64(mut op, i)
         let _ = collab_put_as(mut db, t, op, mail, 1, 2, clone(roles[i]))
-        let _ = admit(mut db, t, admission(who, mail, Installation, 1))
+        let _ = ra_admit(mut db, t, rl_admission(who, mail, Installation, 1))
         i += 1
     }
     i = 0
@@ -741,4 +739,24 @@ fn ra_join(parts: List[String], sep: String) -> String {
     let mut out = string.new()
     string.join(mut out, parts, sep)
     out
+}
+
+// ---- The Store's owner, the laws' stand-in for the Callers they name --------------------------
+/// A token only these laws hold, so only they mint a Principal for any Caller they like.
+scoped type Owner {
+    at: u8
+}
+
+/// One transaction of `db` in which the laws make calls as the Callers they name.
+fn as_owner[E: inert, R, A](mut db: store.Db, steps: Option[u64], take env: E, body: fn(
+    mut store.Tx, Owner, E) -> Result[R, A]) -> Result[store.Outcome[R, A], store.Error] waits {
+    store.run(mut db, steps, (take env, body), fn(mut tx: store.Tx, e: (E, fn(mut store.Tx, Owner,
+        E) -> Result[R, A])) -> Result[R, A] {
+        (e.1)(mut tx, Owner(at: 0u8), e.0)
+    })
+}
+
+/// The Principal of a call the owner makes as `who`.
+fn principal(o: Owner, take who: store.Caller) -> Principal in o {
+    Principal(who: take who)
 }

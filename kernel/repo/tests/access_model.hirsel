@@ -1,7 +1,7 @@
 // Configs and the policy model of the K3 laws. The model is written from upstream's
 // documentation of paths, operations and separate-file localization, by segments, and never
 // calls the kernel.
-fn no_commit() -> iface.Commit {
+fn rl_no_commit() -> iface.Commit {
     iface.Commit(templates: iface.CommitTemplates(create: None, update: None, delete: None,
         rename: None), allow_custom_message: None, identity: None)
 }
@@ -12,27 +12,27 @@ fn no_view() -> iface.View {
         default_order: None)
 }
 
-fn content(name: String, kind: iface.ContentKind, path: String, ext: String, subfolders: bool,
+fn rl_content(name: String, kind: iface.ContentKind, path: String, ext: String, subfolders: bool,
     create: bool, rename: bool, delete: bool, take i18n: Option[iface.ContentI18n]) ->
     iface.ContentItem {
     iface.ContentItem(name: string.from(name), label: string.from(name), icon: None, kind: kind,
         path: string.from(path), format: Raw, extension: string.from(ext), delimiters: None,
         filename: None, filename_field: None, subfolders: subfolders, exclude: list.new(),
         large: false, operations: iface.Operations(create: create, rename: rename, delete: delete),
-        listing: no_view(), fields: list.new(), list: false, i18n: take i18n, commit: no_commit(),
-        actions: list.new())
+        listing: no_view(), fields: list.new(), list: false, i18n: take i18n,
+        commit: rl_no_commit(), actions: list.new())
 }
 
 fn ra_media(name: String, input: String, take extensions: Option[List[String]]) -> iface.MediaRoot {
     iface.MediaRoot(name: string.from(name), label: string.from(name), icon: None,
         input: string.from(input), output: string.from("/"), path: None,
-        extensions: take extensions, rename: Keep, commit: no_commit(), actions: list.new())
+        extensions: take extensions, rename: Keep, commit: rl_no_commit(), actions: list.new())
 }
 
 fn config_of(take items: List[iface.ContentItem], take roots: List[iface.MediaRoot]) ->
     iface.Config {
     iface.Config(content: take items, media: take roots, actions: list.new(),
-        settings: iface.Settings(config: true, cache: true, merge: None, commit: no_commit()),
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: rl_no_commit()),
         i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new()))
 }
 
@@ -42,7 +42,7 @@ fn ra_action(name: String) -> iface.Action {
         ref_name: None, cancelable: false, scope: None, confirm: Off, fields: list.new())
 }
 
-fn strings(a: String, b: String) -> List[String] {
+fn rl_strings(a: String, b: String) -> List[String] {
     let mut out: List[String] = list.new()
     list.push(mut out, string.from(a))
     if b != "" {
@@ -55,10 +55,10 @@ fn strings(a: String, b: String) -> List[String] {
 /// under `static` for PNG and JPEG files.
 fn site_config() -> iface.Config {
     let mut items: List[iface.ContentItem] = list.new()
-    list.push(mut items, content("posts", Collection, "content/posts", "md", true, true, true, true,
-        None))
+    list.push(mut items, rl_content("posts", Collection, "content/posts", "md", true, true, true,
+        true, None))
     let mut roots: List[iface.MediaRoot] = list.new()
-    list.push(mut roots, ra_media("images", "static", Some(strings("png", "jpg"))))
+    list.push(mut roots, ra_media("images", "static", Some(rl_strings("png", "jpg"))))
     config_of(take items, take roots)
 }
 
@@ -511,15 +511,15 @@ fn m_media_file(root: iface.MediaRoot, raw: String) -> Option[String] {
     if let Some(allowed) = view root.extensions {
         if list.len(allowed) > 0 {
             let ext = m_extension(path)
-            let mut listed = false
+            let mut t_listed = false
             let mut i = 0u64
             while i < list.len(allowed) {
                 if lowercase(allowed[i]) == ext {
-                    listed = true
+                    t_listed = true
                 }
                 i += 1
             }
-            if !listed {
+            if !t_listed {
                 return None
             }
         }
@@ -553,7 +553,7 @@ fn m_listed(names: List[String], name: String) -> bool {
 
 /// Whether the caller holds the operation `what` needs. `role` is a member's; `None` is a
 /// manager.
-fn m_can(role: Option[iface.Role], what: repo_kernel.Ask) -> bool {
+fn m_can(role: Option[iface.Role], what: Ask) -> bool {
     let Some(r) = view role else {
         return true
     }
@@ -616,8 +616,7 @@ fn m_action(config: iface.Config, name: String) -> bool {
 
 /// The model's answer for a caller with `role` (`None`: a manager): `None` refused, else the
 /// allowed path, `|`, and a move's destination.
-fn model(config: Option[iface.Config], role: Option[iface.Role], what: repo_kernel.Ask) -> Option[
-    String] {
+fn rl_model(config: Option[iface.Config], role: Option[iface.Role], what: Ask) -> Option[String] {
     if !m_can(role, what) {
         return None
     }

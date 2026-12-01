@@ -168,9 +168,9 @@ pub fn activity_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: 
 /// `MirrorApply`, whole: the mirror's part (`mirror_apply`) and, for a `Patch` batch that names
 /// who caused it, one `Uploaded` feed row for each media file whose blob the batch changed
 /// (§5.4). A batch applied twice finds the blob in place the second time and adds no row.
-pub fn apply_batch(mut tx: store.Tx, t: DraftTables, now: u64, batch: iface.MirrorBatch,
-    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) ->
-    Result[Out[iface.RepoReply], Fault] {
+pub fn apply_batch(mut tx: store.Tx, t: DraftTables, d: Directory, now: u64,
+    batch: iface.MirrorBatch, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[Out[iface.RepoReply], Fault] {
     let mut uploads: List[(String, String)] = list.new()
     let patching = match batch.mode {
         Patch => true,

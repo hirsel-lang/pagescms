@@ -35,12 +35,7 @@ fn forget(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take f: Fo
 fn reset(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take _unit: ()) -> Result[(),
     iface.Refusal] {
     let d = repo_kernel.directory(p)?
-    let mut left = 1000000u64
-    left = repo_kernel.drain(mut tx, t.k.draft_parts, left) ?=> repo.fault
-    left = repo_kernel.drain(mut tx, t.k.drafts, left) ?=> repo.fault
-    left = repo_kernel.drain(mut tx, t.k.visits, left) ?=> repo.fault
-    left = repo_kernel.drain(mut tx, t.k.action_runs, left) ?=> repo.fault
-    let _ = repo_kernel.activity_clear(mut tx, t.k, d, left) ?=> repo.fault
+    let _ = repo_kernel.working_rows_clear(mut tx, t.k, d, 1000000u64) ?=> repo.fault
     Ok(())
 }
 

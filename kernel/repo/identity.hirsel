@@ -12,8 +12,8 @@ pub fn key_id(key: Bytes) -> String {
 /// `identity` takes the seed's repository id and `directory_keys` its issuer and first key. A
 /// later start changes neither, and a seed that names another repository is refused. Every
 /// start re-arms what a `Tick` would: the answer is the effects of `wake`.
-pub fn start(mut tx: store.Tx, t: DraftTables, now: u64, seed: iface.Seed) -> Result[List[
-    iface.RepoEffect], Fault] {
+pub fn start(mut tx: store.Tx, t: DraftTables, d: Directory, now: u64, seed: iface.Seed) -> Result[
+    List[iface.RepoEffect], Fault] {
     match st(store.cell_fetch(tx, t.deps.identity))? {
         Some(id) => if id.repo_id != seed.repo_id {
             return refuse(Invalid(string.from("The seed names another repository.")))
@@ -28,7 +28,7 @@ pub fn start(mut tx: store.Tx, t: DraftTables, now: u64, seed: iface.Seed) -> Re
                 seed.issuer), keys: take keys, version: 0)))?
         },
     }
-    wake(mut tx, t, now, PURGE_ROWS)
+    wake(mut tx, t, d, now, PURGE_ROWS)
 }
 
 /// `Identify` (§2.5): the repository's owner, name and default branch as the Directory last
@@ -36,8 +36,8 @@ pub fn start(mut tx: store.Tx, t: DraftTables, now: u64, seed: iface.Seed) -> Re
 /// again answers `Done` and an older one `Superseded`, both changing nothing. The first facts
 /// queue the sync of the default branch and the branch list. Like a mirror entry, the caller
 /// gives each `Queue` effect its queue row (`queued`).
-pub fn identify(mut tx: store.Tx, t: DraftTables, facts: iface.RepoFacts) -> Result[Out[
-    iface.RepoReply], Fault] {
+pub fn identify(mut tx: store.Tx, t: DraftTables, d: Directory, facts: iface.RepoFacts) -> Result[
+    Out[iface.RepoReply], Fault] {
     ob_live(tx, t)?
     let Some(take held) = st(store.cell_fetch(tx, t.deps.identity))? else {
         return refuse(Unavailable(string.from("The repository has not started.")))
@@ -81,8 +81,8 @@ fn id_signed(held: iface.KeySet, message: Bytes, signature: Bytes) -> bool {
 /// `keyset` by a key of the held set, so only the Directory that holds a current key can name
 /// the next ones. A set of the held version answers `Done` and an older one `Superseded`,
 /// both changing nothing. The issuer never changes, and a set must hold a 32-byte key.
-pub fn rotate_keys(mut tx: store.Tx, t: DraftTables, keyset: iface.KeySet, signature: Bytes) ->
-    Result[iface.RepoReply, Fault] {
+pub fn rotate_keys(mut tx: store.Tx, t: DraftTables, d: Directory, keyset: iface.KeySet,
+    signature: Bytes) -> Result[iface.RepoReply, Fault] {
     ob_live(tx, t)?
     let Some(held) = st(store.cell_fetch(tx, t.deps.directory_keys))? else {
         return refuse(Unavailable(string.from("The repository has not started.")))
@@ -134,8 +134,8 @@ fn id_config_blob(tx: store.Tx, t: DraftTables, branch: String) -> Result[Option
 /// head is already on its way; `Configuration` and `All` queue the typed config of the
 /// branch's `.pages.yml` again, which a sync asks for only when the file changed. A branch
 /// nobody opened yet has nothing to reset. The caller gives each `Queue` effect its queue row.
-pub fn cache_reset(mut tx: store.Tx, t: DraftTables, scope: iface.CacheScope) -> Result[Out[
-    iface.RepoReply], Fault] {
+pub fn cache_reset(mut tx: store.Tx, t: DraftTables, d: Directory, scope: iface.CacheScope) ->
+    Result[Out[iface.RepoReply], Fault] {
     ob_live(tx, t)?
     let (content, config) = match scope {
         Content => (true, false),

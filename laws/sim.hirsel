@@ -639,7 +639,7 @@ fn repo_run(mut w: World, mut dbs: List[store.Db], at: u64, take input: RepoIn) 
     iface.RepoReply], iface.Refusal] waits {
     let caller = repo_caller(input)
     let env = RepoEnv(t: clone(w.places[at].t), now_ms: w.now_ms, input: take input)
-    match result.unwrap(repo_kernel.as_runner(mut dbs[at], None, take caller, take env, repo_tx)) {
+    match result.unwrap(repo_run_as(mut dbs[at], take caller, take env, repo_tx)) {
         Committed(take done) => {
             let store.Done(value: take out, ..) = take done
             let RepoOut(reply: take reply, effects: take effects, hold: hold) = take out

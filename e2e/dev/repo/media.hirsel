@@ -2,10 +2,11 @@
 // area.
 fn list(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: repo_kernel.MediaArgs) ->
     Result[runner.Answer[Result[repo_kernel.MediaPage, iface.Refusal]], Capacity] {
-    if let Error(take why) = repo.admitted(tx, t, p) {
-        return repo.answer(Error(take why))
+    let w = match repo.admitted(tx, t, p) {
+        Ok(take w) => take w,
+        Error(take why) => return repo.answer(Error(take why)),
     }
-    repo.answer(match repo_kernel.media_page(tx, t.k.deps.mirror, repo.IMAGE_MAX, a) {
+    repo.answer(match repo_kernel.media_page(tx, t.k, w, repo.IMAGE_MAX, a) {
         Ok(take page) => Ok(take page),
         Error(take f) => Error(repo.fault(take f)),
     })

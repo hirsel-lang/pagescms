@@ -3,7 +3,7 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.4.4",
     charge: ChargeV1,
-    sources: [("sim.hirsel", "laws"), ("port.hirsel", "laws"), ("kernels.hirsel", "laws"), ("executor.hirsel", "laws"), ("models/github.hirsel", "laws"), ("models/repo_access_model.hirsel", "laws")],
+    sources: [("sim.hirsel", "laws"), ("port.hirsel", "laws"), ("kernels.hirsel", "laws"), ("executor.hirsel", "laws"), ("models/github.hirsel", "laws")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -12,5 +12,5 @@ pkg_v1.Package(
         ("github", Path(package: "hirsel.ai/pagescms/github", major: 1, path: "../github", authority: [])),
         ("directory_kernel", Path(package: "hirsel.ai/pagescms/directory_kernel", major: 1, path: "../kernel/directory", authority: [])),
     ],
-    tests: Some(Tests(sources: [("repo_access_laws.hirsel", "laws"), ("cross_laws.hirsel", "laws"), ("repo_mirror_laws.hirsel", "repo_mirror"), ("directory_repos_laws.hirsel", "directory_repos_laws"), ("repo_drafts_laws.hirsel", "laws"), ("directory_identity_laws.hirsel", "laws")], root_limit: Some(268435456), grants: [Tasks, Clock, Random], runs: [])),
+    tests: Some(Tests(sources: [("cross_laws.hirsel", "laws"), ("directory_repos_laws.hirsel", "directory_repos_laws"), ("directory_identity_laws.hirsel", "laws")], root_limit: Some(268435456), grants: [Tasks, Clock, Random], runs: [])),
 )

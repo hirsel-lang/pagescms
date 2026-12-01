@@ -16,15 +16,15 @@
 //                        place) and a page that outgrows one frame.
 const BRANCHES: u64 = 2
 
-type Tables: shareable + send {
-    mirror: repo_kernel.MirrorTables,
-    access: repo_kernel.AccessTables
+type RmTables: shareable + send {
+    mirror: MirrorTables,
+    access: AccessTables
 }
 
-fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
-    let access = repo_kernel.declare_access(mut d)?
-    let mirror = repo_kernel.declare_mirror(mut d)?
-    Ok(Tables(mirror: take mirror, access: take access))
+fn rm_schema(mut d: store.Declare) -> Result[RmTables, store.Error] {
+    let access = declare_access(mut d)?
+    let mirror = declare_mirror(mut d)?
+    Ok(RmTables(mirror: take mirror, access: take access))
 }
 
 // ---- The model: files ------------------------------------------------------------------------
@@ -38,7 +38,7 @@ type Shape = Good | Empty | Huge | Bad | NoFront | Fat
 
 const FAT: u64 = 1000000
 
-fn ends(path: String, suffix: String) -> bool {
+fn rm_ends(path: String, suffix: String) -> bool {
     std.string.ends_with(path, suffix)
 }
 
@@ -55,7 +55,7 @@ fn shape_of(path: String, ver: u64) -> Shape {
     if ver % 11 == 0 {
         return Bad
     }
-    if ver % 6 == 0 && ends(path, ".md") {
+    if ver % 6 == 0 && rm_ends(path, ".md") {
         return NoFront
     }
     Good
@@ -185,8 +185,8 @@ fn json_of(ver: u64, pad: u64) -> String {
 
 /// The text of a file. `.pages.yml` and files that are neither JSON nor Markdown have a short
 /// text that names their version.
-fn text_of(path: String, ver: u64) -> String {
-    if !ends(path, ".json") && !ends(path, ".md") {
+fn rm_text_of(path: String, ver: u64) -> String {
+    if !rm_ends(path, ".json") && !rm_ends(path, ".md") {
         let mut out = string.from("v ")
         string.push_u64(mut out, ver)
         return take out
@@ -207,7 +207,7 @@ fn text_of(path: String, ver: u64) -> String {
         }),
         Fat => json_of(ver, 0),
     }
-    if ends(path, ".json") {
+    if rm_ends(path, ".json") {
         return take inner
     }
     let mut out = string.from("---\n")
@@ -229,7 +229,7 @@ fn file_sha(ver: u64) -> iface.Sha {
     iface.Sha(hex: sha_text("f", ver))
 }
 
-fn commit_sha(n: u64) -> iface.Sha {
+fn rm_commit_sha(n: u64) -> iface.Sha {
     iface.Sha(hex: sha_text("c", n))
 }
 
@@ -248,19 +248,19 @@ type MColl {
     search: List[String]
 }
 
-fn add(mut out: List[String], s: String) {
+fn rm_add(mut out: List[String], s: String) {
     if string.byte_len(s) > 0 {
         list.push(mut out, string.from(s))
     }
 }
 
-fn strings(a: String, b: String, c: String, d: String, e: String) -> List[String] {
+fn rm_strings(a: String, b: String, c: String, d: String, e: String) -> List[String] {
     let mut out: List[String] = list.new()
-    add(mut out, a)
-    add(mut out, b)
-    add(mut out, c)
-    add(mut out, d)
-    add(mut out, e)
+    rm_add(mut out, a)
+    rm_add(mut out, b)
+    rm_add(mut out, c)
+    rm_add(mut out, d)
+    rm_add(mut out, e)
     take out
 }
 
@@ -270,28 +270,29 @@ fn model_config(v: u64) -> Option[List[MColl]] {
     let mut out: List[MColl] = list.new()
     if v == 0 {
         list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: true,
-            exclude: strings("drafts", "", "", "", ""), kept: strings("title", "n", "draft", "tags",
-            "meta.k"), sort: "n", folders_first: true, search: strings("title", "", "", "", "")))
+            exclude: rm_strings("drafts", "", "", "", ""), kept: rm_strings("title", "n", "draft",
+            "tags", "meta.k"), sort: "n", folders_first: true, search: rm_strings("title", "", "",
+            "", "")))
         list.push(mut out, MColl(name: "docs", path: "docs", ext: "md", subfolders: false,
-            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "name",
+            exclude: list.new(), kept: rm_strings("title", "", "", "", ""), sort: "name",
             folders_first: false, search: list.new()))
         return Some(take out)
     }
     if v == 1 {
         list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: false,
-            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "title",
+            exclude: list.new(), kept: rm_strings("title", "", "", "", ""), sort: "title",
             folders_first: false, search: list.new()))
         list.push(mut out, MColl(name: "all", path: "", ext: "json", subfolders: true,
-            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "title",
+            exclude: list.new(), kept: rm_strings("title", "", "", "", ""), sort: "title",
             folders_first: false, search: list.new()))
         return Some(take out)
     }
     if v == 3 {
         list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: true,
-            exclude: list.new(), kept: strings("title", "n", "body", "draft", ""), sort: "n",
-            folders_first: true, search: strings("title", "", "", "", "")))
+            exclude: list.new(), kept: rm_strings("title", "n", "body", "draft", ""), sort: "n",
+            folders_first: true, search: rm_strings("title", "", "", "", "")))
         list.push(mut out, MColl(name: "notes", path: "notes", ext: "md", subfolders: true,
-            exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "name",
+            exclude: list.new(), kept: rm_strings("title", "", "", "", ""), sort: "name",
             folders_first: false, search: list.new()))
         return Some(take out)
     }
@@ -299,32 +300,32 @@ fn model_config(v: u64) -> Option[List[MColl]] {
 }
 
 fn listing_of(take fields: List[String], primary: Option[String], take sort: List[String],
-    take search: List[String], default_sort: Option[String], folders_first: Option[bool]) ->
+    take search: List[String], t_default_sort: Option[String], folders_first: Option[bool]) ->
     iface.View {
     iface.View(layout: None, folders_first: folders_first, node: None, fields: take fields,
         primary: clone(primary), sort: take sort, search: take search, default_search: None,
-        default_sort: clone(default_sort), default_order: None)
+        default_sort: clone(t_default_sort), default_order: None)
 }
 
-fn no_commit() -> iface.Commit {
+fn rm_no_commit() -> iface.Commit {
     iface.Commit(templates: iface.CommitTemplates(create: None, update: None, delete: None,
         rename: None), allow_custom_message: None, identity: None)
 }
 
-fn field(name: String, take kind: iface.FieldKind) -> iface.Field {
+fn rm_field(name: String, take kind: iface.FieldKind) -> iface.Field {
     iface.Field(name: string.from(name), kind: take kind, list: false, required: false,
         localized: false, fields: list.new(), blocks: list.new(), block_key: None)
 }
 
-fn collection(name: String, path: String, take format: iface.Format, ext: String, subfolders: bool,
-    take exclude: List[String], take listing: iface.View, take fields: List[iface.Field]) ->
-    iface.ContentItem {
+fn rm_collection(name: String, path: String, take format: iface.Format, ext: String,
+    subfolders: bool, take exclude: List[String], take listing: iface.View, take fields: List[
+    iface.Field]) -> iface.ContentItem {
     iface.ContentItem(name: string.from(name), label: string.from(name), icon: None,
         kind: Collection, path: string.from(path), format: take format, extension: string.from(ext),
         delimiters: None, filename: None, filename_field: None, subfolders: subfolders,
         exclude: take exclude, large: false, operations: iface.Operations(create: true,
         rename: true, delete: true), listing: take listing, fields: take fields, list: false,
-        i18n: None, commit: no_commit(), actions: list.new())
+        i18n: None, commit: rm_no_commit(), actions: list.new())
 }
 
 /// The typed config the pretend Directory parses out of variant `v`: the same collections as
@@ -332,45 +333,49 @@ fn collection(name: String, path: String, take format: iface.Format, ext: String
 fn typed_config(v: u64) -> Option[iface.Config] {
     let mut content: List[iface.ContentItem] = list.new()
     if v == 0 {
-        list.push(mut content, collection("posts", "posts", Json, "json", true, strings("drafts",
-            "", "", "", ""), listing_of(strings("title", "n", "draft", "tags", "meta.k"), Some(
-            "title"), strings("title", "n", "", "", ""), strings("title", "", "", "", ""), Some(
-            "n"), Some(true)), list.new()))
+        list.push(mut content, rm_collection("posts", "posts", Json, "json", true, rm_strings(
+            "drafts", "", "", "", ""), listing_of(rm_strings("title", "n", "draft", "tags",
+            "meta.k"), Some("title"), rm_strings("title", "n", "", "", ""), rm_strings("title", "",
+            "", "", ""), Some("n"), Some(true)), list.new()))
         let mut fields: List[iface.Field] = list.new()
-        list.push(mut fields, field("title", Str))
-        list.push(mut fields, field("body", Object))
-        list.push(mut content, collection("docs", "docs", JsonFrontmatter, "md", false, list.new(),
-            listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+        list.push(mut fields, rm_field("title", Str))
+        list.push(mut fields, rm_field("body", Object))
+        list.push(mut content, rm_collection("docs", "docs", JsonFrontmatter, "md", false,
+            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None),
+            take fields))
         list.push(mut content, iface.ContentItem(name: "site", label: "site", icon: None,
             kind: File, path: "data/site.json", format: Json, extension: "json", delimiters: None,
             filename: None, filename_field: None, subfolders: false, exclude: list.new(),
             large: false, operations: iface.Operations(create: true, rename: true, delete: true),
             listing: listing_of(list.new(), None, list.new(), list.new(), None, None),
-            fields: list.new(), list: false, i18n: None, commit: no_commit(), actions: list.new()))
+            fields: list.new(), list: false, i18n: None, commit: rm_no_commit(),
+            actions: list.new()))
     } else if v == 1 {
-        list.push(mut content, collection("posts", "posts", Json, "json", false, list.new(),
-            listing_of(strings("title", "", "", "", ""), Some("title"), list.new(), list.new(),
+        list.push(mut content, rm_collection("posts", "posts", Json, "json", false, list.new(),
+            listing_of(rm_strings("title", "", "", "", ""), Some("title"), list.new(), list.new(),
             None, None), list.new()))
-        list.push(mut content, collection("all", "", Json, "json", true, list.new(), listing_of(
-            strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None, None),
+        list.push(mut content, rm_collection("all", "", Json, "json", true, list.new(), listing_of(
+            rm_strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None, None),
             list.new()))
     } else if v == 3 {
-        list.push(mut content, collection("posts", "posts", Json, "json", true, list.new(),
-            listing_of(strings("title", "n", "body", "", ""), Some("title"), strings("title", "n",
-            "draft", "", ""), strings("title", "", "", "", ""), Some("n"), Some(true)), list.new()))
+        list.push(mut content, rm_collection("posts", "posts", Json, "json", true, list.new(),
+            listing_of(rm_strings("title", "n", "body", "", ""), Some("title"), rm_strings("title",
+            "n", "draft", "", ""), rm_strings("title", "", "", "", ""), Some("n"), Some(true)),
+            list.new()))
         let mut fields: List[iface.Field] = list.new()
-        list.push(mut fields, field("title", Str))
-        list.push(mut content, collection("notes", "notes", JsonFrontmatter, "md", true, list.new(),
-            listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+        list.push(mut fields, rm_field("title", Str))
+        list.push(mut content, rm_collection("notes", "notes", JsonFrontmatter, "md", true,
+            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None),
+            take fields))
     } else {
         return None
     }
     let mut media: List[iface.MediaRoot] = list.new()
     list.push(mut media, iface.MediaRoot(name: "media", label: "media", icon: None, input: "media",
-        output: "/media", path: None, extensions: None, rename: Keep, commit: no_commit(),
+        output: "/media", path: None, extensions: None, rename: Keep, commit: rm_no_commit(),
         actions: list.new()))
     Some(iface.Config(content: take content, media: take media, actions: list.new(),
-        settings: iface.Settings(config: true, cache: true, merge: None, commit: no_commit()),
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: rm_no_commit()),
         i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new())))
 }
 
@@ -383,7 +388,7 @@ fn variant_of(ver: u64) -> u64 {
     }
 }
 
-fn segments(path: String) -> List[String] {
+fn rm_segments(path: String) -> List[String] {
     let mut out: List[String] = list.new()
     let mut rest = string.from(path)
     while let Some(at) = std.string.find(rest, 0, "/") {
@@ -395,7 +400,7 @@ fn segments(path: String) -> List[String] {
 }
 
 fn dir_of(path: String) -> String {
-    let parts = segments(path)
+    let parts = rm_segments(path)
     let mut out = string.new()
     for i in 0u64 .. list.len(parts) - 1 {
         if i > 0 {
@@ -407,18 +412,18 @@ fn dir_of(path: String) -> String {
 }
 
 fn leaf_of(path: String) -> String {
-    let parts = segments(path)
+    let parts = rm_segments(path)
     string.from(parts[list.len(parts) - 1])
 }
 
 /// The segments of `path` below the collection's folder, or `None` when it is not below it.
-fn below(c: MColl, path: String) -> Option[List[String]] {
+fn rm_below(c: MColl, path: String) -> Option[List[String]] {
     let root: List[String] = if string.byte_len(c.path) == 0 {
         list.new()
     } else {
-        segments(c.path)
+        rm_segments(c.path)
     }
-    let parts = segments(path)
+    let parts = rm_segments(path)
     if list.len(parts) <= list.len(root) {
         return None
     }
@@ -434,7 +439,7 @@ fn below(c: MColl, path: String) -> Option[List[String]] {
     Some(take out)
 }
 
-fn has(names: List[String], name: String) -> bool {
+fn rm_has(names: List[String], name: String) -> bool {
     for n in names {
         if n == name {
             return true
@@ -445,8 +450,8 @@ fn has(names: List[String], name: String) -> bool {
 
 /// Upstream's rule for which files a collection lists: below its folder, directly in it unless
 /// `subfolders`, with its extension, and no segment that is excluded or `.gitkeep`.
-fn member(c: MColl, path: String) -> bool {
-    let rest = match below(c, path) {
+fn rm_member(c: MColl, path: String) -> bool {
+    let rest = match rm_below(c, path) {
         Some(take r) => take r,
         None => {
             return false
@@ -456,13 +461,13 @@ fn member(c: MColl, path: String) -> bool {
         return false
     }
     for s in rest {
-        if s == ".gitkeep" || has(c.exclude, s) {
+        if s == ".gitkeep" || rm_has(c.exclude, s) {
             return false
         }
     }
     let mut suffix = string.from(".")
     string.push(mut suffix, c.ext)
-    ends(path, suffix)
+    rm_ends(path, suffix)
 }
 
 /// The fields and whether there is a parse error, for a file the collection `c` has.
@@ -542,7 +547,7 @@ fn entry_line(branch: String, coll: String, path: String, sha: String, cells: Li
 
 // ---- The harness -----------------------------------------------------------------------------
 type Call: send = Apply(iface.MirrorBatch) | Seal(String, iface.Sha) | Config(iface.ConfigPut)
-    | Ingest(String, iface.RepoEvent) | Look | Page(repo_kernel.CollectionArgs, u64)
+    | Ingest(String, iface.RepoEvent) | Look | Page(CollectionArgs, u64)
 
 type Reply: send {
     reply: iface.RepoReply,
@@ -551,17 +556,17 @@ type Reply: send {
     entries: List[String],
     tree: List[String],
     state: Bytes,
-    page: Option[repo_kernel.CollectionPage]
+    page: Option[CollectionPage]
 }
 
 type Env: send {
-    t: Tables,
+    t: RmTables,
     now: u64,
     call: Call
 }
 
 type World {
-    t: Tables,
+    t: RmTables,
     rng: std.rand.Pcg,
     now: u64,
     gh: List[List[GhFile]],
@@ -582,7 +587,7 @@ type World {
     deletes: u64
 }
 
-fn wide(x: u32) -> u64 {
+fn rm_wide(x: u32) -> u64 {
     int.widen(x)
 }
 
@@ -612,14 +617,14 @@ fn put_s(mut out: Bytes, s: String) {
     list.push(mut out, 0u8)
 }
 
-fn put_v[V: codec](mut out: Bytes, v: V) -> Result[(), repo_kernel.Fault] {
+fn put_v[V: codec](mut out: Bytes, v: V) -> Result[(), Fault] {
     match std.codec.encode((std.codec.of() : std.codec.Codec[V]), mut out, v) {
         Ok(_) => Ok(()),
         Error(_) => Error(Refused(Capacity)),
     }
 }
 
-fn up[T](take r: Result[T, store.Error]) -> Result[T, repo_kernel.Fault] {
+fn rm_up[T](take r: Result[T, store.Error]) -> Result[T, Fault] {
     match take r {
         Ok(take v) => Ok(take v),
         Error(take e) => Error(Store(take e)),
@@ -627,11 +632,10 @@ fn up[T](take r: Result[T, store.Error]) -> Result[T, repo_kernel.Fault] {
 }
 
 /// Everything the mirror holds, as lines for the model and as bytes for "nothing changed".
-fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
-    repo_kernel.Fault] {
+fn rm_look(tx: store.Tx, t: MirrorTables, mut out: Reply) -> Result[(), Fault] {
     {
         let mut rows = store.range(tx, t.entries, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             let failed = match row.parse_error {
                 Some(_) => true,
                 None => false,
@@ -645,7 +649,7 @@ fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
     }
     {
         let mut rows = store.range(tx, t.tree, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             let mut line = string.from(k.0)
             string.push(mut line, " | ")
             string.push(mut line, k.1)
@@ -659,21 +663,21 @@ fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
     }
     {
         let mut rows = store.range(tx, t.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             put_s(mut out.state, k)
             put_v(mut out.state, row)?
         }
     }
     {
         let mut rows = store.range(tx, t.configs, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             put_s(mut out.state, k)
             put_v(mut out.state, row)?
         }
     }
     {
         let mut rows = store.range(tx, t.dir_meta, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             put_s(mut out.state, k.0)
             put_s(mut out.state, k.1)
             put_s(mut out.state, k.2)
@@ -682,7 +686,7 @@ fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
     }
     {
         let mut rows = store.range(tx, t.file_parts, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, row)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, row)) = rm_up(store.next_in(tx, mut rows))? {
             put_s(mut out.state, k.0)
             put_s(mut out.state, k.1)
             list.push(mut out.state, int.narrow(k.2))
@@ -691,7 +695,7 @@ fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
     }
     {
         let mut rows = store.range(tx, t.entry_order, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while let Some((k, _)) = up(store.next_in(tx, mut rows))? {
+        while let Some((k, _)) = rm_up(store.next_in(tx, mut rows))? {
             put_s(mut out.state, k.0)
             put_s(mut out.state, k.1)
             put_s(mut out.state, k.2)
@@ -702,44 +706,40 @@ fn look(tx: store.Tx, t: repo_kernel.MirrorTables, mut out: Reply) -> Result[(),
     Ok(())
 }
 
-fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
+fn rm_transact(mut tx: store.Tx, e: Env) -> Result[Reply, Fault] {
     let mut out = empty_reply()
     match e.call {
         Apply(batch) => {
-            let mut done = repo_kernel.mirror_apply(mut tx, e.t.mirror, batch,
-                repo_kernel.json_fields)?
-            out.reply = replace(mut done.reply, Done)
-            out.effects = replace(mut done.effects, list.new())
+            let mut t_done = mirror_apply(mut tx, e.t.mirror, batch, json_fields)?
+            out.reply = replace(mut t_done.reply, Done)
+            out.effects = replace(mut t_done.effects, list.new())
         },
         Seal(branch, target) => {
-            let mut done = repo_kernel.mirror_seal(mut tx, e.t.mirror, e.now, branch, target,
-                repo_kernel.json_fields)?
-            out.reply = replace(mut done.reply, Done)
-            out.effects = replace(mut done.effects, list.new())
+            let mut t_done = seal_branch(mut tx, e.t.mirror, e.now, branch, target, json_fields)?
+            out.reply = replace(mut t_done.reply, Done)
+            out.effects = replace(mut t_done.effects, list.new())
         },
         Config(put) => {
-            let mut done = repo_kernel.config_put(mut tx, e.t.mirror, e.now, put,
-                repo_kernel.json_fields)?
-            out.reply = replace(mut done.reply, Done)
-            out.effects = replace(mut done.effects, list.new())
+            let mut t_done = config_write(mut tx, e.t.mirror, e.now, put, json_fields)?
+            out.reply = replace(mut t_done.reply, Done)
+            out.effects = replace(mut t_done.effects, list.new())
         },
         Ingest(delivery, event) => {
-            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, e.now, delivery,
-                event)?
-            out.reply = replace(mut done.reply, Done)
-            out.effects = replace(mut done.effects, list.new())
-            out.run = match done.run {
+            let mut t_done = ingest(mut tx, e.t.mirror, e.t.access, e.now, delivery, event)?
+            out.reply = replace(mut t_done.reply, Done)
+            out.effects = replace(mut t_done.effects, list.new())
+            out.run = match t_done.run {
                 Some(_) => true,
                 None => false,
             }
         },
         Look => {},
         Page(args, image_max) => {
-            out.page = Some(repo_kernel.collection_page(tx, e.t.mirror, image_max, args)?)
+            out.page = Some(collection_scan(tx, e.t.mirror, image_max, args)?)
             return Ok(take out)
         },
     }
-    look(tx, e.t.mirror, mut out)?
+    rm_look(tx, e.t.mirror, mut out)?
     Ok(take out)
 }
 
@@ -747,12 +747,12 @@ fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
 fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] waits {
     w.now += 1000
     let env = Env(t: store.copy_env(w.t), now: w.now, call: take call)
-    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply, repo_kernel.Fault] {
-        transact(mut tx, e)
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply, Fault] {
+        rm_transact(mut tx, e)
     }) ?=> |_| string.from("harness: store.run failed")
     match take outcome {
-        Committed(take done) => {
-            let mut d = take done
+        Committed(take t_done) => {
+            let mut d = take t_done
             w.refused = false
             w.last = replace(mut d.value, empty_reply())
             Ok(())
@@ -765,7 +765,8 @@ fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] wa
     }
 }
 
-fn must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result[(), String] waits {
+fn rm_must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result[(),
+    String] waits {
     act(mut db, mut w, take call)?
     if w.refused {
         let mut m = string.from("the kernel refused ")
@@ -775,10 +776,10 @@ fn must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result
     Ok(())
 }
 
-fn open(c: Clock, r: Random, seed: u64) -> Result[(store.Db, World), String] waits {
+fn rm_open(c: Clock, r: Random, seed: u64) -> Result[(store.Db, World), String] waits {
     let mut db = store.memory(c, r, store.writer_opening(Memory, 268435456,
         store.default_settings())) ?=> |_| string.from("harness: no memory store")
-    let t = store.bind_declaration(mut db, Migrate, schema) ?=> |_| string.from(
+    let t = store.bind_declaration(mut db, Migrate, rm_schema) ?=> |_| string.from(
         "harness: schema refused")
     let mut gh: List[List[GhFile]] = list.new()
     let mut snap: List[List[GhFile]] = list.new()
@@ -822,7 +823,7 @@ fn dirs_of(files: List[GhFile]) -> List[String] {
     for f in files {
         let mut d = dir_of(f.path)
         while string.byte_len(d) > 0 {
-            if !has(out, d) {
+            if !rm_has(out, d) {
                 list.push(mut out, string.from(d))
             }
             d = dir_of(d)
@@ -839,13 +840,13 @@ fn nodes_of(files: List[GhFile]) -> List[iface.TreeNode] {
     }
     for f in files {
         list.push(mut out, iface.TreeNode(path: string.from(f.path), sha: file_sha(f.ver),
-            size: string.byte_len(text_of(f.path, f.ver)), kind: File))
+            size: string.byte_len(rm_text_of(f.path, f.ver)), kind: File))
     }
     take out
 }
 
 fn parts_of(f: GhFile) -> List[iface.TextPart] {
-    let text = text_of(f.path, f.ver)
+    let text = rm_text_of(f.path, f.ver)
     let raw = string.as_bytes(text)
     let size = list.len(raw)
     let of: u32 = int.narrow((size + iface.PART_MAX - 1) / iface.PART_MAX)
@@ -897,12 +898,12 @@ fn send(mut db: store.Db, mut w: World, b: u64, target: iface.Sha, seq: u32,
     String] waits {
     let again: iface.MirrorBatch = iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
         hex: string.from(target.hex)), seq: seq, mode: clone(mode), by: None, items: clone(items))
-    must(mut db, mut w, Apply(iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
+    rm_must(mut db, mut w, Apply(iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
         hex: string.from(target.hex)), seq: seq, mode: take mode, by: None, items: take items)),
         "a mirror batch")?
     let first: iface.RepoReply = clone(w.last.reply)
     if std.rand.below(mut w.rng, 6) == 0 {
-        must(mut db, mut w, Apply(take again), "a repeated mirror batch")?
+        rm_must(mut db, mut w, Apply(take again), "a repeated mirror batch")?
         if !same_reply(first, w.last.reply) {
             return Error(string.from("a repeated mirror batch was answered differently"))
         }
@@ -924,7 +925,7 @@ fn expected_entries(w: World) -> List[String] {
         }
         for c in colls {
             for f in files {
-                if member(c, f.path) {
+                if rm_member(c, f.path) {
                     let want = expected_fields(c, f)
                     list.push(mut out, entry_line(branch_name(b), c.name, f.path, file_sha(
                         f.ver).hex, want.0, want.1))
@@ -986,7 +987,7 @@ fn check_tree(w: World, what: String) -> Result[(), String] {
 }
 
 /// Answers the effects of the last commit as the Directory's executor would.
-fn follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) -> Result[(),
+fn rm_follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) -> Result[(),
     String] waits {
     for effect in effects {
         match effect {
@@ -1008,17 +1009,17 @@ fn follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) 
                         if round == 1 && std.rand.below(mut w.rng, 4) != 0 {
                             break
                         }
-                        must(mut db, mut w, Config(iface.ConfigPut(branch: string.from(branch),
+                        rm_must(mut db, mut w, Config(iface.ConfigPut(branch: string.from(branch),
                             sha: file_sha(ver), config: typed_config(variant_of(ver)),
                             errors: clone(errors))), "a config put")?
                         w.configs += 1
                         let next: List[iface.RepoEffect] = clone(w.last.effects)
-                        follow(mut db, mut w, take next)?
+                        rm_follow(mut db, mut w, take next)?
                     }
                 },
                 Sync(branch, _) => {
                     w.resyncs += 1
-                    let _ = sync(mut db, mut w, branch_index(branch), false)?
+                    let _ = rm_sync(mut db, mut w, branch_index(branch), false)?
                 },
                 _ => {},
             },
@@ -1031,11 +1032,11 @@ fn follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) 
 /// One whole sync of branch `b` to GitHub's head: the tree in `Stage` batches, the text the
 /// mirror wants, then the seal. With `chaos` it may stop before the seal. Answers whether it
 /// sealed.
-fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, String] waits {
+fn rm_sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, String] waits {
     let files = copy_files(w.gh[b])
-    let target = commit_sha(w.commits[b])
+    let target = rm_commit_sha(w.commits[b])
     let mut nodes = nodes_of(files)
-    must(mut db, mut w, Look, "a look")?
+    rm_must(mut db, mut w, Look, "a look")?
     let mut shown: List[String] = clone(w.last.entries)
     list.sort_ordered(mut shown)
     std.rand.shuffle(mut w.rng, mut nodes)
@@ -1063,7 +1064,7 @@ fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, Str
             at += 1
         }
         for p in send(mut db, mut w, b, target, seq, Stage, take items)? {
-            list.push(mut texts, string.from(paths[wide(p)]))
+            list.push(mut texts, string.from(paths[rm_wide(p)]))
         }
         seq += 1
         sent += 1
@@ -1095,14 +1096,14 @@ fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, Str
         w.abandoned += 1
         return Ok(false)
     }
-    let sealed = commit_sha(w.commits[b])
-    must(mut db, mut w, Seal(branch_name(b), take sealed), "a seal")?
+    let sealed = rm_commit_sha(w.commits[b])
+    rm_must(mut db, mut w, Seal(branch_name(b), take sealed), "a seal")?
     w.seals += 1
     w.snap[b] = take files
     w.mirrored[b] = true
     w.head[b] = w.commits[b]
     let effects: List[iface.RepoEffect] = clone(w.last.effects)
-    follow(mut db, mut w, take effects)?
+    rm_follow(mut db, mut w, take effects)?
     Ok(true)
 }
 
@@ -1118,7 +1119,7 @@ fn pool(i: u64) -> String {
 
 /// GitHub moves: a file of branch `b` is added, changed or removed in a new commit. Answers the
 /// path.
-fn commit(mut w: World, b: u64) -> String {
+fn rm_commit(mut w: World, b: u64) -> String {
     let path = pool(std.rand.below(mut w.rng, POOL))
     w.commits[b] = w.next_commit
     w.next_commit += 1
@@ -1143,18 +1144,18 @@ fn commit(mut w: World, b: u64) -> String {
 
 /// The Directory patches one path of a mirrored branch after a commit of its own: the node,
 /// then the text the mirror wants.
-fn patch(mut db: store.Db, mut w: World, b: u64) -> Result[(), String] waits {
-    let path = commit(mut w, b)
+fn rm_patch(mut db: store.Db, mut w: World, b: u64) -> Result[(), String] waits {
+    let path = rm_commit(mut w, b)
     let i = match find_file(w.gh[b], path) {
         Some(i) => i,
         None => {
             // The commit removed the path. Removals reach the mirror in a sync.
-            let _ = sync(mut db, mut w, b, false)?
+            let _ = rm_sync(mut db, mut w, b, false)?
             return Ok(())
         },
     }
     let f = GhFile(path: string.from(path), ver: w.gh[b][i].ver)
-    let target = commit_sha(w.commits[b])
+    let target = rm_commit_sha(w.commits[b])
     let mut items: List[iface.MirrorItem] = list.new()
     let mut alone: List[GhFile] = list.new()
     list.push(mut alone, GhFile(path: string.from(path), ver: f.ver))
@@ -1172,7 +1173,7 @@ fn patch(mut db: store.Db, mut w: World, b: u64) -> Result[(), String] waits {
     }
     let mut effects: List[iface.RepoEffect] = list.new()
     for p in want {
-        if wide(p) != last {
+        if rm_wide(p) != last {
             return Error(string.from("the mirror wants the text of a directory"))
         }
         for part in parts_of(f) {
@@ -1187,25 +1188,25 @@ fn patch(mut db: store.Db, mut w: World, b: u64) -> Result[(), String] waits {
         }
     }
     w.patches += 1
-    follow(mut db, mut w, take effects)
+    rm_follow(mut db, mut w, take effects)
 }
 
 // ---- entries_follow_mirror -------------------------------------------------------------------
 fn mirror_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, String] waits {
-    let (take db0, take w0) = open(c, r, seed)?
+    let (take db0, take w0) = rm_open(c, r, seed)?
     let mut db = take db0
     let mut w = take w0
     for _ in 0u64 .. turns {
         let b = std.rand.below(mut w.rng, BRANCHES)
         let op = std.rand.below(mut w.rng, 10)
         if op < 4 {
-            let _ = commit(mut w, b)
+            let _ = rm_commit(mut w, b)
         } else if op < 8 || !w.mirrored[b] {
-            let _ = sync(mut db, mut w, b, true)?
+            let _ = rm_sync(mut db, mut w, b, true)?
         } else {
-            patch(mut db, mut w, b)?
+            rm_patch(mut db, mut w, b)?
         }
-        must(mut db, mut w, Look, "a look")?
+        rm_must(mut db, mut w, Look, "a look")?
         check_mirror(w, "after a turn")?
         check_tree(w, "after a turn")?
     }
@@ -1251,19 +1252,19 @@ fn random_event(mut w: World) -> iface.RepoEvent {
             w.commits[b]
         }
         return Push(iface.PushEvent(repo: repo_ref(), branch: branch_name(b), before: None,
-            after: Some(commit_sha(after)), head_ms: None, added: list.new(), modified: list.new(),
-            removed: list.new(), truncated: false))
+            after: Some(rm_commit_sha(after)), head_ms: None, added: list.new(),
+            modified: list.new(), removed: list.new(), truncated: false))
     }
     if kind < 7 {
         return BranchDelete(iface.BranchDeleteEvent(repo: repo_ref(), branch: branch_name(b)))
     }
     WorkflowRun(iface.WorkflowRunEvent(repo: repo_ref(), run_id: 5, workflow: "w.yml",
-        head_branch: branch_name(b), head_sha: commit_sha(w.commits[b]), status: Completed,
+        head_branch: branch_name(b), head_sha: rm_commit_sha(w.commits[b]), status: Completed,
         conclusion: None, html_url: "u", updated_ms: w.now))
 }
 
 fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, String] waits {
-    let (take db0, take w0) = open(c, r, seed)?
+    let (take db0, take w0) = rm_open(c, r, seed)?
     let mut db = take db0
     let mut w = take w0
     let mut seen: List[String] = list.new()
@@ -1271,21 +1272,21 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
         let b = std.rand.below(mut w.rng, BRANCHES)
         let op = std.rand.below(mut w.rng, 10)
         if op < 2 {
-            let _ = commit(mut w, b)
+            let _ = rm_commit(mut w, b)
             continue
         }
         if op < 4 {
-            let _ = sync(mut db, mut w, b, false)?
+            let _ = rm_sync(mut db, mut w, b, false)?
             continue
         }
         let mut id = string.from("delivery-")
         string.push_u64(mut id, std.rand.below(mut w.rng, 40))
         let event = random_event(mut w)
-        must(mut db, mut w, Look, "a look")?
+        rm_must(mut db, mut w, Look, "a look")?
         let before: Bytes = clone(w.last.state)
-        let first = !has(seen, id)
+        let first = !rm_has(seen, id)
         let sent: iface.RepoEvent = clone(event)
-        must(mut db, mut w, Ingest(string.from(id), take sent), "a delivery")?
+        rm_must(mut db, mut w, Ingest(string.from(id), take sent), "a delivery")?
         if !same_reply(w.last.reply, Done) {
             return Error(string.from("ingest_duplicate_is_inert: a delivery was not answered Done"))
         }
@@ -1307,7 +1308,7 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
             Push(push) => {
                 let pb = branch_index(push.branch)
                 let known = w.mirrored[pb] && match push.after {
-                    Some(a) => a.hex == commit_sha(w.head[pb]).hex,
+                    Some(a) => a.hex == rm_commit_sha(w.head[pb]).hex,
                     None => true,
                 }
                 let mut syncs: u64 = 0
@@ -1327,7 +1328,7 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
                         "ingest_duplicate_is_inert: a push of a new head did not queue one sync"))
                 }
                 let effects: List[iface.RepoEffect] = clone(w.last.effects)
-                follow(mut db, mut w, take effects)?
+                rm_follow(mut db, mut w, take effects)?
             },
             BranchDelete(gone) => {
                 let gb = branch_index(gone.branch)
@@ -1347,7 +1348,7 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
                 }
             },
         }
-        must(mut db, mut w, Look, "a look")?
+        rm_must(mut db, mut w, Look, "a look")?
         same_lines("ingest_duplicate_is_inert", "after a first delivery", clone(w.last.entries),
             expected_entries(w))?
         same_lines("ingest_duplicate_is_inert (tree)", "after a first delivery", clone(w.last.tree),
@@ -1476,7 +1477,7 @@ fn listed_value(c: MColl, f: GhFile, by: String) -> Option[iface.Value] {
         Fat => true,
         _ => false,
     }
-    if parsed && has(c.kept, by) {
+    if parsed && rm_has(c.kept, by) {
         if let Some(take v) = doc_value(f.ver, by) {
             return Some(take v)
         }
@@ -1529,7 +1530,7 @@ fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, 
     }
     let mut rows: List[Listed] = list.new()
     for f in files {
-        if member(c, f.path) && dir_of(f.path) == parent && model_matches(c, f, search) {
+        if rm_member(c, f.path) && dir_of(f.path) == parent && model_matches(c, f, search) {
             list.push(mut rows, Listed(path: string.from(f.path), ver: f.ver, value: listed_value(c,
                 f, by)))
         }
@@ -1546,7 +1547,7 @@ fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, 
         for d in dirs_of(files) {
             if dir_of(d) == parent && (string.byte_len(search) == 0 || std.string.contains(lowered(
                 d), lowered(search))) {
-                if let Some(_) = below(c, d) {
+                if let Some(_) = rm_below(c, d) {
                     list.push(mut dirs, string.from(d))
                 }
             }
@@ -1588,7 +1589,7 @@ fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, 
     take out
 }
 
-fn page_lines(page: repo_kernel.CollectionPage) -> List[String] {
+fn page_lines(page: CollectionPage) -> List[String] {
     let mut out: List[String] = list.new()
     for item in page.items {
         match item {
@@ -1609,7 +1610,7 @@ fn page_lines(page: repo_kernel.CollectionPage) -> List[String] {
     take out
 }
 
-fn encoded_len[V: codec](v: V) -> u64 {
+fn rm_encoded_len[V: codec](v: V) -> u64 {
     let mut out: Bytes = list.new()
     let _ = std.codec.encode((std.codec.of() : std.codec.Codec[V]), mut out, v)
     list.len(out)
@@ -1619,19 +1620,19 @@ fn encoded_len[V: codec](v: V) -> u64 {
 fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, folder: String,
     search: String, sort: String, descending: bool, page: u32, size: u32) -> Result[(),
     String] waits {
-    let args = repo_kernel.CollectionArgs(branch: branch_name(b), name: string.from(c.name),
+    let args = CollectionArgs(branch: branch_name(b), name: string.from(c.name),
         folder: string.from(folder), locale: None, search: string.from(search), sort: string.from(
         sort), dir: if descending {
         Desc
     } else {
         Asc
     }, page: page, size: size)
-    must(mut db, mut w, Page(take args, image_max), "a page")?
+    rm_must(mut db, mut w, Page(take args, image_max), "a page")?
     let all = model_listing(c, w.snap[b], folder, search, sort, descending)
-    let from: u64 = wide(page) * wide(size)
+    let from: u64 = rm_wide(page) * rm_wide(size)
     let mut want: List[String] = list.new()
     let mut at = from
-    while at < from + wide(size) && at < list.len(all) {
+    while at < from + rm_wide(size) && at < list.len(all) {
         list.push(mut want, string.from(all[at]))
         at += 1
     }
@@ -1665,12 +1666,12 @@ fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, 
         i += 1
     }
     for item in got.items {
-        let one = encoded_len(item)
-        if one > repo_kernel.ENTRY_ITEM_MAX {
+        let one = rm_encoded_len(item)
+        if one > ENTRY_ITEM_MAX {
             return Error("page_is_stable: \(what): one row takes \(one) bytes")
         }
     }
-    let taken = encoded_len(got)
+    let taken = rm_encoded_len(got)
     if taken > image_max {
         return Error(
             "page_is_stable: \(what): the page takes \(taken) bytes, a frame holds \(image_max)")
@@ -1688,7 +1689,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     if image_max != 220904 {
         return Error("page_is_stable: the frame bound is \(image_max), §7.3 says 220,904")
     }
-    let (take db0, take w0) = open(c, r, 11)?
+    let (take db0, take w0) = rm_open(c, r, 11)?
     let mut db = take db0
     let mut w = take w0
     // Branch 0: two collections with folders, ties, missing values and files that do not parse.
@@ -1738,7 +1739,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     w.commits[0] = 1
     w.commits[1] = 2
     for b in 0u64 .. BRANCHES {
-        if !sync(mut db, mut w, b, false)? {
+        if !rm_sync(mut db, mut w, b, false)? {
             return Error(string.from("harness: the sync did not seal"))
         }
     }
@@ -1748,7 +1749,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
             return Error(string.from("harness: no config"))
         },
     }
-    let largest = repo_kernel.page_rows_max(image_max, repo_kernel.ENTRY_ITEM_MAX)
+    let largest = page_rows_max(image_max, ENTRY_ITEM_MAX)
     let mut pages: u64 = 0
     for ci in 0u64 .. 2 {
         let coll = colls[ci]
@@ -1788,7 +1789,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
         }
     }
     // One row more than fits is refused, not cut short.
-    act(mut db, mut w, Page(repo_kernel.CollectionArgs(branch: branch_name(1), name: "posts",
+    act(mut db, mut w, Page(CollectionArgs(branch: branch_name(1), name: "posts",
         folder: string.new(), locale: None, search: string.new(), sort: string.new(), dir: Asc,
         page: 0, size: largest + 1), image_max))?
     if !w.refused {

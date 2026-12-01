@@ -19,21 +19,21 @@ fn dispatch(mut tx: store.Tx, t: main.Tables, d: repo_kernel.Directory, now: u64
     c: iface.RepoCall) -> Result[iface.RepoReply, iface.Refusal] {
     match c {
         Identify(facts) => {
-            let got = repo_kernel.identify(mut tx, t.k, clone(facts))
+            let got = repo_kernel.identify(mut tx, t.k, d, clone(facts))
             kernel_out(mut tx, t, now, take got)
         },
         Admit(a) => {
-            let got = repo_kernel.admit(mut tx, t.k.deps.access, d, a)
+            let got = repo_kernel.admit(mut tx, t.k, d, a)
             pair(mut tx, t, now, take got)
         },
-        Revoke(uid, version) => Ok(repo_kernel.revoke(mut tx, t.k.deps.access, d, uid,
+        Revoke(uid, version) => Ok(repo_kernel.revoke(mut tx, t.k, d, uid,
             version) ?=> repo.unavailable_store),
         CollabPut(op, items) => {
-            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, d, op, items, now)
+            let got = repo_kernel.collab_put(mut tx, t.k, d, op, items, now)
             pair(mut tx, t, now, take got)
         },
         CollabRemove(op, email) => {
-            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, d, op, email, now)
+            let got = repo_kernel.collab_remove(mut tx, t.k, d, op, email, now)
             pair(mut tx, t, now, take got)
         },
         Forget(uid, email) => {
@@ -43,64 +43,64 @@ fn dispatch(mut tx: store.Tx, t: main.Tables, d: repo_kernel.Directory, now: u64
             Ok(take reply)
         },
         Ingest(delivery, event) => {
-            let got = repo_kernel.ingest_event(mut tx, t.k, now, delivery, event)
+            let got = repo_kernel.ingest_event(mut tx, t.k, d, now, delivery, event)
             kernel_out(mut tx, t, now, take got)
         },
         MirrorApply(batch) => {
-            let got = repo_kernel.apply_batch(mut tx, t.k, now, clone(batch),
+            let got = repo_kernel.apply_batch(mut tx, t.k, d, now, clone(batch),
                 repo_kernel.json_fields)
             kernel_out(mut tx, t, now, take got)
         },
         MirrorSeal(branch, target) => {
-            let got = repo_kernel.mirror_seal(mut tx, t.k.deps.mirror, now, branch, clone(target),
+            let got = repo_kernel.mirror_seal(mut tx, t.k, d, now, branch, clone(target),
                 repo_kernel.json_fields)
             kernel_out(mut tx, t, now, take got)
         },
         BranchesPut(heads, version) => {
-            let got = repo_kernel.branches_put(mut tx, t.k.deps.mirror, clone(heads), version)
+            let got = repo_kernel.branches_put(mut tx, t.k, d, clone(heads), version)
             kernel_out(mut tx, t, now, take got)
         },
         ConfigPut(put) => {
-            let got = repo_kernel.config_put(mut tx, t.k.deps.mirror, now, clone(put),
+            let got = repo_kernel.config_put(mut tx, t.k, d, now, clone(put),
                 repo_kernel.json_fields)
             kernel_out(mut tx, t, now, take got)
         },
         Claim(within_ms) => {
             let repo_kernel.Out(reply: take got, effects: take out) = repo_kernel.claim(mut tx, t.k,
-                now, within_ms) ?=> repo.fault
+                d, now, within_ms) ?=> repo.fault
             repo.effects(mut tx, t, now, take out)?
             Ok(Claimed(take got))
         },
         Complete(lease, result) => {
-            repo_kernel.complete(mut tx, t.k, now, lease, result,
+            repo_kernel.complete(mut tx, t.k, d, now, lease, result,
                 repo_kernel.json_fields) ?=> repo.fault
             Ok(Done)
         },
         Release(lease, not_before_ms) => {
-            let out = repo_kernel.release(mut tx, t.k, now, lease, not_before_ms) ?=> repo.fault
+            let out = repo_kernel.release(mut tx, t.k, d, now, lease, not_before_ms) ?=> repo.fault
             repo.effects(mut tx, t, now, take out)?
             Ok(Done)
         },
-        OutboxOp(op) => Ok(Op(repo_kernel.outbox_op(tx, t.k, op) ?=> repo.fault)),
-        OutboxFiles(op, from) => Ok(Files(repo_kernel.outbox_files(tx, t.k, op,
+        OutboxOp(op) => Ok(Op(repo_kernel.outbox_op(tx, t.k, d, op) ?=> repo.fault)),
+        OutboxFiles(op, from) => Ok(Files(repo_kernel.outbox_files(tx, t.k, d, op,
             from) ?=> repo.fault)),
-        OutboxPart(op, file_no, n) => Ok(Part(repo_kernel.outbox_part(tx, t.k, op, file_no,
+        OutboxPart(op, file_no, n) => Ok(Part(repo_kernel.outbox_part(tx, t.k, d, op, file_no,
             n) ?=> repo.fault)),
         Purge(_) => {
-            let out = repo_kernel.purge(mut tx, t.k, now, repo_kernel.PURGE_ROWS) ?=> repo.fault
+            let out = repo_kernel.purge(mut tx, t.k, d, now, repo_kernel.PURGE_ROWS) ?=> repo.fault
             repo.effects(mut tx, t, now, take out)?
             Ok(Done)
         },
         AuthorizeMedia(ask) => Ok(Media(repo_kernel.authorize_media(tx, t.k, d, now, clone(
             ask)) ?=> repo.fault)),
         CacheReset(scope) => {
-            let got = repo_kernel.cache_reset(mut tx, t.k, scope)
+            let got = repo_kernel.cache_reset(mut tx, t.k, d, scope)
             kernel_out(mut tx, t, now, take got)
         },
-        Keys(keyset, signature) => Ok(repo_kernel.rotate_keys(mut tx, t.k, clone(keyset), clone(
+        Keys(keyset, signature) => Ok(repo_kernel.rotate_keys(mut tx, t.k, d, clone(keyset), clone(
             signature)) ?=> repo.fault),
         CollabRevoke(op, which) => {
-            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, d, op, which, now)
+            let got = repo_kernel.collab_revoke(mut tx, t.k, d, op, which, now)
             pair(mut tx, t, now, take got)
         },
     }
@@ -123,14 +123,10 @@ pub type Tick: codec + send {
 
 fn tick(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Tick) -> Result[(),
     iface.Refusal] {
-    let _ = repo_kernel.directory(p)?
+    let d = repo_kernel.directory(p)?
     store.cell_set(mut tx, t.clock, a.now_ms) ?=> repo.unavailable_store
-    let held = store.cell_fetch(tx, t.k.deps.identity) ?=> repo.unavailable_store
-    if let None = held {
-        store.cell_set(mut tx, t.k.deps.identity, iface.RepoIdentity(repo_id: clone(a.repo_id),
-            facts: None, state: Live)) ?=> repo.unavailable_store
-    }
-    let out = repo_kernel.wake(mut tx, t.k, a.now_ms, repo_kernel.PURGE_ROWS) ?=> repo.fault
+    repo_kernel.identity_seed(mut tx, t.k, d, clone(a.repo_id)) ?=> repo.unavailable_store
+    let out = repo_kernel.wake(mut tx, t.k, d, a.now_ms, repo_kernel.PURGE_ROWS) ?=> repo.fault
     if list.len(out) > 0 {
         repo.effects(mut tx, t, a.now_ms, take out)?
     }

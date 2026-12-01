@@ -14,7 +14,7 @@ pub type PutArgs: codec + send {
 fn put(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: PutArgs) -> Result[u64,
     iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    let r = repo.draft_ref(tx, t, a.key.branch, a.key.entry_id, None)?
+    let r = repo.draft_ref(tx, t, p, a.key.branch, a.key.entry_id, None)?
     Ok(repo_kernel.draft_put(mut tx, t.k, now, p, r, a.expected_rev, a.patch) ?=> repo.fault)
 }
 
@@ -25,7 +25,7 @@ pub type DiscardArgs: codec + send {
 fn discard(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: DiscardArgs) ->
     Result[(), iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    let r = repo.draft_ref(tx, t, a.key.branch, a.key.entry_id, None)?
+    let r = repo.draft_ref(tx, t, p, a.key.branch, a.key.entry_id, None)?
     repo_kernel.draft_discard(mut tx, t.k, now, p, r) ?=> repo.fault
     Ok(())
 }

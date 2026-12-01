@@ -64,29 +64,24 @@ pub fn sf(take _e: store.Error) -> iface.Refusal {
     Unavailable(string.from("The repository store is unavailable"))
 }
 
-/// The caller is an admitted user (kernel `caller`).
-pub fn admitted(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal) -> Result[(),
-    iface.Refusal] {
+/// The caller as an admitted user (kernel `caller`): the proof the kernel's views take.
+pub fn admitted(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal) -> Result[repo_kernel.Who,
+    iface.Refusal] in p {
     let now = now_of(tx, t)?
-    match repo_kernel.caller(tx, t.k.deps.access, p, now) {
-        Ok(_) => Ok(()),
-        Error(take why) => Error(take why),
-    }
+    repo_kernel.caller(tx, t.k, p, now)
 }
 
-pub fn config_of(tx: store.Tx, t: main.Tables, branch: String) -> Result[Option[iface.Config],
-    iface.Refusal] {
-    let row = store.fetch(tx, t.k.deps.mirror.configs, string.from(branch)) ?=> sf
-    Ok(match view row {
-        Some(r) => clone(r.config),
-        None => None,
-    })
+/// The parsed `.pages.yml` of `branch`, read as the admitted caller `p`.
+pub fn config_of(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String) -> Result[
+    Option[iface.Config], iface.Refusal] {
+    let w = admitted(tx, t, p)?
+    repo_kernel.config_at(tx, t.k, w, branch)
 }
 
 /// The path of the single-file content item `name`.
-fn file_path(tx: store.Tx, t: main.Tables, branch: String, name: String) -> Result[Option[String],
-    iface.Refusal] {
-    let cfg = config_of(tx, t, branch)?
+fn file_path(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
+    name: String) -> Result[Option[String], iface.Refusal] {
+    let cfg = config_of(tx, t, p, branch)?
     if let Some(c) = view cfg {
         for item in c.content {
             if item.name == name {
@@ -97,11 +92,11 @@ fn file_path(tx: store.Tx, t: main.Tables, branch: String, name: String) -> Resu
     Ok(None)
 }
 
-pub fn entry_path(tx: store.Tx, t: main.Tables, branch: String, e: iface.EntryId) -> Result[Option[
-    String], iface.Refusal] {
+pub fn entry_path(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
+    e: iface.EntryId) -> Result[Option[String], iface.Refusal] {
     match e {
-        Entry(_, p) => Ok(Some(string.from(p))),
-        File(name) => file_path(tx, t, branch, name),
+        Entry(_, at) => Ok(Some(string.from(at))),
+        File(name) => file_path(tx, t, p, branch, name),
         New(_, _) => Ok(None),
         Config => Ok(Some(repo_kernel.config_path())),
     }
@@ -117,17 +112,17 @@ pub fn allowed(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: S
 
 /// The ask a commit of the draft of `entry` needs: `.pages.yml` is a manager's, a new entry is a
 /// create at the path the client names, and any other entry an update of its path.
-pub fn entry_ask(tx: store.Tx, t: main.Tables, branch: String, entry: iface.EntryId, path: Option[
-    String]) -> Result[repo_kernel.Ask, iface.Refusal] {
+pub fn entry_ask(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
+    entry: iface.EntryId, path: Option[String]) -> Result[repo_kernel.Ask, iface.Refusal] {
     match entry {
         Config => Ok(Manage),
         New(item, _) => match path {
-            Some(p) => Ok(Entry(Create, string.from(item), string.from(p))),
+            Some(at) => Ok(Entry(Create, string.from(item), string.from(at))),
             None => Error(Invalid(string.from("A new entry needs a path"))),
         },
-        Entry(name, p) => Ok(Entry(Update, string.from(name), string.from(p))),
-        File(name) => match file_path(tx, t, branch, name)? {
-            Some(p) => Ok(Entry(Update, string.from(name), take p)),
+        Entry(name, at) => Ok(Entry(Update, string.from(name), string.from(at))),
+        File(name) => match file_path(tx, t, p, branch, name)? {
+            Some(at) => Ok(Entry(Update, string.from(name), take at)),
             None => Error(NotFound(string.from("Repository configuration not found"))),
         },
     }
@@ -165,10 +160,11 @@ pub fn parent_and_leaf(path: String) -> Result[(String, String), iface.Refusal] 
 fn collection(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
     take a: repo_kernel.CollectionArgs) -> Result[runner.Answer[Result[repo_kernel.CollectionPage,
     iface.Refusal]], Capacity] {
-    if let Error(take why) = admitted(tx, t, p) {
-        return answer(Error(take why))
+    let w = match admitted(tx, t, p) {
+        Ok(take w) => take w,
+        Error(take why) => return answer(Error(take why)),
     }
-    answer(match repo_kernel.collection_page(tx, t.k.deps.mirror, IMAGE_MAX, a) {
+    answer(match repo_kernel.collection_page(tx, t.k, w, IMAGE_MAX, a) {
         Ok(take found) => Ok(take found),
         Error(take f) => Error(fault(take f)),
     })
@@ -203,9 +199,9 @@ fn reference_page(take found: repo_kernel.CollectionPage) -> ReferencePage {
 
 fn references_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: ReferencesArgs) ->
     Result[ReferencePage, iface.Refusal] {
-    let _ = admitted(tx, t, p)?
-    let page = repo_kernel.references_page(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
-        a.search, a.page) ?=> fault
+    let w = admitted(tx, t, p)?
+    let page = repo_kernel.references_page(tx, t.k, w, IMAGE_MAX, a.branch, a.collection, a.search,
+        a.page) ?=> fault
     Ok(reference_page(take page))
 }
 
@@ -225,9 +221,9 @@ pub type ReferenceLookupArgs: codec + send {
 
 fn references_lookup_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
     a: ReferenceLookupArgs) -> Result[ReferencePage, iface.Refusal] {
-    let _ = admitted(tx, t, p)?
-    let page = repo_kernel.references_lookup(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
-        a.field, clone(a.values)) ?=> fault
+    let w = admitted(tx, t, p)?
+    let page = repo_kernel.references_lookup(tx, t.k, w, IMAGE_MAX, a.branch, a.collection, a.field,
+        clone(a.values)) ?=> fault
     Ok(reference_page(take page))
 }
 
@@ -308,7 +304,7 @@ fn overview(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Shel
 fn collaborators(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take _a: ()) -> Result[
     runner.Answer[Result[List[repo_kernel.Member], iface.Refusal]], Capacity] {
     answer(match now_of(tx, t) {
-        Ok(now) => repo_kernel.collaborators_list(tx, t.k.deps.access, p, now),
+        Ok(now) => repo_kernel.collaborators_list(tx, t.k, p, now),
         Error(take why) => Error(take why),
     })
 }
@@ -320,68 +316,15 @@ pub type CacheArgs: codec + send {
     size: u32
 }
 
-pub type CacheFile: codec + send {
-    path: String,
-    sha: iface.Sha,
-    commit_sha: Option[iface.Sha]
-}
-
-pub type CheckedConfig: codec + send {
-    sha: iface.Sha,
-    checked_ms: u64
-}
-
-pub type CacheStatus: codec + send {
-    files: u64,
-    directories: u64,
-    configuration: Option[CheckedConfig],
-    items: List[CacheFile],
-    total: u64
-}
-
 fn cache_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: CacheArgs) -> Result[
-    CacheStatus, iface.Refusal] {
-    let _ = admitted(tx, t, p)?
-    let mut files = 0u64
-    let mut directories = 0u64
-    let mut total = 0u64
-    let page: u64 = int.widen(a.page)
-    let size: u64 = int.widen(a.size)
-    let from = page * size
-    let mut items: List[CacheFile] = list.new()
-    let mut rows = store.range(tx, t.k.deps.mirror.tree, Included((string.from(a.branch),
-        string.new())), Unbounded) ?=> sf
-    while let Some(((take branch, take path), take row)) = store.next_in(tx, mut rows) ?=> sf {
-        if branch != a.branch {
-            break
-        }
-        match row.kind {
-            Dir => {
-                directories += 1
-            },
-            File => {
-                files += 1
-                if std.string.contains(path, a.search) {
-                    if total >= from && list.len(items) < size {
-                        list.push(mut items, CacheFile(path: take path, sha: clone(row.sha),
-                            commit_sha: None))
-                    }
-                    total += 1
-                }
-            },
-        }
-    }
-    let row = store.fetch(tx, t.k.deps.mirror.configs, string.from(a.branch)) ?=> sf
-    let checked = match view row {
-        Some(r) => Some(CheckedConfig(sha: clone(r.sha), checked_ms: r.checked_ms)),
-        None => None,
-    }
-    Ok(CacheStatus(files: files, directories: directories, configuration: take checked,
-        items: take items, total: total))
+    repo_kernel.CacheStatus, iface.Refusal] {
+    let w = admitted(tx, t, p)?
+    Ok(repo_kernel.cache_status(tx, t.k, w, IMAGE_MAX, a.branch, a.search, a.page,
+        a.size) ?=> fault)
 }
 
 fn cache_status(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CacheArgs) ->
-    Result[runner.Answer[Result[CacheStatus, iface.Refusal]], Capacity] {
+    Result[runner.Answer[Result[repo_kernel.CacheStatus, iface.Refusal]], Capacity] {
     answer(cache_value(tx, t, p, a))
 }
 
@@ -408,68 +351,26 @@ pub type ActionsArgs: codec + send {
     context: iface.ActionContext
 }
 
-pub type ActionRunItem: codec + send {
-    run_key: String,
-    row: iface.ActionRunRow
-}
-
-fn same_context(a: iface.ActionContext, b: iface.ActionContext) -> bool {
-    if let Repository = a.kind {
-        return true
-    }
-    a.name == b.name && a.path == b.path
-}
-
-/// The runs of `context` on the branch, newest first; `latest` keeps one per action name.
+/// The runs of `context` on the branch, newest first (kernel `action_runs_view`), or the newest
+/// run of each action the configuration defines (`action_statuses`).
 fn runs_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: ActionsArgs,
-    latest: bool) -> Result[List[ActionRunItem], iface.Refusal] {
-    let _ = admitted(tx, t, p)?
-    let mut found: List[ActionRunItem] = list.new()
-    let mut rows = store.range(tx, t.k.action_runs, Unbounded, Unbounded) ?=> sf
-    while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> sf {
-        if row.ref_name == a.branch && same_context(a.context, row.context) {
-            list.push(mut found, ActionRunItem(run_key: take key, row: take row))
-        }
-    }
-    list.sort_stable(mut found, newest_first)
-    let mut out: List[ActionRunItem] = list.new()
-    for item in found {
-        if list.len(out) >= 100u64 {
-            break
-        }
-        if latest {
-            let mut seen = false
-            for o in out {
-                if o.row.action_name == item.row.action_name {
-                    seen = true
-                }
-            }
-            if seen {
-                continue
-            }
-        }
-        list.push(mut out, clone(item))
-    }
-    Ok(take out)
-}
-
-fn newest_first(a: ActionRunItem, b: ActionRunItem) -> Order {
-    if a.row.created_ms > b.row.created_ms {
-        Less
-    } else if a.row.created_ms < b.row.created_ms {
-        Greater
+    latest: bool) -> Result[List[repo_kernel.ActionRunItem], iface.Refusal] {
+    let now = now_of(tx, t)?
+    let got = if latest {
+        repo_kernel.action_statuses(tx, t.k, IMAGE_MAX, now, p, a.branch, clone(a.context))
     } else {
-        Equal
+        repo_kernel.action_runs_view(tx, t.k, IMAGE_MAX, now, p, a.branch, clone(a.context))
     }
+    Ok(got ?=> fault)
 }
 
 fn actions(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ActionsArgs) -> Result[
-    runner.Answer[Result[List[ActionRunItem], iface.Refusal]], Capacity] {
+    runner.Answer[Result[List[repo_kernel.ActionRunItem], iface.Refusal]], Capacity] {
     answer(runs_value(tx, t, p, a, false))
 }
 
 fn action_statuses(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ActionsArgs) ->
-    Result[runner.Answer[Result[List[ActionRunItem], iface.Refusal]], Capacity] {
+    Result[runner.Answer[Result[List[repo_kernel.ActionRunItem], iface.Refusal]], Capacity] {
     answer(runs_value(tx, t, p, a, true))
 }
 
@@ -477,12 +378,12 @@ fn action_statuses(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take 
 pub const CALL_BYTES: u64 = 16777216u64
 
 /// The caller's draft of `entry_id` on `branch`; a `File` takes its configured path.
-pub fn draft_ref(tx: store.Tx, t: main.Tables, branch: String, entry_id: iface.EntryId,
-    path: Option[String]) -> Result[repo_kernel.DraftAt, iface.Refusal] {
+pub fn draft_ref(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
+    entry_id: iface.EntryId, path: Option[String]) -> Result[repo_kernel.DraftAt, iface.Refusal] {
     let resolved = match path {
-        Some(p) => Some(string.from(p)),
+        Some(at) => Some(string.from(at)),
         None => match entry_id {
-            File(_) => entry_path(tx, t, branch, entry_id)?,
+            File(_) => entry_path(tx, t, p, branch, entry_id)?,
             _ => None,
         },
     }

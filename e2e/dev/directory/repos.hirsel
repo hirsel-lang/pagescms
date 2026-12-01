@@ -45,8 +45,8 @@ fn search(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Searc
     let mut out: List[RepoSummary] = list.new()
     if a.account.login == "pagescms" && string.contains(string.from("fixture"), a.query) {
         list.push(mut out, RepoSummary(id: iface.RepoId(id: 1u64), owner: string.from("pagescms"),
-            name: string.from("fixture"), private: false, default_branch: Some(string.from(
-            "main")), updated_ms: None))
+            name: string.from("fixture"), private: false, default_branch: Some(string.from("main")),
+            updated_ms: None))
     }
     Ok(take out)
 }

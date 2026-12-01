@@ -236,23 +236,23 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
     call: iface.RepoCall) -> Result[RepoOut, PortError] {
     match call {
         Admit(a) => {
-            let got = repo_kernel.admit(mut tx, t.k.deps.access, d, a)
+            let got = repo_kernel.admit(mut tx, t.k, d, a)
             rk_pair(mut tx, t, now_ms, take got)
         },
         Revoke(uid, version) => {
-            let reply = rk_sto(repo_kernel.revoke(mut tx, t.k.deps.access, d, uid, version))?
+            let reply = rk_sto(repo_kernel.revoke(mut tx, t.k, d, uid, version))?
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
         CollabPut(op, items) => {
-            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, d, op, items, now_ms)
+            let got = repo_kernel.collab_put(mut tx, t.k, d, op, items, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         CollabRemove(op, email) => {
-            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, d, op, email, now_ms)
+            let got = repo_kernel.collab_remove(mut tx, t.k, d, op, email, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         CollabRevoke(op, which) => {
-            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, d, op, which, now_ms)
+            let got = repo_kernel.collab_revoke(mut tx, t.k, d, op, which, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         Forget(uid, email) => {
@@ -262,60 +262,62 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
         },
         Ingest(delivery, event) => {
             let repo_kernel.Out(reply: take reply, effects: take effects) = rk(
-                repo_kernel.ingest_event(mut tx, t.k, now_ms, delivery, event))?
+                repo_kernel.ingest_event(mut tx, t.k, d, now_ms, delivery, event))?
             Ok(RepoOut(reply: Some(take reply), effects: take effects, hold: None))
         },
         MirrorApply(batch) => {
-            let got = repo_kernel.apply_batch(mut tx, t.k, now_ms, clone(batch),
+            let got = repo_kernel.apply_batch(mut tx, t.k, d, now_ms, clone(batch),
                 repo_kernel.json_fields)
             rk_mirror(mut tx, t, now_ms, take got)
         },
         MirrorSeal(branch, target) => {
-            let got = repo_kernel.mirror_seal(mut tx, t.k.deps.mirror, now_ms, branch, clone(
-                target), repo_kernel.json_fields)
+            let got = repo_kernel.mirror_seal(mut tx, t.k, d, now_ms, branch, clone(target),
+                repo_kernel.json_fields)
             rk_mirror(mut tx, t, now_ms, take got)
         },
         BranchesPut(heads, version) => {
-            let got = repo_kernel.branches_put(mut tx, t.k.deps.mirror, clone(heads), version)
+            let got = repo_kernel.branches_put(mut tx, t.k, d, clone(heads), version)
             rk_mirror(mut tx, t, now_ms, take got)
         },
         ConfigPut(put) => {
-            let got = repo_kernel.config_put(mut tx, t.k.deps.mirror, now_ms, clone(put),
+            let got = repo_kernel.config_put(mut tx, t.k, d, now_ms, clone(put),
                 repo_kernel.json_fields)
             rk_mirror(mut tx, t, now_ms, take got)
         },
         Claim(within_ms) => {
             let repo_kernel.Out(reply: take got, effects: take effects) = rk(repo_kernel.claim(
-                mut tx, t.k, now_ms, within_ms))?
+                mut tx, t.k, d, now_ms, within_ms))?
             let hold = match got {
-                Idle => rk(repo_kernel.claim_hold(tx, t.k, now_ms))?,
+                Idle => rk(repo_kernel.claim_hold(tx, t.k, d, now_ms))?,
                 _ => None,
             }
             let reply: iface.RepoReply = Claimed(take got)
             Ok(RepoOut(reply: Some(take reply), effects: take effects, hold: hold))
         },
         Complete(lease, result) => {
-            rk(repo_kernel.complete(mut tx, t.k, now_ms, lease, result, repo_kernel.json_fields))?
+            rk(repo_kernel.complete(mut tx, t.k, d, now_ms, lease, result,
+                repo_kernel.json_fields))?
             Ok(rk_done(list.new()))
         },
-        Release(lease, not_before_ms) => Ok(rk_done(rk(repo_kernel.release(mut tx, t.k, now_ms,
+        Release(lease, not_before_ms) => Ok(rk_done(rk(repo_kernel.release(mut tx, t.k, d, now_ms,
             lease, not_before_ms))?)),
         OutboxOp(op) => {
-            let reply: iface.RepoReply = Op(rk(repo_kernel.outbox_op(tx, t.k, op))?)
+            let reply: iface.RepoReply = Op(rk(repo_kernel.outbox_op(tx, t.k, d, op))?)
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
         OutboxFiles(op, from) => {
-            let reply: iface.RepoReply = Files(rk(repo_kernel.outbox_files(tx, t.k, op, from))?)
+            let reply: iface.RepoReply = Files(rk(repo_kernel.outbox_files(tx, t.k, d, op, from))?)
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
         OutboxPart(op, file_no, n) => {
-            let reply: iface.RepoReply = Part(rk(repo_kernel.outbox_part(tx, t.k, op, file_no, n))?)
+            let reply: iface.RepoReply = Part(rk(repo_kernel.outbox_part(tx, t.k, d, op, file_no,
+                n))?)
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
-        Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, now_ms,
+        Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, d, now_ms,
             repo_kernel.PURGE_ROWS))?)),
         Identify(facts) => {
-            let got = repo_kernel.identify(mut tx, t.k, clone(facts))
+            let got = repo_kernel.identify(mut tx, t.k, d, clone(facts))
             rk_mirror(mut tx, t, now_ms, take got)
         },
         AuthorizeMedia(ask) => {
@@ -324,11 +326,11 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
         CacheReset(scope) => {
-            let got = repo_kernel.cache_reset(mut tx, t.k, clone(scope))
+            let got = repo_kernel.cache_reset(mut tx, t.k, d, clone(scope))
             rk_mirror(mut tx, t, now_ms, take got)
         },
         Keys(keyset, signature) => {
-            let reply = rk(repo_kernel.rotate_keys(mut tx, t.k, clone(keyset), signature))?
+            let reply = rk(repo_kernel.rotate_keys(mut tx, t.k, d, clone(keyset), signature))?
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
     }
@@ -339,17 +341,24 @@ pub const RK_NOTES: String = "notes"
 
 /// The sim's `.pages.yml` of `main`: the collection `notes` under `notes/`, with subfolders. The
 /// sim's executor has no parser, so a Repo's first start writes it as parsed.
-fn rk_config(mut tx: store.Tx, t: RepoTables, now_ms: u64) -> Result[(), PortError] {
-    let held = rk_sto(store.fetch(tx, t.k.deps.mirror.configs, string.from("main")))?
-    if let Some(_) = held {
-        return Ok(())
-    }
+fn rk_config(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u64) -> Result[(),
+    PortError] {
+    let commit = iface.Commit(templates: iface.CommitTemplates(create: None, update: None,
+        delete: None, rename: None), allow_custom_message: None, identity: None)
+    let listing = iface.View(layout: None, folders_first: None, node: None, fields: list.new(),
+        primary: None, sort: list.new(), search: list.new(), default_search: None,
+        default_sort: None, default_order: None)
     let mut items: List[iface.ContentItem] = list.new()
-    list.push(mut items, content(RK_NOTES, Collection, RK_NOTES, "md", true, true, true, true,
-        None))
-    rk_sto(store.put(mut tx, t.k.deps.mirror.configs, string.from("main"), iface.ConfigRow(
-        sha: iface.Sha(hex: string.new()), version: 0, config: Some(config_of(take items,
-        list.new())), errors: list.new(), checked_ms: now_ms)))
+    list.push(mut items, iface.ContentItem(name: string.from(RK_NOTES), label: string.from(
+        RK_NOTES), icon: None, kind: Collection, path: string.from(RK_NOTES), format: Raw,
+        extension: "md", delimiters: None, filename: None, filename_field: None, subfolders: true,
+        exclude: list.new(), large: false, operations: iface.Operations(create: true, rename: true,
+        delete: true), listing: take listing, fields: list.new(), list: false, i18n: None,
+        commit: clone(commit), actions: list.new()))
+    let config = iface.Config(content: take items, media: list.new(), actions: list.new(),
+        settings: iface.Settings(config: true, cache: true, merge: None, commit: take commit),
+        i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new()))
+    rk(repo_kernel.config_seed(mut tx, t.k, d, now_ms, "main", take config))
 }
 
 fn rk_refused[T](take r: Result[T, iface.Refusal]) -> Result[T, PortError] {
@@ -404,6 +413,13 @@ fn rk_browser(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_ms:
 }
 
 /// The Caller the runner binds for `input`: the Browser's user, else the Directory.
+/// One transaction of a Repo's `db` run as the call of `who`, the way the runner runs a Repo entry.
+pub fn repo_run_as[E: inert, R, A](mut db: store.Db, take who: store.Caller, take env: E, body: fn(
+    mut store.Tx, repo_kernel.Principal, E) -> Result[R, A]) -> Result[store.Outcome[R, A],
+    store.Error] waits {
+    repo_kernel.as_runner(mut db, None, take who, take env, body)
+}
+
 pub fn repo_caller(input: RepoIn) -> store.Caller {
     let subject = match input {
         Browser(uid, _) => string.into_bytes(string.from(uid.ulid)),
@@ -417,11 +433,12 @@ pub fn repo_step(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_
     input: RepoIn) -> Result[RepoOut, PortError] {
     match input {
         Start(seed) => {
-            if let Error(take why) = repo_kernel.directory(p) {
-                return Error(Refused(take why))
+            let d = match repo_kernel.directory(p) {
+                Ok(take d) => take d,
+                Error(take why) => return Error(Refused(take why)),
             }
-            let effects = rk(repo_kernel.start(mut tx, t.k, now_ms, clone(seed)))?
-            rk_config(mut tx, t, now_ms)?
+            let effects = rk(repo_kernel.start(mut tx, t.k, d, now_ms, clone(seed)))?
+            rk_config(mut tx, t, d, now_ms)?
             Ok(RepoOut(reply: None, effects: take effects, hold: None))
         },
         Entry(call) => {
@@ -432,7 +449,13 @@ pub fn repo_step(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_
             rk_entry(mut tx, t, d, now_ms, call)
         },
         Browser(_, call) => rk_browser(mut tx, t, p, now_ms, call),
-        Tick => Ok(RepoOut(reply: None, effects: rk(repo_kernel.wake(mut tx, t.k, now_ms,
-            repo_kernel.PURGE_ROWS))?, hold: None)),
+        Tick => {
+            let d = match repo_kernel.directory(p) {
+                Ok(take d) => take d,
+                Error(take why) => return Error(Refused(take why)),
+            }
+            Ok(RepoOut(reply: None, effects: rk(repo_kernel.wake(mut tx, t.k, d, now_ms,
+                repo_kernel.PURGE_ROWS))?, hold: None))
+        },
     }
 }

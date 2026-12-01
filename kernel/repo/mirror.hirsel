@@ -61,7 +61,7 @@ pub type StageNode: codec + send {
 /// `commit_times[(branch, path)]` is the head commit time of the push delivery that last named
 /// the path as added or modified: the `commit_ms` of its `entries` rows, kept apart from them because the delivery
 /// arrives before the sync that writes the rows.
-pub type MirrorTables: shareable + send {
+pub opaque type MirrorTables: shareable + send {
     branches: store.Table[String, iface.BranchRow],
     branches_version: store.Cell[u64],
     configs: store.Table[String, iface.ConfigRow],
@@ -98,7 +98,7 @@ fn parent_key(k: (String, String), _v: iface.TreeRow) -> Result[List[(String, St
     Ok(take out)
 }
 
-pub fn declare_mirror(mut d: store.Declare) -> Result[MirrorTables, store.Error] {
+fn declare_mirror(mut d: store.Declare) -> Result[MirrorTables, store.Error] {
     let pair = (std.codec.key_of() : std.codec.Key[(String, String)])
     let branches_decl = store.declare_table(mut d, "branches", std.codec.key_string(),
         (std.codec.of() : std.codec.Codec[iface.BranchRow]))?
@@ -506,8 +506,8 @@ fn clip(s: String, max: u64) -> String {
 }
 
 // ---- Rows --------------------------------------------------------------------------------------
-pub fn read_parts(tx: store.Tx, t: MirrorTables, branch: String, path: String, parts: u32) ->
-    Result[List[Bytes], Fault] {
+fn read_parts(tx: store.Tx, t: MirrorTables, branch: String, path: String, parts: u32) -> Result[
+    List[Bytes], Fault] {
     let mut out: List[Bytes] = list.new()
     for n in 0u32 .. parts {
         match st(store.fetch(tx, t.file_parts, (string.from(branch), string.from(path), n)))? {
@@ -609,7 +609,7 @@ fn drop_entries(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], br
 }
 
 /// Removes a path from the live mirror: its tree row, text and entries.
-pub fn remove_path(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+fn remove_path(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
     path: String) -> Result[(), Fault] {
     let key = (string.from(branch), string.from(path))
     if let Some(old) = st(store.fetch(tx, t.tree, key))? {
@@ -987,7 +987,7 @@ fn patch_text(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], bran
 /// must be for the staged target and carry its next `seq`, or repeat the last one: applying a
 /// batch twice changes nothing and answers the same. A node whose path is longer than
 /// `PATH_MAX` or whose sha is longer than 64 bytes is not mirrored.
-pub fn mirror_apply(mut tx: store.Tx, t: MirrorTables, batch: iface.MirrorBatch, extract: fn(
+fn mirror_apply(mut tx: store.Tx, t: MirrorTables, batch: iface.MirrorBatch, extract: fn(
     iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[Out[
     iface.RepoReply], Fault] {
     let cfg = load_config(tx, t, batch.branch)?
@@ -1057,9 +1057,16 @@ pub fn mirror_apply(mut tx: store.Tx, t: MirrorTables, batch: iface.MirrorBatch,
 /// name is deleted, a file whose blob did not change keeps its text, the entries of every path
 /// that changed are derived again, and the branch's head moves to `target`. A changed
 /// `.pages.yml` queues `ParseConfig`; a removed one removes the typed config.
-pub fn mirror_seal(mut tx: store.Tx, t: MirrorTables, now_ms: u64, branch: String,
+pub fn mirror_seal(mut tx: store.Tx, r: DraftTables, _d: Directory, now_ms: u64, branch: String,
     target: iface.Sha, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
     iface.FieldCell], String]) -> Result[Out[iface.RepoReply], Fault] {
+    seal_branch(mut tx, clone(r.deps.mirror), now_ms, branch, target, extract)
+}
+
+/// The body of `mirror_seal`, over the mirror's tables alone.
+fn seal_branch(mut tx: store.Tx, t: MirrorTables, now_ms: u64, branch: String, target: iface.Sha,
+    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) ->
+    Result[Out[iface.RepoReply], Fault] {
     let live = st(store.fetch(tx, t.branches, string.from(branch)))?
     let staged = match st(store.fetch(tx, t.stage, string.from(branch)))? {
         Some(s) => same_sha(s.target, target),
@@ -1167,7 +1174,14 @@ pub fn mirror_seal(mut tx: store.Tx, t: MirrorTables, now_ms: u64, branch: Strin
 /// `ConfigPut` (§2.5): the typed config of the `.pages.yml` blob the mirror holds. A put for
 /// another blob answers `Superseded`. Areas and entries follow the new config at once; when a
 /// file that is now in a text area has no text, the branch is synced again to fetch it.
-pub fn config_put(mut tx: store.Tx, t: MirrorTables, now_ms: u64, put: iface.ConfigPut, extract: fn(
+pub fn config_put(mut tx: store.Tx, r: DraftTables, _d: Directory, now_ms: u64,
+    put: iface.ConfigPut, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[Out[iface.RepoReply], Fault] {
+    config_write(mut tx, clone(r.deps.mirror), now_ms, put, extract)
+}
+
+/// The body of `config_put`, over the mirror's tables alone.
+fn config_write(mut tx: store.Tx, t: MirrorTables, now_ms: u64, put: iface.ConfigPut, extract: fn(
     iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[Out[
     iface.RepoReply], Fault] {
     let current = match st(store.fetch(tx, t.tree, (string.from(put.branch), config_path())))? {
@@ -1214,7 +1228,7 @@ pub fn config_put(mut tx: store.Tx, t: MirrorTables, now_ms: u64, put: iface.Con
 }
 
 /// Removes every row of a branch: its tree, text, entries, config, `dir_meta` and stage.
-pub fn remove_branch(mut tx: store.Tx, t: MirrorTables, branch: String) -> Result[(), Fault] {
+fn remove_branch(mut tx: store.Tx, t: MirrorTables, branch: String) -> Result[(), Fault] {
     wipe_stage(mut tx, t, branch)?
     wipe_entries(mut tx, t, branch)?
     wipe_commit_times(mut tx, t, branch)?
@@ -1231,7 +1245,7 @@ pub fn remove_branch(mut tx: store.Tx, t: MirrorTables, branch: String) -> Resul
 
 /// Marks a branch as syncing towards `head` and queues the sync, unless one for that head is
 /// already on its way. A branch the mirror has never seen gets its row here.
-pub fn request_sync(mut tx: store.Tx, t: MirrorTables, branch: String, head: iface.Sha,
+fn request_sync(mut tx: store.Tx, t: MirrorTables, branch: String, head: iface.Sha,
     reason: iface.SyncReason, mut effects: List[iface.RepoEffect]) -> Result[(), Fault] {
     let mut row = match st(store.fetch(tx, t.branches, string.from(branch)))? {
         Some(take b) => take b,
@@ -1253,7 +1267,7 @@ pub fn request_sync(mut tx: store.Tx, t: MirrorTables, branch: String, head: ifa
 
 /// Records that a sync of `branch` ended without a seal. For the queue lane (K5), when a
 /// `Sync` item dies.
-pub fn sync_failed(mut tx: store.Tx, t: MirrorTables, branch: String, error: String) -> Result[(),
+fn sync_failed(mut tx: store.Tx, t: MirrorTables, branch: String, error: String) -> Result[(),
     Fault] {
     if let Some(take b) = st(store.fetch(tx, t.branches, string.from(branch)))? {
         let mut row = take b
@@ -1276,8 +1290,8 @@ pub type Ingested {
 /// effects. A push whose head the mirror does not have queues a sync; a branch delete removes
 /// the branch's rows. The paths a push added or modified take the head commit's time as their
 /// commit time, or `now_ms` when the payload gave none; a path it removed loses its own.
-pub fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, now_ms: u64,
-    delivery: String, event: iface.RepoEvent) -> Result[Ingested, Fault] {
+fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, now_ms: u64, delivery: String,
+    event: iface.RepoEvent) -> Result[Ingested, Fault] {
     if let Some(take reply) = st(seen_get(tx, access, Delivery, delivery))? {
         return Ok(Ingested(reply: take reply, effects: list.new(), run: None))
     }
@@ -1326,8 +1340,9 @@ pub fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, now_ms: u
 /// rows. A mirrored branch whose head moved without a push delivery is synced again. A branch
 /// the mirror has not synced gets a row and no sync: `request_sync` starts one when it is
 /// opened.
-pub fn branches_put(mut tx: store.Tx, t: MirrorTables, heads: List[iface.BranchHead],
+pub fn branches_put(mut tx: store.Tx, r: DraftTables, _d: Directory, heads: List[iface.BranchHead],
     version: u64) -> Result[Out[iface.RepoReply], Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     if let Some(at) = st(store.cell_fetch(tx, t.branches_version))? {
         if version <= at {
             return Ok(replay(Superseded))

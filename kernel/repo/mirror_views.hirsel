@@ -285,8 +285,14 @@ fn in_locale(item: iface.ContentItem, path: String, tongue: Option[String]) -> b
 /// `sort_key` of the sort field, then by path. `Desc` is the exact reverse of each group.
 /// The default sort with no search reads `entry_order`; any other sort, a search or a
 /// collection with one file per locale scans the collection.
-pub fn collection_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: CollectionArgs) ->
-    Result[CollectionPage, Fault] {
+pub fn collection_page(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64,
+    args: CollectionArgs) -> Result[CollectionPage, Fault] {
+    collection_scan(tx, clone(r.deps.mirror), image_max, args)
+}
+
+/// The body of `collection_page`, over the mirror's tables alone.
+fn collection_scan(tx: store.Tx, t: MirrorTables, image_max: u64, args: CollectionArgs) -> Result[
+    CollectionPage, Fault] {
     check_size(image_max, ENTRY_ITEM_MAX, args.size)?
     let cfg = load_config(tx, t, args.branch)?
     let item = find_collection(cfg, args.name)?
@@ -467,8 +473,9 @@ pub fn collection_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: Coll
 
 /// `references` (§2.5): the entries of a collection in every folder that match `search`, by
 /// path, `REFERENCES_SIZE` to a page.
-pub fn references_page(tx: store.Tx, t: MirrorTables, image_max: u64, branch: String,
+pub fn references_page(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64, branch: String,
     collection: String, search: String, page: u32) -> Result[CollectionPage, Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     check_size(image_max, ENTRY_ITEM_MAX, REFERENCES_SIZE)?
     let cfg = load_config(tx, t, branch)?
     let item = find_collection(cfg, collection)?
@@ -502,8 +509,9 @@ fn text_of(v: iface.Value) -> Option[String] {
 /// by path. `field` is a field the collection lists, `name` or `path`: what a reference field
 /// stores of the entry it points to. At most `REFERENCES_SIZE` values are looked up at once;
 /// the answer holds the first `REFERENCES_SIZE` entries found and `total` counts them all.
-pub fn references_lookup(tx: store.Tx, t: MirrorTables, image_max: u64, branch: String,
+pub fn references_lookup(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64, branch: String,
     collection: String, field: String, values: List[String]) -> Result[CollectionPage, Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     check_size(image_max, ENTRY_ITEM_MAX, REFERENCES_SIZE)?
     if list.len(values) > to_u64(REFERENCES_SIZE) {
         return Error(Refused(Invalid("Too many values are looked up at once.")))
@@ -585,8 +593,9 @@ fn shown_file(media: iface.MediaRoot, only: Option[List[String]], kind: iface.No
 /// `media` (§2.5): one page of the rows directly in a folder of a media root whose name
 /// contains `search`, without the files the root's or the asked `extensions` exclude. Folders come first, then files; each group is ordered by path, or by size
 /// and then path, and `Desc` is the exact reverse of each group. `.gitkeep` is not listed.
-pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs) -> Result[
+pub fn media_page(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64, args: MediaArgs) -> Result[
     MediaPage, Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     check_size(image_max, MEDIA_ITEM_MAX, args.size)?
     let by_size = if args.sort == "size" {
         true
@@ -666,8 +675,9 @@ pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs
 }
 
 /// One page of the branch list, by name.
-pub fn branches_page(tx: store.Tx, t: MirrorTables, image_max: u64, page: u32, size: u32) -> Result[
-    BranchPage, Fault] {
+pub fn branches_page(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64, page: u32, size: u32) ->
+    Result[BranchPage, Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     check_size(image_max, BRANCH_ITEM_MAX, size)?
     let total = st(store.count(tx, t.branches, Unbounded, Unbounded))?
     let from: u64 = to_u64(page) * to_u64(size)
@@ -711,8 +721,9 @@ fn read_at(roots: List[(String, iface.Sha)], path: String) -> Option[iface.Sha] 
 /// `cache_status` (§2.5): what the mirror holds of `branch`. The counts are of every mirrored
 /// file and folder; the page is of the files whose path contains `search`, ASCII letters
 /// compared lowercased, by path.
-pub fn cache_status(tx: store.Tx, t: MirrorTables, image_max: u64, branch: String, search: String,
-    page: u32, size: u32) -> Result[CacheStatus, Fault] {
+pub fn cache_status(tx: store.Tx, r: DraftTables, _w: Who, image_max: u64, branch: String,
+    search: String, page: u32, size: u32) -> Result[CacheStatus, Fault] {
+    let t: MirrorTables = clone(r.deps.mirror)
     check_size(image_max, CACHE_ITEM_MAX, size)?
     let needle = lower(search)
     let from: u64 = to_u64(page) * to_u64(size)

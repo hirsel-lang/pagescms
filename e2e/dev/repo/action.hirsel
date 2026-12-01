@@ -38,7 +38,7 @@ fn run(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: RunAr
     Started, iface.Refusal] {
     let now = repo.now_of(tx, t)?
     let ok = repo.allowed(tx, t, p, a.branch, Run(string.from(a.action)))?
-    let Some(cfg) = repo.config_of(tx, t, a.branch)? else {
+    let Some(cfg) = repo.config_of(tx, t, p, a.branch)? else {
         return Error(NotFound(string.from("The repository has no configuration")))
     }
     let Some(action) = find(cfg, a.action) else {
@@ -67,12 +67,7 @@ pub type CancelArgs: codec + send {
 fn cancel(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CancelArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    // A cancel needs the run's action, under the configuration of the ref it runs on.
-    let Some(row) = store.fetch(tx, t.k.action_runs, string.from(a.run)) ?=> repo.sf else {
-        return Error(NotFound(string.from("Action run not found.")))
-    }
-    let ok = repo.allowed(tx, t, p, row.ref_name, Run(string.from(row.action_name)))?
-    let got = repo_kernel.action_cancel(mut tx, t.k, now, ok, a.run)
+    let got = repo_kernel.action_cancel(mut tx, t.k, now, p, a.run)
     repo.op_out(mut tx, t, now, take got)
 }
 
