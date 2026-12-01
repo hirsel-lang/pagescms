@@ -1,0 +1,292 @@
+// The views an editor page starts from (docs/DESIGN.md §2.5): `shell`, `entry.read`, `file` and
+// `configuration`. Each checks the caller and the policy the way every call does (`caller`,
+// then `decide` with the caller's capability set), reads the mirror and the caller's own draft,
+// and answers a whole value within one view image or refuses `TooLarge`.
+// ---- shell ------------------------------------------------------------------------------------
+/// What the SPA holds for a repository route. `branches` is the default branch, then the others
+/// by name. `permissions` is the caller's capability set (§3.7 "Roles").
+pub type Shell: codec + send {
+    repo_id: iface.RepoId,
+    owner: String,
+    name: String,
+    default_branch: String,
+    source: iface.Source,
+    branches: List[String],
+    branch_exists: bool,
+    sync: Option[iface.SyncState],
+    config_sha: Option[iface.Sha],
+    config_errors: List[iface.ConfigError],
+    navigation: iface.Navigation,
+    permissions: Permissions
+}
+
+fn vw_shell_fits(image_max: u64, v: Shell) -> bool {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[Shell]), v) {
+        Ok(n) => n <= image_max,
+        Error(_) => false,
+    }
+}
+
+/// The `shell` view of `branch`. A branch the mirror does not hold is answered with
+/// `branch_exists: false`, and a branch without a valid `.pages.yml` with an empty navigation
+/// and its `config_errors`.
+pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String) -> Result[Shell, Fault] {
+    ob_live(tx, t)?
+    let configured = st(store.fetch(tx, t.deps.mirror.configs, string.from(branch)))?
+    let (config, errors): (Option[iface.Config], List[iface.ConfigError]) = match view configured {
+        Some(c) => (clone(c.config), clone(c.errors)),
+        None => (None, list.new()),
+    }
+    let (take who, _) = tr_ok(authorize(tx, t.deps.access, uid, now, config, Open))?
+    let Some(identity) = st(store.cell_fetch(tx, t.deps.identity))? else {
+        return refuse(Unavailable(string.from("The repository is not identified yet")))
+    }
+    let Some(facts) = view identity.facts else {
+        return refuse(Unavailable(string.from("The repository is not identified yet")))
+    }
+    let mut branches: List[String] = list.new()
+    list.push(mut branches, string.from(facts.default_branch))
+    let mut held: u64 = 0
+    let mut rows = store.range(tx, t.deps.mirror.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((take name, _row)) = st(store.next_in(tx, mut rows))? {
+        if name == facts.default_branch {
+            continue
+        }
+        held += string.byte_len(name)
+        if held > image_max {
+            return refuse(TooLarge(image_max))
+        }
+        list.push(mut branches, take name)
+    }
+    let row = st(store.fetch(tx, t.deps.mirror.branches, string.from(branch)))?
+    let (exists, sync): (bool, Option[iface.SyncState]) = match view row {
+        Some(r) => (true, Some(clone(r.sync))),
+        None => (false, None),
+    }
+    let node = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), config_path())))?
+    let config_sha: Option[iface.Sha] = match view node {
+        Some(n) => Some(sha_of(n.sha)),
+        None => None,
+    }
+    let navigation: iface.Navigation = match view config {
+        Some(cfg) => clone(cfg.navigation),
+        None => iface.Navigation(content: list.new(), media: list.new()),
+    }
+    let can = permissions(config, who.can)
+    let out = Shell(repo_id: clone(identity.repo_id), owner: string.from(facts.owner),
+        name: string.from(facts.name), default_branch: string.from(facts.default_branch),
+        source: who.source, branches: take branches, branch_exists: exists, sync: take sync,
+        config_sha: take config_sha, config_errors: take errors, navigation: take navigation,
+        permissions: take can)
+    if !vw_shell_fits(image_max, out) {
+        return refuse(TooLarge(image_max))
+    }
+    Ok(take out)
+}
+
+// ---- entry.read, file, configuration ---------------------------------------------------------
+/// The caller's draft of an entry: its row and the text of each slot, in parts.
+pub type DraftView: codec + send {
+    row: iface.DraftRow,
+    base: List[Bytes],
+    local: List[Bytes],
+    latest: List[Bytes]
+}
+
+/// The newest commit on an entry's path that has not landed.
+pub type PendingOp: codec + send = Queued(iface.OpId) | Running(iface.OpId) | Failed(iface.OpId,
+    String)
+
+/// An entry as an editor page reads it. `id` is the id its draft is kept under and its saves are
+/// made with: the id asked for, except for a fixed file in a locale other than its default,
+/// which is `Entry(name, path)`. `path` is the repository path that id resolves to, empty for a
+/// `New` entry. `sha` and `text` are the mirror's blob at that path, `None` and empty when the
+/// mirror has no file there.
+pub type EntryView: codec + send {
+    id: iface.EntryId,
+    path: String,
+    sha: Option[iface.Sha],
+    text: List[Bytes],
+    pending: Option[PendingOp],
+    draft: Option[DraftView]
+}
+
+fn vw_entry_fits(image_max: u64, v: EntryView) -> bool {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[EntryView]), v) {
+        Ok(n) => n <= image_max,
+        Error(_) => false,
+    }
+}
+
+/// The path a read of `entry` is of and the entry id its draft is kept under, decided by the
+/// policy: an entry's own path, `.pages.yml`, nothing yet for a `New` entry of an existing
+/// collection, or a fixed file's path in `locale`. `File(name)` is the fixed file in its default
+/// locale; in any other locale it is the entry `Entry(name, path)` of that item, so a draft of
+/// one locale is never another's.
+fn vw_target(cfg: Option[iface.Config], can: Can, entry: iface.EntryId, locale: Option[String]) ->
+    Result[(String, iface.EntryId), iface.Refusal] {
+    match entry {
+        Config => {
+            let _ = decide(cfg, can, Open)?
+            Ok((config_path(), Config))
+        },
+        New(collection, unique) => {
+            let _ = decide(cfg, can, Listing(string.from(collection), string.new()))?
+            Ok((string.new(), New(string.from(collection), string.from(unique))))
+        },
+        Entry(collection, path) => {
+            let allowed = decide(cfg, can, Entry(Look, string.from(collection), string.from(path)))?
+            Ok((string.from(allowed.path), Entry(string.from(collection), string.from(path))))
+        },
+        File(name) => {
+            let Some(c) = view cfg else {
+                return Error(NotFound(string.from("Repository configuration not found")))
+            }
+            let own = fixed_file_path(c, name, None)?
+            let asked = fixed_file_path(c, name, locale)?
+            let allowed = decide(cfg, can, Entry(Look, string.from(name), string.from(asked)))?
+            let id: iface.EntryId = if asked == own {
+                File(string.from(name))
+            } else {
+                Entry(string.from(name), take asked)
+            }
+            Ok((string.from(allowed.path), take id))
+        },
+    }
+}
+
+/// The parts of one draft slot, refused once the view holds more than one image of text.
+fn vw_slot(tx: store.Tx, t: DraftTables, k: (iface.Uid, String, EntryKey), slot: iface.DraftSlot,
+    count: u32, image_max: u64, mut used: u64) -> Result[List[Bytes], Fault] {
+    let mut out: List[Bytes] = list.new()
+    let mut n: u32 = 0
+    while n < count {
+        let Some(take part) = st(store.fetch(tx, t.draft_parts, ob_part_key(k, slot, n)))? else {
+            return refuse(Unavailable(string.from("A draft part is missing.")))
+        }
+        used += list.len(part)
+        if used > image_max {
+            return refuse(TooLarge(image_max))
+        }
+        list.push(mut out, take part)
+        n += 1
+    }
+    Ok(take out)
+}
+
+/// The newest outbox op on `path` that is not done.
+fn vw_pending(tx: store.Tx, t: DraftTables, path: String) -> Result[Option[PendingOp], Fault] {
+    let mut newest: Option[PendingOp] = None
+    let mut rows = store.lookup(tx, t.outbox_by_path, Included(string.from(path)), Included(
+        string.from(path))) ?=> |e| Store(take e)
+    while let Some(((op, _n), _f)) = st(store.next_indexed(mut rows))? {
+        let held = st(store.fetch(tx, t.outbox, op))?
+        if let Some(row) = view held {
+            newest = match row.state {
+                Queued => Some(Queued(iface.OpId(n: op))),
+                Leased(_, _) => Some(Running(iface.OpId(n: op))),
+                Done(_) => None,
+                Dead(_) => Some(Failed(iface.OpId(n: op), string.from("The commit failed"))),
+            }
+        }
+    }
+    Ok(take newest)
+}
+
+fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid, branch: String,
+    entry: iface.EntryId, locale: Option[String]) -> Result[EntryView, Fault] {
+    ob_live(tx, t)?
+    let who = ob_admitted(tx, t, uid, now)?
+    let cfg = load_config(tx, t.deps.mirror, branch)?
+    let (take path, take id) = tr_ok(vw_target(cfg, who.can, entry, locale))?
+    let mut used: u64 = 0
+    let mut sha: Option[iface.Sha] = None
+    let mut text: List[Bytes] = list.new()
+    let mut pending: Option[PendingOp] = None
+    if path != "" {
+        let node = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(path))))?
+        if let Some(n) = view node {
+            if is_file(n.kind) {
+                if n.parts > 0 {
+                    if n.size > image_max {
+                        return refuse(TooLarge(image_max))
+                    }
+                    used = n.size
+                }
+                sha = Some(sha_of(n.sha))
+                text = read_parts(tx, t.deps.mirror, branch, path, n.parts)?
+            }
+        }
+        pending = vw_pending(tx, t, path)?
+    }
+    let key: (iface.Uid, String, EntryKey) = (clone(who.uid), string.from(branch), entry_key(id))
+    let draft: Option[DraftView] = match st(store.fetch(tx, t.drafts, clone(key)))? {
+        Some(take row) => {
+            let base = vw_slot(tx, t, key, Base, row.base_parts, image_max, mut used)?
+            let local = vw_slot(tx, t, key, Local, row.local_parts, image_max, mut used)?
+            let latest = vw_slot(tx, t, key, Latest, row.latest_parts, image_max, mut used)?
+            Some(DraftView(row: take row, base: take base, local: take local, latest: take latest))
+        },
+        None => None,
+    }
+    let out = EntryView(id: take id, path: take path, sha: take sha, text: take text,
+        pending: take pending, draft: take draft)
+    if !vw_entry_fits(image_max, out) {
+        return refuse(TooLarge(image_max))
+    }
+    Ok(take out)
+}
+
+/// The `entry.read` view: the mirror's file of `entry`, the newest unlanded commit on its path
+/// and the caller's draft. `File(name)` is the fixed file in its default locale. The whole value
+/// fits one image: an entry whose text and draft together do not is refused `TooLarge` instead
+/// of being answered in part.
+pub fn entry_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, entry: iface.EntryId) -> Result[EntryView, Fault] {
+    vw_entry(tx, t, image_max, now, uid, branch, entry, None)
+}
+
+/// The `file` view: the fixed file `name` in `locale`, `None` being the item's default locale.
+/// An item whose locales are not separate files has one file and ignores `locale`; a locale the
+/// item does not configure is refused by the policy as a path the item does not own. In a
+/// locale other than the default the answer is that of `entry.read` for `Entry(name, path)`,
+/// which is the id that locale's file is drafted and saved under.
+pub fn file_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, name: String, locale: Option[String]) -> Result[EntryView, Fault] {
+    vw_entry(tx, t, image_max, now, uid, branch, File(string.from(name)), locale)
+}
+
+/// `.pages.yml` as the configuration page reads it, with the errors of its last check.
+pub type ConfigurationView: codec + send {
+    sha: Option[iface.Sha],
+    text: List[Bytes],
+    errors: List[iface.ConfigError],
+    draft: Option[DraftView]
+}
+
+fn vw_configuration_fits(image_max: u64, v: ConfigurationView) -> bool {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[ConfigurationView]), v) {
+        Ok(n) => n <= image_max,
+        Error(_) => false,
+    }
+}
+
+/// The `configuration` view. Every admitted caller reads the configuration; saving it is
+/// `Manage`.
+pub fn configuration_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String) -> Result[ConfigurationView, Fault] {
+    let EntryView(id: _, path: _, sha: take sha, text: take text, pending: _, draft: take draft) = vw_entry(
+        tx, t, image_max, now, uid, branch, Config, None)?
+    let configured = st(store.fetch(tx, t.deps.mirror.configs, string.from(branch)))?
+    let errors: List[iface.ConfigError] = match view configured {
+        Some(r) => clone(r.errors),
+        None => list.new(),
+    }
+    let out = ConfigurationView(sha: take sha, text: take text, errors: take errors,
+        draft: take draft)
+    if !vw_configuration_fits(image_max, out) {
+        return refuse(TooLarge(image_max))
+    }
+    Ok(take out)
+}

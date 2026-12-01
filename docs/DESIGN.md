@@ -286,6 +286,8 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 
 Note (11029, iface): `CollaboratorRow` and `CollabItem` carry the member's `Role` (`EntryOps`, `MediaOps`, action names; `iface.collaborator()` is upstream's collaborator), and `MediaAsk.path` is documented as the full repository path the policy checks.
 
+View notes (K5, 11029): `shell`, `entry.read`, `file` and `configuration` are built by `kernel/repo/views.hirsel`. Each answers whole or refuses `TooLarge(image_max)`: `shell` when the branch list does not fit, an entry when its text and the caller's draft together do not. Decision: no paged text read, because every editor page needs the whole text; reversible by adding a parts view. `File(name)` names a fixed file in its default locale. Its file of another locale is the entry `Entry(name, path)`: the `file` view answers with that `id`, and that locale's draft, save and pending commit are under it, so a draft of one locale is never shown for another. The mirror gives each of a fixed file's per-locale paths the area `File(name)`, so their text is held. An absent fixed file answers `sha: None` and empty text.
+
 Mirror notes (K4): a tree node whose path is over 1,024 bytes or whose sha is over 64 hex characters is not mirrored. A mirror batch is idempotent by `(target, seq)` against the staged row and takes no `seen` row. `MirrorSeal` always leaves the branch `Fresh(target)`; a newer head re-queues a sync through `ingest`.
 
 `FILE_MAX` = 512 KiB (D-limit, §2.10). Upstream's `collaborator_invite` token table has
@@ -300,10 +302,10 @@ read is in the view's read set, so deleting either row re-runs the view and ends
 
 | View | Argument | Returns |
 |---|---|---|
-| `shell` | `branch` | Repo identity, branches, config status and typed navigation (collections, files, media roots), caller's permissions, sync status |
+| `shell` | `branch` | Repo identity, branches, config status and typed navigation (collections, files, media roots), the caller's capability set as `permissions` (§3.7 Roles), sync status |
 | `collection` | `(branch, name, folder, search, sort, dir, page, size ≤ 100)` | One page of `entries` rows plus `total` (§5.3) |
-| `entry.read` | `(branch, entry_id)` | Mirror text (parts), `sha`, the caller's draft header and parts, pending op state |
-| `file` | `(branch, name)` | Same shape for a single-file content item |
+| `entry.read` | `(branch, entry_id)` | The `id` the entry is drafted under, its `path`, mirror text (parts), `sha`, the caller's draft header and parts, pending op state |
+| `file` | `(branch, name, locale?)` | Same shape for a single-file content item, in `locale` when it keeps one file per locale (`None` is its default) |
 | `media.list` | `(branch, name, folder, page, size)` | One page of `tree` rows under a media root |
 | `references` | `(branch, collection, search, page)` | Option rows for reference fields |
 | `translations` | `(branch, entry_id)` | Sibling entries by locale |
@@ -722,7 +724,29 @@ it could move into `auth` later.
 | Mail | New user: invite mail linking to `/github/<owner>/<repo>` (no token). Existing user: "added" mail, failure only logged. Invite mail failure rolls back the membership. | `Invite` op: reserve limits → `collab_put` → mail. A permanent failure of an invite mail runs `collab_remove` and releases the reservation; a failure of an "added" mail is logged. |
 | Remove | Invite rows and membership in one transaction | `collab_remove`; streams end at the commit (§2.6) |
 | Activity | `collaborator` `invited` / `added` / `removed` | Written by the Repo kernel in the membership transaction |
-| Access by a collaborator | Membership by verified email → installation token; policy checked per branch, resource and path | `source = Installation`; the Repo kernel applies the typed `Config` policy on every call and view |
+| Access by a collaborator | Membership by verified email → installation token; policy checked per branch, resource and path | `source = Installation`; the Repo kernel applies the member's role and then the typed `Config` policy on every call and view (Roles, below) |
+
+**Roles (11029).** Upstream's access policy answers each request with an operation set per resource (create, update, rename, delete for content; write, replace, rename, delete for media; run for actions). Its shipped policy gives a collaborator every content and media operation and no action, but the SPA already reads a `replace` capability apart from `write`, and its media spec covers a member who may upload and not replace. The port has one capability set, and the same function answers for every call and every view.
+
+- **Stored.** `collaborators[email].role` is an `iface.Role`: one boolean per content operation (`create`, `update`, `rename`, `delete`), one per media operation (`write`, `replace`, `rename`, `delete`) and the names of the configured actions the member may run. `collab_put` sets it from `CollabItem.role`. An invite passes `iface.collaborator()`, which is upstream's collaborator.
+- **Derived.** `caller()` builds `Can` once per request: `Manager` for `source = User` (a GitHub user with push access), `Member(role)` for `source = Installation`. `allows(can, operation)` is the only place a role is read. `decide` asks it for the operation a request needs before it looks at `.pages.yml`, and `shell.permissions` is `allows` over every operation, with `runnable` the configured actions it holds. A view and a call therefore cannot disagree.
+
+| Request | Operation |
+|---|---|
+| `Manage` (save `.pages.yml`, cache, collaborators) | `Manage`: managers only |
+| `Entry(Create)`, `Folder` | `EntryCreate` |
+| `Entry(Update)` | `EntryUpdate` |
+| `EntryMove` | `EntryRename` |
+| `Entry(Delete)` | `EntryDelete` |
+| `Media(Write)`, `MediaFolder` | `MediaWrite` |
+| `Media(Replace)` | `MediaReplace` |
+| `MediaMove` | `MediaRename` |
+| `Media(Delete)` | `MediaDelete` |
+| `Run(name)` | `Run(name)`: managers, and members whose role names it |
+| `Open`, `Listing`, `Entry(Look)`, `Entry(History)`, `Media(Read)` | none: every admitted caller reads |
+
+- **Refusals.** `Manage` and `Run` without the operation: `PermissionDenied("Only GitHub users with repository write access can manage this repository")`. A content or media operation the role lacks: `PermissionDenied("Access denied")`. An action the configuration does not define, asked by a caller who holds it: `NotFound("Action <name> was not found")`.
+- **Decisions.** (1) A role narrows operations and never reading or resources: a member reads everything `.pages.yml` exposes. Upstream's policy input has resource and path, and its shipped policy ignores both. Reversible by adding scope fields to `Role`. (2) A role is changed by `collab_remove` then `collab_put`; there is no role editor, because upstream has none. Reversible by adding a call and a page. (3) The K5 write calls check admission, and the Place binding calls `authorize` for the request before them, as it does for views; the role is not checked twice. (4) No migration: a `collaborators` row written before `role` is refused and the Repo is redeployed.
 
 ### 3.8 GitHub App tokens
 
@@ -1280,9 +1304,9 @@ documentation, never from the code under test.
 |---|---|---|---|
 | **K1** Directory identity | Sol | `users`, `identities`, sessions, `oauth_states`, `email_codes`, `allow_rules`, rate tables, admin, `DeleteAccount` | `directory_laws`: **otp_limits** (a 4th send in 10 min is refused; a non-allowlisted address gets success, no mail, and still consumes the limit; a correct code after 5 wrong ones fails) · **allowlist_gates_every_session** (a rule removed after sign-up stops the next session) · **unverified_email_never_signs_in** · **no_link_by_email** (a signed-out callback never attaches to an existing user) · **last_method_stays** · **delete_account_resumes** (a crash after any step still ends with no row naming the user in any store) |
 | **K2** Directory repos | Sol | `repos`, admission, `installations`, `memberships`, `live_admissions`, `deliveries` and normalization, `ops` (invite, remove, purge), `mail_outbox`, `repos.work` | `directory_laws`: **invite_limits_hold** (concurrent invites never pass 100 / 200 per UTC day, and a failed op returns its reservation) · **invite_mail_failure_removes_member** · **delivery_routed_once** · **webhook_never_creates_place** · **ensure_answers** (each of the seven answers; a refusal leaves no `reach`) |
-| **K3** Repo access | Sol | `admissions`, `collaborators`, `Config` policy checks, `activity`, `seen` | `repo_laws`: **removed_member_reads_nothing** (after `collab_remove` every view of that Caller ends at that version and every call refuses: catches a cached decision) · **old_admission_is_inert** (`admit(v1)` after `revoke(v2)` grants nothing) · **policy_is_per_path** (differential against a model written from upstream's policy documentation) |
+| **K3** Repo access | Sol | `admissions`, `collaborators`, `Config` policy checks, `activity`, `seen` | `repo_laws`: **removed_member_reads_nothing** (after `collab_remove` every view of that Caller ends at that version and every call refuses: catches a cached decision) · **old_admission_is_inert** (`admit(v1)` after `revoke(v2)` grants nothing) · **policy_is_per_path** (differential against a model written from upstream's policy documentation) · **role_is_the_capability_set** (every decision and every `permissions` flag of a member under each role against the same model: catches a role read on one path and not another, and a view that reports more than a call allows) |
 | **K4** Repo mirror and views | Sol | `branches`, `tree`, `file_parts`, `entries`, `dir_meta`, `ingest`, `mirror_*`, the paged views | `repo_laws`: **entries_follow_mirror** (after any sequence of batches and a seal, `entries` equals the model's extraction over the files) · **ingest_duplicate_is_inert** · **page_is_stable** (a page's rows equal the model's sort and slice for every sort, search and page) |
-| **K5** Repo drafts and outbox | Sol | `drafts`, parts, `outbox`, `claim`/`complete`/`release`, conflicts, `action_runs`, `purge` | `repo_laws`: **one_commit_per_save** (under any interleaving of puts, saves, lease expiry, crash and duplicated `complete`, the model GitHub receives each op once and in order per path) · **edits_during_save_survive** · **conflict_keeps_local** · **denied_author_op_never_runs** · **purge_leaves_nothing** |
+| **K5** Repo drafts and outbox | Sol | `drafts`, parts, `outbox`, `claim`/`complete`/`release`, conflicts, `action_runs`, `purge` | `repo_laws`: **one_commit_per_save** (under any interleaving of puts, saves, lease expiry, crash and duplicated `complete`, the model GitHub receives each op once and in order per path) · **edits_during_save_survive** · **conflict_keeps_local** · **denied_author_op_never_runs** · **purge_leaves_nothing** · **editor_reads_keep_to_locale_role_and_frame** (the entry, file and shell views: a fixed file in the locale asked, a draft only for its own user and locale, permissions of the caller's role, `TooLarge` past one image) |
 | **K6** `config/` and `index/` | Sol | Typed `Config`, YAML → `Config`, field extraction from YAML/TOML/JSON front matter | Corpus cases from upstream's configuration fixtures and docs: **config_matches_upstream** (a differential against upstream's parser output captured as data, per fixture). *Gated on the registry publish* |
 | **K7** `github/` and fakes | Sol | Request builders, decoders, the GitHub model for the sim, the fake GitHub and mail servers for e2e | The model is the oracle for other lanes; its own cases are recorded GitHub documentation examples |
 | **L1** sim and cross laws | Sol (Astra reviews the scheduler) | `laws/sim.hirsel`: N+1 stores, virtual clock, seeded scheduler, crash, the queue, `EnsureRepo` | `cross_laws`: **revocation_is_bounded** (no call by a revoked subject commits after the later of revoke delivery and token expiry) · **token_audience_is_one_repo** · **work_is_never_stranded** (a queued op is claimed whenever the Directory runs) |

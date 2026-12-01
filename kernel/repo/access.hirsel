@@ -413,10 +413,12 @@ pub fn forget(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, email: iface.Em
 }
 
 // ---- The check every view and call starts with ---------------------------------------------
-/// An admitted caller, read from `admissions` in this transaction.
+/// An admitted caller, read from `admissions` in this transaction, with the capability set of
+/// that admission: a manager's, or the one of the member's role in `collaborators`.
 pub type Who: codec + send {
     uid: iface.Uid,
     source: iface.Source,
+    can: Can,
     email: iface.Email,
     name: String,
     image: String,
@@ -440,6 +442,7 @@ pub fn caller(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Res
     if now_ms >= a.good_until_ms {
         return Error(Unauthenticated)
     }
+    let mut can: Can = Manager
     if let Installation = a.source {
         let member = store.fetch(tx, t.collaborators, clone(a.email)) ?=> unavailable
         let Some(row) = take member else {
@@ -452,8 +455,9 @@ pub fn caller(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Res
         if !a.email_verified || bound_to_other {
             return Error(PermissionDenied(string.from(DENIED)))
         }
+        can = Member(clone(row.role))
     }
-    Ok(Who(uid: clone(a.uid), source: a.source, email: clone(a.email), name: clone(a.name),
+    Ok(Who(uid: clone(a.uid), source: a.source, can: take can, email: clone(a.email), name: clone(a.name),
         image: clone(a.image), github_login: clone(a.github_login)))
 }
 
@@ -461,7 +465,7 @@ pub fn caller(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Res
 pub fn authorize(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64, config: Option[
     iface.Config], ask: Ask) -> Result[(Who, Allowed), iface.Refusal] {
     let who = caller(tx, t, uid, now_ms)?
-    let allowed = decide(config, who.source, ask)?
+    let allowed = decide(config, who.can, ask)?
     Ok((take who, take allowed))
 }
 

@@ -240,7 +240,8 @@ fn is_file(kind: iface.NodeKind) -> bool {
 }
 
 /// The area of a path under `cfg`: `.pages.yml`, then the first content item that has it, then
-/// the first media root. A file may be an entry of more collections than the one named here.
+/// the first media root. A single file has its own path and, with one file per locale, the
+/// path of each locale. A file may be an entry of more collections than the one named here.
 pub fn area_of(cfg: Option[iface.Config], path: String, kind: iface.NodeKind) -> iface.Area {
     let file = is_file(kind)
     if file && path == config_path() {
@@ -249,7 +250,7 @@ pub fn area_of(cfg: Option[iface.Config], path: String, kind: iface.NodeKind) ->
     if let Some(c) = cfg {
         for item in c.content {
             let hit = match item.kind {
-                File => file && path == item.path,
+                File => file && (path == item.path || fixed_file_has(item, path)),
                 Collection => if file {
                     in_collection(item, path)
                 } else {

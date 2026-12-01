@@ -36,6 +36,12 @@ fn config_of(take items: List[iface.ContentItem], take roots: List[iface.MediaRo
         i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new()))
 }
 
+/// An action a config defines, run by the workflow of the same name.
+fn ra_action(name: String) -> iface.Action {
+    iface.Action(name: string.from(name), label: string.from(name), workflow: string.from(name),
+        ref_name: None, cancelable: false, scope: None, confirm: Off, fields: list.new())
+}
+
 fn strings(a: String, b: String) -> List[String] {
     let mut out: List[String] = list.new()
     list.push(mut out, string.from(a))
@@ -72,6 +78,13 @@ fn site_config() -> iface.Config {
 //   * A media root owns the files below its `input` folder with an allowed extension (any,
 //     when none is listed), compared without case.
 //   * Only a GitHub user with push access manages the repository.
+//   * Roles (DESIGN §3.7 "Roles"): a manager holds every operation. A member reads whatever
+//     the config exposes and holds an operation only when their role does: `entry.create`
+//     creates an entry or a collection folder, `entry.update` saves one, `entry.rename` renames
+//     or moves one, `entry.delete` deletes one; `media.write` uploads a new file or creates a
+//     media folder, `media.replace` uploads over an existing file, `media.rename` renames or
+//     moves one, `media.delete` deletes one; an action is run by a member whose role names it.
+//     The config then decides as it does for anyone: a role never adds a path or an action.
 /// Canonical segments, or `None` for a path the docs reject.
 fn m_segments(path: String) -> Option[List[String]] {
     let mut out: List[String] = list.new()
@@ -527,15 +540,90 @@ fn m_two(take path: String, dest: String) -> Option[String] {
     Some(take out)
 }
 
-/// The model's answer: `None` refused, else the allowed path, `|`, and a move's destination.
-fn model(config: Option[iface.Config], source: iface.Source, what: repo_kernel.Ask) -> Option[
+fn m_listed(names: List[String], name: String) -> bool {
+    let mut i = 0u64
+    while i < list.len(names) {
+        if names[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the caller holds the operation `what` needs. `role` is a member's; `None` is a
+/// manager.
+fn m_can(role: Option[iface.Role], what: repo_kernel.Ask) -> bool {
+    let Some(r) = view role else {
+        return true
+    }
+    match what {
+        Manage => false,
+        Entry(verb, _, _) => match verb {
+            Create => r.entry.create,
+            Update => r.entry.update,
+            Delete => r.entry.delete,
+            _ => true,
+        },
+        EntryMove(_, _, _) => r.entry.rename,
+        Folder(_, _, _) => r.entry.create,
+        Media(verb, _, _) => match verb {
+            Write => r.media.write,
+            Replace => r.media.replace,
+            Delete => r.media.delete,
+            _ => true,
+        },
+        MediaMove(_, _, _) => r.media.rename,
+        MediaFolder(_, _, _) => r.media.write,
+        Run(name) => m_listed(r.actions, name),
+        _ => true,
+    }
+}
+
+/// Whether the config defines the action, at its root, on a content item or on a media root.
+fn m_action(config: iface.Config, name: String) -> bool {
+    let mut i = 0u64
+    while i < list.len(config.actions) {
+        if config.actions[i].name == name {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < list.len(config.content) {
+        let mut k = 0u64
+        while k < list.len(config.content[i].actions) {
+            if config.content[i].actions[k].name == name {
+                return true
+            }
+            k += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < list.len(config.media) {
+        let mut k = 0u64
+        while k < list.len(config.media[i].actions) {
+            if config.media[i].actions[k].name == name {
+                return true
+            }
+            k += 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// The model's answer for a caller with `role` (`None`: a manager): `None` refused, else the
+/// allowed path, `|`, and a move's destination.
+fn model(config: Option[iface.Config], role: Option[iface.Role], what: repo_kernel.Ask) -> Option[
     String] {
+    if !m_can(role, what) {
+        return None
+    }
     match what {
         Open => return m_one(string.new()),
-        Manage => return match source {
-            User => m_one(string.new()),
-            Installation => None,
-        },
+        Manage => return m_one(string.new()),
         _ => {},
     }
     let Some(cfg) = view config else {
@@ -591,6 +679,11 @@ fn model(config: Option[iface.Config], source: iface.Source, what: repo_kernel.A
             let root = view cfg.media[m_root(cfg, name)?]
             let (take base, _) = m_media_path(root, parent)?
             m_one(m_text(m_append(take base, m_new_folder(folder)?)))
+        },
+        Run(name) => if m_action(cfg, name) {
+            m_one(string.new())
+        } else {
+            None
         },
         _ => None,
     }

@@ -7,6 +7,11 @@
 // policy_is_per_path            catches a decision taken per collection or by string prefix
 //                               instead of per path by whole segments, a move that checks one
 //                               end only, and a locale rule that accepts a path it cannot encode.
+// role_is_the_capability_set    catches a member decided as upstream's collaborator whatever the
+//                               role of their `collaborators` row, an operation decided by
+//                               another's flag (`Replace` as `Write`), an action run by a member
+//                               it was not delegated to, and a permission the shell reports that
+//                               the call it stands for refuses.
 type Tables = repo_kernel.AccessTables
 
 fn ra_done[R, E](take outcome: store.Outcome[R, E]) -> R {
@@ -63,10 +68,16 @@ fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.Re
 /// An invitation made under one installation while the repository had one owner.
 fn collab_put_under(mut db: store.Db, t: Tables, op: String, mail: String, installation: u64,
     owner: u64) -> iface.RepoReply waits {
+    collab_put_as(mut db, t, op, mail, installation, owner, iface.collaborator())
+}
+
+/// The same invitation, of a member with `role`.
+fn collab_put_as(mut db: store.Db, t: Tables, op: String, mail: String, installation: u64,
+    owner: u64, take role: iface.Role) -> iface.RepoReply waits {
     let mut items: List[iface.CollabItem] = list.new()
     list.push(mut items, iface.CollabItem(email: ra_email(mail), uid: None, name: None,
         invited_by: ra_uid("manager"), installation_id: installation, owner_id: owner,
-        role: iface.collaborator()))
+        role: take role))
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
     let (take reply, _) = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
         Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
@@ -454,8 +465,9 @@ fn shown(answer: Result[repo_kernel.Allowed, iface.Refusal]) -> Option[String] {
 
 fn agree(config: Option[iface.Config], at: u64, kind: String, a: String, b: String,
     take what: repo_kernel.Ask) {
-    let got = shown(repo_kernel.decide(config, Installation, what))
-    let want = model(config, Installation, what)
+    let member = iface.collaborator()
+    let got = shown(repo_kernel.decide(config, Member(clone(member)), what))
+    let want = model(config, Some(take member), what)
     if got != want {
         let mut text = string.from("config ")
         string.push_u64(mut text, at)
@@ -474,7 +486,7 @@ fn agree(config: Option[iface.Config], at: u64, kind: String, a: String, b: Stri
 }
 
 fn expect(config: Option[iface.Config], take what: repo_kernel.Ask, want: String) {
-    let got = or_refused(shown(repo_kernel.decide(config, Installation, what)))
+    let got = or_refused(shown(repo_kernel.decide(config, Member(iface.collaborator()), what)))
     if got != want {
         let mut text = string.from("expected ")
         string.push(mut text, want)
@@ -548,10 +560,141 @@ fn policy_is_per_path() -> Result[(), store.Error] {
         "content/posts/guides/fr/about.md|")
     expect(view configs[7], Entry(Look, "posts", "content/fr/posts/guides/about.md"),
         "content/fr/posts/guides/about.md|")
-    // Managing is the caller's source, whatever the configuration.
-    if shown(repo_kernel.decide(plain, User, Manage)) != model(plain, User, Manage) || shown(
-        repo_kernel.decide(plain, Installation, Manage)) != None {
+    // Managing is a manager's, whatever the configuration and the role.
+    if shown(repo_kernel.decide(plain, Manager, Manage)) != model(plain, None, Manage) || shown(
+        repo_kernel.decide(plain, Member(iface.collaborator()), Manage)) != None {
         fail("only a GitHub user with push access manages the repository")
+    }
+    Ok(())
+}
+
+fn ra_bit(mask: u64, at: u64) -> bool {
+    let mut rest = mask
+    let mut i = 0u64
+    while i < at {
+        rest = rest / 2
+        i += 1
+    }
+    rest % 2 == 1
+}
+
+/// The role holding the operations whose bit is set in `mask`, in the order DESIGN lists them.
+fn ra_role(mask: u64, take actions: List[String]) -> iface.Role {
+    iface.Role(entry: iface.EntryOps(create: ra_bit(mask, 0), update: ra_bit(mask, 1),
+        rename: ra_bit(mask, 2), delete: ra_bit(mask, 3)), media: iface.MediaOps(write: ra_bit(mask,
+        4), replace: ra_bit(mask, 5), rename: ra_bit(mask, 6), delete: ra_bit(mask, 7)),
+        actions: take actions)
+}
+
+/// Every operation, none, each one alone, each one missing, and uploads only with the `deploy`
+/// action delegated.
+fn ra_roles() -> List[iface.Role] {
+    let mut out: List[iface.Role] = list.new()
+    list.push(mut out, ra_role(255, list.new()))
+    list.push(mut out, ra_role(0, list.new()))
+    let mut bit = 1u64
+    while bit < 256 {
+        list.push(mut out, ra_role(bit, list.new()))
+        list.push(mut out, ra_role(255 - bit, list.new()))
+        bit = bit * 2
+    }
+    list.push(mut out, ra_role(16, strings("deploy", "")))
+    take out
+}
+
+fn ra_role_asks() -> List[repo_kernel.Ask] {
+    let mut out = member_asks()
+    list.push(mut out, Manage)
+    list.push(mut out, Run("deploy"))
+    list.push(mut out, Run("missing"))
+    take out
+}
+
+fn ra_role_fail(what: String, at: u64, ask: u64) {
+    let mut text = string.from(what)
+    string.push(mut text, ": role ")
+    string.push_u64(mut text, at)
+    string.push(mut text, " ask ")
+    string.push_u64(mut text, ask)
+    fail(take text)
+}
+
+/// Asks everything as `who` through the tables and compares each decision, and the permissions
+/// the shell reports for that caller, with the model's for `role` (`None`: a manager).
+fn ra_role_agrees(mut db: store.Db, t: Tables, who: String, config: iface.Config, role: Option[
+    iface.Role], at: u64) waits {
+    let held: Option[iface.Config] = Some(clone(config))
+    let asks = ra_role_asks()
+    let mut i = 0u64
+    while i < list.len(asks) {
+        let decided: Result[repo_kernel.Allowed, iface.Refusal] = match ra_ask(mut db, t, who,
+            config, clone(asks[i])) {
+            Ok((_, take allowed)) => Ok(take allowed),
+            Error(take why) => Error(take why),
+        }
+        let denied = match decided {
+            Error(PermissionDenied(_)) => true,
+            _ => false,
+        }
+        if denied == m_can(role, asks[i]) {
+            ra_role_fail("a role's operation was decided against the role", at, i)
+        }
+        if shown(decided) != model(held, role, asks[i]) {
+            ra_role_fail("a decision differs from the model's", at, i)
+        }
+        i += 1
+    }
+    let Ok((seen, _)) = ra_ask(mut db, t, who, config, Open) else {
+        fail("an admitted caller was refused")
+    }
+    let p = repo_kernel.permissions(held, seen.can)
+    let runnable: String = if m_can(role, Run("deploy")) {
+        "deploy"
+    } else {
+        ""
+    }
+    let same = p.manage == m_can(role, Manage) && p.push == m_can(role, Manage) && p.entry.create
+        == m_can(role, Entry(Create, "posts", "content/posts/b.md")) && p.entry.update == m_can(
+        role, Entry(Update, "posts", "content/posts/a.md")) && p.entry.rename == m_can(role,
+        EntryMove("posts", "content/posts/a.md", "content/posts/c.md")) && p.entry.delete == m_can(
+        role, Entry(Delete, "posts", "content/posts/a.md")) && p.media.write == m_can(role, Media(
+        Write, "images", "static/b.png")) && p.media.replace == m_can(role, Media(Replace, "images",
+        "static/a.png")) && p.media.rename == m_can(role, MediaMove("images", "static/a.png",
+        "static/c.png")) && p.media.delete == m_can(role, Media(Delete, "images", "static/a.png"))
+        && string.join(p.runnable, " ") == runnable
+    if !same {
+        ra_role_fail("the shell's permissions differ from the decisions", at, 0)
+    }
+}
+
+@test
+fn role_is_the_capability_set() -> Result[(), store.Error] waits {
+    let (take opened, t) = open_repo()
+    let mut db = take opened
+    let mut config = site_config()
+    list.push(mut config.actions, ra_action("deploy"))
+    let _ = admit(mut db, t, admission("manager", "boss@x.io", User, 1))
+    ra_role_agrees(mut db, t, "manager", config, None, 0)
+    // Every member is in the table at once, each under their own role.
+    let roles = ra_roles()
+    let mut i = 0u64
+    while i < list.len(roles) {
+        let mut who = string.from("member-")
+        string.push_u64(mut who, i)
+        let mut mail = string.from(who)
+        string.push(mut mail, "@x.io")
+        let mut op = string.from("op-")
+        string.push_u64(mut op, i)
+        let _ = collab_put_as(mut db, t, op, mail, 1, 2, clone(roles[i]))
+        let _ = admit(mut db, t, admission(who, mail, Installation, 1))
+        i += 1
+    }
+    i = 0
+    while i < list.len(roles) {
+        let mut who = string.from("member-")
+        string.push_u64(mut who, i)
+        ra_role_agrees(mut db, t, who, config, Some(clone(roles[i])), i + 1)
+        i += 1
     }
     Ok(())
 }

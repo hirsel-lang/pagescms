@@ -1681,6 +1681,7 @@ fn rf_action(name: String, label: String, workflow: String) -> iface.Action {
 }
 
 /// `posts`: JSON entries, one file per locale as `<name>.<locale>.json`, English unmarked.
+/// `about`: the single file `about.json`, localized the same way.
 /// `uploads`: PNG only, `safe` names, its own create template, commits as the user.
 fn rf_config() -> iface.Config {
     let mut langs: List[iface.Locale] = list.new()
@@ -1700,6 +1701,20 @@ fn rf_config() -> iface.Config {
         i18n: Some(iface.ContentI18n(scheme: Files, default: Some("en"), locales: take langs,
         path: Some(Filename(iface.I18nFilename(position: Suffix, separator: None, default: Some(
         Omit)))))), commit: rf_no_commit(), actions: take post_actions))
+    let mut about_langs: List[iface.Locale] = list.new()
+    list.push(mut about_langs, iface.Locale(code: "en", label: None))
+    list.push(mut about_langs, iface.Locale(code: "fr", label: None))
+    list.push(mut about_langs, iface.Locale(code: "de", label: None))
+    list.push(mut items, iface.ContentItem(name: "about", label: "About", icon: None, kind: File,
+        path: "about.json", format: Json, extension: "json", delimiters: None, filename: None,
+        filename_field: None, subfolders: false, exclude: list.new(), large: false,
+        operations: iface.Operations(create: true, rename: true, delete: true),
+        listing: iface.View(layout: None, folders_first: None, node: None, fields: list.new(),
+        primary: None, sort: list.new(), search: list.new(), default_search: None,
+        default_sort: None, default_order: None), fields: list.new(), list: false,
+        i18n: Some(iface.ContentI18n(scheme: Files, default: Some("en"), locales: take about_langs,
+        path: Some(Filename(iface.I18nFilename(position: Suffix, separator: None, default: Some(
+        Omit)))))), commit: rf_no_commit(), actions: list.new()))
     let mut exts: List[String] = list.new()
     list.push(mut exts, "png")
     let mut media: List[iface.MediaRoot] = list.new()
@@ -2184,6 +2199,125 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     Ok(string.new())
 }
 
+fn rf_about(tx: store.Tx, t: RdSimTables, take uid: iface.Uid, name: String,
+    tongue: Option[String]) -> Result[repo_kernel.EntryView, repo_kernel.Fault] {
+    repo_kernel.file_view(tx, t.k, 65536, RF_T + 50, take uid, rd_branch(), name, clone(tongue))
+}
+
+/// `entry.read`, `file` and `shell`.
+fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let _ = rf_setup(mut tx, t)?
+    rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
+    rf_file(mut tx, t, RF_T, "about.json", 30, "{\"title\":\"About\"}")?
+    rf_file(mut tx, t, RF_T, "about.fr.json", 31, "{\"title\":\"A propos\"}")?
+    let image: u64 = 65536
+    // An entry is the mirror's file and the caller's own draft of it.
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, repo_kernel.DraftRef(uid: rd_uid_of(0),
+        branch: rd_branch(), entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
+        "{\"title\":\"Typed\"}")))?
+    let mine = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
+        rf_entry("posts/hello.json"))?
+    let typed = match view mine.draft {
+        Some(d) => rd_joined(d.local) == rf_text("{\"title\":\"Typed\"}"),
+        None => false,
+    }
+    if mine.path != "posts/hello.json" || !rf_sha_is(clone(mine.sha), 21) || rd_joined(mine.text)
+        != rf_text("{\"title\":\"Hello\"}") || !typed {
+        return Ok("an entry is not read as its mirrored file with the text the caller typed")
+    }
+    let theirs = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+        rf_entry("posts/hello.json"))?
+    if let Some(_) = view theirs.draft {
+        return Ok("an entry was read with another user's draft")
+    }
+    // 4000 typed bytes beside a 19-byte file do not fit an image of 2000.
+    let mut long = string.new()
+    for _ in 0u64 .. 400 {
+        string.push(mut long, "0123456789")
+    }
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 20, repo_kernel.DraftRef(uid: rd_uid_of(1),
+        branch: rd_branch(), entry: rf_entry("posts/hello.fr.json"), path: None), 0, Whole(rf_text(
+        long)))?
+    match repo_kernel.entry_view(tx, t.k, 2000, RF_T + 50, rd_uid_of(1), rd_branch(), rf_entry(
+        "posts/hello.fr.json")) {
+        Error(Refused(TooLarge(_))) => {},
+        _ => return Ok("an entry whose draft does not fit the frame was not refused as too large"),
+    }
+    // User 1 becomes a member who may only upload new files and run `rebuild`.
+    let mut delegated: List[String] = list.new()
+    list.push(mut delegated, "rebuild")
+    rd_sto(store.put(mut tx, t.k.deps.access.collaborators, rd_email_of(1), iface.CollaboratorRow(
+        uid: Some(rd_uid_of(1)), name: None, invited_by: None, created_ms: 0, installation_id: 7,
+        owner_id: 9, role: iface.Role(entry: iface.EntryOps(create: false, update: false,
+        rename: false, delete: false), media: iface.MediaOps(write: true, replace: false,
+        rename: false, delete: false), actions: take delegated))))?
+    let member = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch())?
+    let manager = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch())?
+    let uploads_only = !member.permissions.manage && member.permissions.media.write &&
+        !member.permissions.media.replace && !member.permissions.entry.update && string.join(
+        member.permissions.runnable, " ") == "rebuild"
+    let everything = manager.permissions.manage && manager.permissions.media.replace &&
+        manager.permissions.entry.update && string.join(manager.permissions.runnable, " ")
+        == "deploy rebuild"
+    if !uploads_only || !everything {
+        return Ok("the shell does not report the capability set of the caller's own role")
+    }
+    // Reading is not a role's to withhold. A fixed file is read in the locale asked.
+    let about = rf_about(tx, t, rd_uid_of(1), "about", None)?
+    let french = rf_about(tx, t, rd_uid_of(1), "about", Some("fr"))?
+    if about.path != "about.json" || !rf_sha_is(clone(about.sha), 30) || french.path
+        != "about.fr.json" || !rf_sha_is(clone(french.sha), 31) || rd_joined(french.text)
+        != rf_text("{\"title\":\"A propos\"}") {
+        return Ok("a fixed file is not read as the file of the locale asked, unmarked by default")
+    }
+    let default_id = match view about.id {
+        File(name) => name == "about",
+        _ => false,
+    }
+    let locale_id = match view french.id {
+        Entry(name, path) => name == "about" && path == "about.fr.json",
+        _ => false,
+    }
+    if !default_id || !locale_id {
+        return Ok("a fixed file's view does not name the id its locale is drafted under")
+    }
+    // A translation of a fixed file is drafted as the entry at its own path, never as the file.
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 30, repo_kernel.DraftRef(uid: rd_uid_of(1),
+        branch: rd_branch(), entry: Entry("about", "about.fr.json"), path: None), 0, Whole(rf_text(
+        "{\"title\":\"Tape\"}")))?
+    let drafted = rf_about(tx, t, rd_uid_of(1), "about", Some("fr"))?
+    let plain = rf_about(tx, t, rd_uid_of(1), "about", None)?
+    let in_french = match view drafted.draft {
+        Some(d) => rd_joined(d.local) == rf_text("{\"title\":\"Tape\"}"),
+        None => false,
+    }
+    let in_default = match view plain.draft {
+        Some(_) => true,
+        None => false,
+    }
+    if !in_french || in_default {
+        return Ok("the draft of one locale of a fixed file is not that locale's alone")
+    }
+    let german = rf_about(tx, t, rd_uid_of(1), "about", Some("de"))?
+    let absent = match view german.sha {
+        Some(_) => false,
+        None => list.len(german.text) == 0,
+    }
+    if german.path != "about.de.json" || !absent {
+        return Ok("a locale with no file yet was read as another locale's file")
+    }
+    if let Ok(_) = rf_about(tx, t, rd_uid_of(1), "about", Some("xx")) {
+        return Ok("a fixed file was read in a locale it does not configure")
+    }
+    if let Ok(_) = rf_about(tx, t, rd_uid_of(1), "posts", None) {
+        return Ok("a collection was read as a fixed file")
+    }
+    if let Ok(_) = rf_about(tx, t, rf_stranger(), "about", None) {
+        return Ok("a user who was never admitted read a fixed file")
+    }
+    Ok(string.new())
+}
+
 /// The paths of a collection page, in order, joined by spaces.
 fn rf_paths(page: repo_kernel.CollectionPage) -> String {
     let mut out = string.new()
@@ -2326,6 +2460,8 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
             rf_feed(mut tx, e.t)
         } else if e.part == 3 {
             rf_listings(mut tx, e.t)
+        } else if e.part == 4 {
+            rf_reads(mut tx, e.t)
         } else {
             rf_views(mut tx, e.t)
         }
@@ -2393,4 +2529,13 @@ fn siblings_and_overview_are_the_callers(c: Clock, r: Random) -> Result[(), Stri
 @test
 fn listings_keep_to_what_was_asked(c: Clock, r: Random) -> Result[(), String] waits {
     rf_case(c, r, 3, "listings_keep_to_what_was_asked")
+}
+
+/// Bug: a fixed file read in its default locale whatever locale was asked, or in a locale it
+/// does not configure, or with the draft of another of its locales; an entry read with another user's draft, or answered past the frame
+/// because the bound left the draft out; a shell that reports a manager's permissions to a
+/// member, or a member's role that stops them reading.
+@test
+fn editor_reads_keep_to_locale_role_and_frame(c: Clock, r: Random) -> Result[(), String] waits {
+    rf_case(c, r, 4, "editor_reads_keep_to_locale_role_and_frame")
 }

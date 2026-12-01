@@ -1,7 +1,9 @@
-// The typed `Config` policy (docs/DESIGN.md §3.7 "Access by a collaborator", D9): which
-// repository paths a request may touch. Every decision is made for one branch's `Config`, one
-// content item or media root, and the path or paths of the request, so an answer for one path
-// says nothing about another. Pure: no table is read here; `access.hirsel` reads the caller.
+// The Repo's policy (docs/DESIGN.md §3.7 "Roles" and "Access by a collaborator", D9): what a
+// caller can do, and which repository paths a request may touch. A decision first asks the
+// caller's capability set for the operation the request needs, then the branch's typed `Config`
+// for one content item or media root and the path or paths of the request, so an answer for
+// one path says nothing about another. Pure: no table is read here; `access.hirsel` reads the
+// caller.
 //
 // iface.Refusal text is upstream's for the same case, word for word.
 /// What a view or call wants to do. A `String` after the verb is the name of the content item or
@@ -11,10 +13,11 @@
 /// cache, read collaborators. `Listing(name, folder)` lists a collection folder; an empty folder
 /// is the collection's root. `EntryMove(name, from, to)` is a rename or a move.
 /// `Folder(name, parent, folder)` and `MediaFolder(name, parent, folder)` create a folder.
+/// `Run(name)` runs or cancels the configured action `name`.
 pub type Ask: codec + send = Open | Manage | Listing(String, String) | Entry(EntryVerb, String,
     String) | EntryMove(String, String, String) | Folder(String, String, String) | Media(
     iface.MediaVerb, String, String) | MediaMove(String, String, String) | MediaFolder(String,
-    String, String)
+    String, String) | Run(String)
 
 pub type EntryVerb: codec + send = Look | Create | Update | Delete | History
 
@@ -27,6 +30,125 @@ pub type Allowed: codec + send {
 
 fn invalid(text: String) -> iface.Refusal {
     Invalid(string.from(text))
+}
+
+// ---- The capability set (§3.7 "Roles") -------------------------------------------------------
+/// What a caller can do in a Repo before `.pages.yml` narrows it to an item and a path. A
+/// manager (a GitHub user with push access) can do everything; a member can do what the role
+/// of their membership allows, and never manages.
+pub type Can: codec + send = Manager | Member(iface.Role)
+
+/// One thing a capability set holds or lacks. `Manage` is saving `.pages.yml`, the cache and
+/// the collaborators; `Run(name)` is running the configured action `name`.
+pub type Operation: codec + send = Manage | EntryCreate | EntryUpdate | EntryRename | EntryDelete
+    | MediaWrite | MediaReplace | MediaRename | MediaDelete | Run(String)
+
+/// Whether the set holds `op`. Every decision of `decide` and every permission a view reports
+/// is this function's answer.
+pub fn allows(can: Can, op: Operation) -> bool {
+    match can {
+        Manager => true,
+        Member(role) => match op {
+            Manage => false,
+            EntryCreate => role.entry.create,
+            EntryUpdate => role.entry.update,
+            EntryRename => role.entry.rename,
+            EntryDelete => role.entry.delete,
+            MediaWrite => role.media.write,
+            MediaReplace => role.media.replace,
+            MediaRename => role.media.rename,
+            MediaDelete => role.media.delete,
+            Run(name) => {
+                for held in role.actions {
+                    if held == name {
+                        return true
+                    }
+                }
+                false
+            },
+        },
+    }
+}
+
+/// The operation a request needs, or `None` for a read, which every admitted caller has.
+/// A new folder is a create in its collection and a write in its media root.
+pub fn needs(ask: Ask) -> Option[Operation] {
+    match ask {
+        Manage => Some(Manage),
+        Entry(Create, _, _) => Some(EntryCreate),
+        Entry(Update, _, _) => Some(EntryUpdate),
+        Entry(Delete, _, _) => Some(EntryDelete),
+        EntryMove(_, _, _) => Some(EntryRename),
+        Folder(_, _, _) => Some(EntryCreate),
+        Media(Write, _, _) => Some(MediaWrite),
+        Media(Replace, _, _) => Some(MediaReplace),
+        Media(Delete, _, _) => Some(MediaDelete),
+        MediaMove(_, _, _) => Some(MediaRename),
+        MediaFolder(_, _, _) => Some(MediaWrite),
+        Run(name) => Some(Run(string.from(name))),
+        _ => None,
+    }
+}
+
+/// Upstream's text for what only a manager may do.
+const MANAGER_ONLY: String = "Only GitHub users with repository write access can manage this repository"
+
+/// Upstream's text for an operation the access policy withholds.
+const ROLE_DENIED: String = "Access denied"
+
+fn actions_named(mut out: List[String], defined: List[iface.Action]) {
+    for a in defined {
+        let mut known = false
+        for name in out {
+            if name == a.name {
+                known = true
+            }
+        }
+        if !known {
+            list.push(mut out, string.from(a.name))
+        }
+    }
+}
+
+/// The name of every action the config defines, at the root, on a content item or on a media
+/// root, each once, in that order.
+pub fn configured_actions(config: iface.Config) -> List[String] {
+    let mut out: List[String] = list.new()
+    actions_named(mut out, config.actions)
+    for item in config.content {
+        actions_named(mut out, item.actions)
+    }
+    for root in config.media {
+        actions_named(mut out, root.actions)
+    }
+    take out
+}
+
+/// `shell.permissions`: the capability set as the SPA reads it. `push` is the caller's own
+/// GitHub push access, which is what makes a manager. `runnable` is the configured actions the
+/// set holds, in the config's order.
+pub type Permissions: codec + send {
+    manage: bool,
+    push: bool,
+    entry: iface.EntryOps,
+    media: iface.MediaOps,
+    runnable: List[String]
+}
+
+pub fn permissions(config: Option[iface.Config], can: Can) -> Permissions {
+    let mut runnable: List[String] = list.new()
+    if let Some(cfg) = view config {
+        for name in configured_actions(cfg) {
+            if allows(can, Run(string.from(name))) {
+                list.push(mut runnable, string.from(name))
+            }
+        }
+    }
+    Permissions(manage: allows(can, Manage), push: allows(can, Manage), entry: iface.EntryOps(
+        create: allows(can, EntryCreate), update: allows(can, EntryUpdate), rename: allows(can,
+        EntryRename), delete: allows(can, EntryDelete)), media: iface.MediaOps(write: allows(can,
+        MediaWrite), replace: allows(can, MediaReplace), rename: allows(can, MediaRename),
+        delete: allows(can, MediaDelete)), runnable: take runnable)
 }
 
 fn named(before: String, name: String, after: String) -> String {
@@ -407,6 +529,46 @@ fn entry_path(item: iface.ContentItem, path: String) -> Result[(String, Option[S
     Ok((take physical, take locale))
 }
 
+/// The repository path of the single-file item `name` in `locale`, `None` being the item's
+/// default locale: upstream's fixed-file read. Only an item whose locales are separate files has
+/// a path per locale; any other has its one path. The path is not yet checked: a locale the item
+/// does not configure gives a path `decide` refuses.
+pub fn fixed_file_path(config: iface.Config, name: String, locale: Option[String]) -> Result[String,
+    iface.Refusal] {
+    let Some(at) = find_content(config, name) else {
+        return Error(NotFound(named("File ", name, " was not found")))
+    }
+    let item = view config.content[at]
+    let File = item.kind else {
+        return Error(NotFound(named("File ", name, " was not found")))
+    }
+    let root = canon_path(item.path)?
+    if let Some(i18n) = view item.i18n {
+        if let Files = i18n.scheme {
+            if let Some(rule) = view i18n.path {
+                let code = match view locale {
+                    Some(given) => string.from(given),
+                    None => default_locale(i18n),
+                }
+                return localized(item, i18n, rule, root, root, code)
+            }
+        }
+    }
+    Ok(take root)
+}
+
+/// Whether `path` is a translation of the single file `item`: the encoding of its path in one of
+/// its locales, when its locales are separate files.
+pub fn fixed_file_has(item: iface.ContentItem, path: String) -> bool {
+    let Some(_) = view item.i18n else {
+        return false
+    }
+    match entry_path(item, path) {
+        Ok((take physical, _)) => physical == path,
+        Error(_) => false,
+    }
+}
+
 /// A folder of a collection: the root or, when subfolders are allowed, anything below it.
 fn collection_folder(item: iface.ContentItem, folder: String) -> Result[String, iface.Refusal] {
     let root = canon_path(item.path)?
@@ -588,20 +750,23 @@ fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) ->
 }
 
 // ---- The decision ----------------------------------------------------------------------------
-/// Whether a caller admitted with `source` may do `ask` under the branch's typed `Config`
-/// (`None` when the branch has no valid `.pages.yml`). Every path of the request is checked on
-/// its own: the item or root must own it by whole segments, with the configured extension,
-/// locale rule and operations.
-pub fn decide(config: Option[iface.Config], source: iface.Source, ask: Ask) -> Result[Allowed, iface.Refusal] {
+/// Whether a caller with the capability set `can` may do `ask` under the branch's typed
+/// `Config` (`None` when the branch has no valid `.pages.yml`). The set must hold the operation
+/// the request needs. Then every path of the request is checked on its own: the item or root
+/// must own it by whole segments, with the configured extension, locale rule and operations.
+pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowed, iface.Refusal] {
+    if let Some(op) = needs(ask) {
+        if !allows(can, op) {
+            return Error(PermissionDenied(string.from(match op {
+                Manage => MANAGER_ONLY,
+                Run(_) => MANAGER_ONLY,
+                _ => ROLE_DENIED,
+            })))
+        }
+    }
     match ask {
         Open => return Ok(Allowed(path: string.new(), dest: None)),
-        Manage => {
-            let User = source else {
-                return Error(PermissionDenied(string.from(
-                    "Only GitHub users with repository write access can manage this repository")))
-            }
-            return Ok(Allowed(path: string.new(), dest: None))
-        },
+        Manage => return Ok(Allowed(path: string.new(), dest: None)),
         _ => {},
     }
     let Some(cfg) = view config else {
@@ -621,6 +786,14 @@ pub fn decide(config: Option[iface.Config], source: iface.Source, ask: Ask) -> R
         MediaMove(name, from, to) => decide_media_move(cfg.media[media_of(cfg, name)?], from, to),
         MediaFolder(name, parent, folder) => decide_media_folder(cfg.media[media_of(cfg, name)?],
             parent, folder),
+        Run(name) => {
+            for defined in configured_actions(cfg) {
+                if defined == name {
+                    return Ok(Allowed(path: string.new(), dest: None))
+                }
+            }
+            Error(NotFound(named("Action ", name, " was not found")))
+        },
         _ => Ok(Allowed(path: string.new(), dest: None)),
     }
 }
