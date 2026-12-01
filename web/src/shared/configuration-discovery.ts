@@ -1,44 +1,4 @@
-import { isRecord, toJsonObject } from '#/shared/json'
-import type { AccessDiscoveryDecision } from '#/server/access/policy'
-
-function filterNamedValues(
-  value: unknown,
-  type: 'collection' | 'media' | 'action',
-  visible: ReadonlySet<string>,
-): unknown {
-  if (!Array.isArray(value)) return value
-  return value.flatMap((candidate): unknown[] => {
-    if (!isRecord(candidate)) return []
-    if (candidate.type === 'group') {
-      const items = filterNamedValues(candidate.items, type, visible)
-      return Array.isArray(items) && items.length
-        ? [{ ...candidate, items }]
-        : []
-    }
-    const sanitized =
-      type === 'collection' || type === 'media'
-        ? {
-            ...candidate,
-            ...(candidate.actions === undefined
-              ? {}
-              : {
-                  actions: filterNamedValues(
-                    candidate.actions,
-                    'action',
-                    visible,
-                  ),
-                }),
-          }
-        : candidate
-    const name =
-      typeof candidate.name === 'string'
-        ? candidate.name
-        : type === 'media'
-          ? 'default'
-          : null
-    return name !== null && visible.has(`${type}:${name}`) ? [sanitized] : []
-  })
-}
+import { isRecord } from '#/shared/json'
 
 function configuredActionNames(value: unknown): string[] {
   if (!Array.isArray(value)) return []
@@ -72,40 +32,4 @@ export function getConfigurationActionNames(
       ...configuredActionNames(configuration.media),
     ]),
   ]
-}
-
-export function filterConfigurationForDiscovery(
-  configuration: Record<string, unknown>,
-  discovery: AccessDiscoveryDecision,
-) {
-  if (discovery.visibility === 'all') return toJsonObject(configuration)
-  const visible = new Set(
-    discovery.visibility === 'filtered'
-      ? discovery.resources.map(
-          (resource) => `${resource.type}:${resource.name}`,
-        )
-      : [],
-  )
-  const navigation = isRecord(configuration.navigation)
-    ? {
-        ...configuration.navigation,
-        content: filterNamedValues(
-          configuration.navigation.content,
-          'collection',
-          visible,
-        ),
-        media: filterNamedValues(
-          configuration.navigation.media,
-          'media',
-          visible,
-        ),
-      }
-    : configuration.navigation
-  return toJsonObject({
-    ...configuration,
-    content: filterNamedValues(configuration.content, 'collection', visible),
-    media: filterNamedValues(configuration.media, 'media', visible),
-    actions: filterNamedValues(configuration.actions, 'action', visible),
-    ...(navigation === undefined ? {} : { navigation }),
-  })
 }

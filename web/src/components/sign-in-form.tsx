@@ -3,8 +3,7 @@ import {
   Trans as UiTrans,
 } from '@lingui/react/macro'
 import { Spinner } from '#/components/ui/spinner'
-import { lazy, Suspense, useId, useState } from 'react'
-import deployment from '#pagescms/deployment/client'
+import { useId, useState } from 'react'
 
 import { GitHubIcon } from '#/components/github-icon'
 import { notifyError } from '#/lib/notifications'
@@ -12,13 +11,9 @@ import { OtpVerificationForm } from '#/components/otp-verification-form'
 import { Button } from '#/components/ui/button'
 import { Field, FieldError } from '#/components/ui/field'
 import { Input } from '#/components/ui/input'
-import { emailOtp, signIn } from '#/client/api/auth'
+import { emailOtp, signIn } from '#/place'
 
 import type { AuthenticationState } from '#/lib/authentication'
-
-const SignInLegal = deployment.ui.signInLegal
-  ? lazy(deployment.ui.signInLegal)
-  : null
 
 type SignInStep = 'email' | 'otp'
 type SocialProvider = 'github' | 'google'
@@ -142,12 +137,6 @@ export function SignInForm({
     }
   }
 
-  const legalCopy = SignInLegal ? (
-    <Suspense fallback={null}>
-      <SignInLegal />
-    </Suspense>
-  ) : null
-
   if (step === 'otp') {
     return (
       <div className="space-y-6">
@@ -173,7 +162,6 @@ export function SignInForm({
           }}
           validationError={validationError}
         />
-        {legalCopy}
       </div>
     )
   }
@@ -278,8 +266,6 @@ export function SignInForm({
           </UiTrans>
         </p>
       ) : null}
-
-      {legalCopy}
     </div>
   )
 }

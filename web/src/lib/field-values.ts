@@ -2,7 +2,6 @@ import { isRecord } from '#/shared/json'
 import type { JsonObject, JsonValue } from '#/shared/json'
 import { selectOptions } from './select-options'
 import { defaultDateValue, transformDateValue } from './date-field'
-import { customFieldDefinition } from '#/fields/registry'
 import { multipleFieldLimits, normalizeFieldValue } from './field-value-shapes'
 
 type Field = Record<string, unknown> & { name?: unknown; type?: unknown }
@@ -52,14 +51,6 @@ function isValidCalendarDate(value: string) {
 }
 
 function validateScalar(field: Field, value: JsonValue, path: string) {
-  const custom = customFieldDefinition(String(field.type ?? field.component))
-  if (custom) {
-    if (!custom.schema) return
-    const result = custom.schema(field as JsonObject).safeParse(value)
-    return result.success
-      ? undefined
-      : `${path}: ${result.error?.issues[0]?.message ?? 'Invalid value'}`
-  }
   if (
     ![
       'string',
@@ -211,8 +202,7 @@ function fieldIssues(
     (raw === undefined || raw === null || raw === '')
   )
     return []
-  const custom = customFieldDefinition(String(field.type ?? field.component))
-  const value = field.list || custom ? raw : normalizeFieldValue(field, raw)
+  const value = field.list ? raw : normalizeFieldValue(field, raw)
   const issue = (message: string): FieldIssue[] => [{ path, message }]
   if (isEmpty(value) && field.required === true)
     return issue(`${path} is required`)
@@ -245,7 +235,7 @@ function fieldIssues(
     })
     return errors
   }
-  if (!custom && validatesAsMultiple(field)) {
+  if (validatesAsMultiple(field)) {
     if (!Array.isArray(value))
       return issue(
         `${path} must be a list of ${field.type === 'image' || field.type === 'file' ? 'file paths' : 'valid values'}`,
@@ -271,10 +261,6 @@ function fieldIssues(
       }
     })
     return errors
-  }
-  if (custom) {
-    const error = validateScalar(field, value, path)
-    return error ? issue(error) : []
   }
   if (field.type === 'object' || field.type === 'block') {
     if (!isRecord(value)) return issue(`${path} must be an object`)
@@ -358,8 +344,6 @@ function normalizedDefault(field: Field, value: JsonValue): JsonValue {
     return value.map((item) =>
       normalizedDefault({ ...field, list: false }, item),
     )
-  if (customFieldDefinition(String(field.type ?? field.component)))
-    return structuredClone(value)
   if (field.type === 'date')
     return transformDateValue(value, field, 'read') as JsonValue
   if (!isRecord(value)) return structuredClone(value)
@@ -400,23 +384,11 @@ export function initializeStructuredContent(fields: unknown[]) {
     if (value !== undefined)
       value = normalizedDefault(candidate, value as JsonValue)
     if (value === undefined) {
-      const custom = customFieldDefinition(
-        String(candidate.type ?? candidate.component),
-      )
-      const customDefault = custom?.defaultValue
       if (candidate.list) {
         value =
           isRecord(candidate.list) && candidate.list.default !== undefined
             ? candidate.list.default
             : []
-      } else if (customDefault !== undefined) {
-        value =
-          typeof customDefault === 'function'
-            ? customDefault(candidate as JsonObject)
-            : structuredClone(customDefault)
-      } else if (custom) {
-        // An override owns its scalar defaults, including choosing none.
-        value = undefined
       } else if (validatesAsMultiple(candidate)) {
         value = []
       } else if (candidate.type === 'boolean') value = false

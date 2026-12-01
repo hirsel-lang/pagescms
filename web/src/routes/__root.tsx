@@ -3,19 +3,18 @@ import { LocalizedRouteHead } from '#/i18n/localized-route-head'
 import { useLingui } from '@lingui/react'
 
 import type { I18n } from '@lingui/core'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import { activateLocale } from '#/i18n/catalogs'
 import { Suspense } from 'react'
 import { deferredComponent } from '#/lib/deferred-component'
 import {
   HeadContent,
   Link,
+  Outlet,
   createRootRouteWithContext,
 } from '@tanstack/react-router'
-import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
-import { TanStackDevtools } from '@tanstack/react-devtools'
-
-import TanStackQueryDevtools from '../integrations/tanstack-query/devtools'
+import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
+import { DirectoryProvider, type PagesPlace } from '#/place'
+import type { AuthenticationState } from '#/lib/authentication'
 import { Button } from '#/components/ui/button'
 import { StartupError } from '#/components/startup-error'
 import {
@@ -28,11 +27,12 @@ import {
 
 import '../styles.css'
 
-import type { QueryClient } from '@tanstack/react-query'
-
 export interface MyRouterContext {
-  queryClient: QueryClient
   i18n: I18n
+  /** `GET /api/session`, read once per tab (`refreshSession` re-reads it). */
+  session: () => Promise<AuthenticationState>
+  /** The tab's Directory; only opened for a signed-in session. */
+  directory: () => Promise<PagesPlace>
 }
 
 const Toaster = deferredComponent(async () => {
@@ -58,17 +58,33 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
   staleTime: Infinity,
   preloadStaleTime: Infinity,
   loader: async ({ context }) => {
-    const { locale } = await context.queryClient.ensureQueryData(
-      authenticationQueryOptions(),
-    )
-    document.documentElement.lang = locale ?? 'en'
-    await activateLocale(context.i18n, locale ?? 'en')
+    const session = await context.session()
+    const locale = session.locale ?? 'en'
+    document.documentElement.lang = locale
+    const [directory] = await Promise.all([
+      session.user ? context.directory() : undefined,
+      activateLocale(context.i18n, locale),
+    ])
+    return { directory }
   },
   head: () => ({ meta: [{ title: 'Pages CMS' }] }),
   errorComponent: StartupError,
   notFoundComponent: NotFound,
   shellComponent: RootDocument,
+  component: RootComponent,
 })
+
+/** Signed in, the app sits under the Directory; signed out, there is none to provide. */
+function RootComponent() {
+  const { directory } = Route.useLoaderData()
+  return directory ? (
+    <DirectoryProvider place={directory}>
+      <Outlet />
+    </DirectoryProvider>
+  ) : (
+    <Outlet />
+  )
+}
 
 function RootDocument({ children }: { children: React.ReactNode }) {
   const { i18n } = useLingui()
@@ -89,19 +105,7 @@ function RootDocument({ children }: { children: React.ReactNode }) {
       </Suspense>
       {import.meta.env.DEV &&
       import.meta.env.VITE_DISABLE_TANSTACK_DEVTOOLS !== 'true' ? (
-        <TanStackDevtools
-          config={{
-            position: 'bottom-right',
-            triggerMode: 'fixed',
-          }}
-          plugins={[
-            {
-              name: 'TanStack Router',
-              render: <TanStackRouterDevtoolsPanel />,
-            },
-            TanStackQueryDevtools,
-          ]}
-        />
+        <TanStackRouterDevtools position="bottom-right" />
       ) : null}
     </>
   )

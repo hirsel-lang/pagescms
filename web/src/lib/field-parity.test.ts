@@ -1,7 +1,5 @@
 import { validateStructuredContent } from '../../tests/field-validation'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { z } from 'zod'
-import * as registry from '#/fields/registry'
+import { describe, expect, it } from 'vitest'
 import { selectOptions } from './select-options'
 import { defaultDateValue } from './date-field'
 import { initializeStructuredContent } from './field-values'
@@ -9,21 +7,8 @@ import {
   projectContentFields,
   transformContentFields,
 } from './content-field-values'
-import { ConfigurationSchema } from '#/shared/configuration-schema'
-
-afterEach(() => vi.restoreAllMocks())
 
 describe('field parity', () => {
-  it('preserves registered component field values', () => {
-    vi.spyOn(registry, 'customFieldDefinition').mockImplementation((type) =>
-      type === 'widget' ? {} : undefined,
-    )
-    expect(
-      validateStructuredContent([{ name: 'widget', component: 'widget' }], {
-        widget: { value: 'custom' },
-      }),
-    ).toEqual([])
-  })
   it('normalizes named, value, and primitive select options and rejects non-options', () => {
     const field = {
       name: 'status',
@@ -160,40 +145,5 @@ describe('field parity', () => {
       tags: ['new'],
     })
     expect(submitted).toEqual({ seo: { title: 'New' }, tags: ['new'] })
-  })
-
-  it('supports custom schemas, defaults, transforms, and configuration types', () => {
-    vi.spyOn(registry, 'customFieldDefinition').mockImplementation((type) =>
-      type === 'custom-test'
-        ? {
-            defaultValue: () => 'DEFAULT',
-            schema: () =>
-              z
-                .string()
-                .min(3, 'Three characters required')
-                .transform((value) => value.toLowerCase()),
-            read: (value) => String(value).toUpperCase(),
-            write: (value) => `stored:${String(value)}`,
-          }
-        : undefined,
-    )
-    const field = { name: 'custom', type: 'custom-test' }
-    expect(initializeStructuredContent([field])).toEqual({ custom: 'DEFAULT' })
-    expect(validateStructuredContent([field], { custom: 'x' })).toEqual([
-      'custom: Three characters required',
-    ])
-    expect(
-      transformContentFields([field], { custom: 'saved' }, 'read'),
-    ).toEqual({ custom: 'SAVED' })
-    expect(
-      transformContentFields([field], { custom: 'SAVED' }, 'write'),
-    ).toEqual({ custom: 'stored:saved' })
-    expect(
-      ConfigurationSchema.safeParse({
-        content: [
-          { name: 'test', type: 'file', path: 'test.json', fields: [field] },
-        ],
-      }).success,
-    ).toBe(true)
   })
 })

@@ -8,7 +8,7 @@ import type { ZodIssue, ZodType } from 'zod'
 import {
   configurationLocalizationIssue,
   configurationShapeSchema,
-  DeploymentConfigurationSchema,
+  ConfigurationSchema,
 } from '#/shared/configuration-schema'
 
 export type ConfigurationSourceDiagnostic = Readonly<{
@@ -77,7 +77,7 @@ function readConfigurationSource(source: string) {
 
 export function validateConfigurationSource(
   source: string,
-  schema: ZodType = DeploymentConfigurationSchema,
+  schema: ZodType = ConfigurationSchema,
 ): ParsedConfigurationSource {
   const { document, parsed } = readConfigurationSource(source)
   if (

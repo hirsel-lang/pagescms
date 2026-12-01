@@ -1,7 +1,5 @@
-import { customFieldDefinition } from '#/fields/registry'
 import { transformDateValue } from './date-field'
 import type { JsonObject, JsonValue } from '#/shared/json'
-import { freezeJson, toJsonValue } from '#/shared/json'
 import { initializeStructuredContent } from './field-values'
 import { normalizeFieldValue } from './field-value-shapes'
 
@@ -26,8 +24,6 @@ export function transformContentFields(
   direction: 'read' | 'write',
   settings: {
     initializeMissing?: boolean
-    configuration?: JsonObject
-    customOnly?: boolean
   } = {},
 ): JsonObject | JsonValue[] {
   if (Array.isArray(content))
@@ -55,53 +51,23 @@ export function transformContentFields(
       continue
     }
     const scalar = (value: JsonValue | undefined): JsonValue | undefined => {
-      const definition = customFieldDefinition(
-        String(field.type ?? field.component),
-      )
-      if (
-        !definition &&
-        object(value) &&
-        (field.type === 'object' || field.type === 'block')
-      )
+      if (object(value) && (field.type === 'object' || field.type === 'block'))
         return transformContentFields(
           childFields(field, value),
           value,
           direction,
           settings,
         )
-      if (!definition && settings.customOnly) return value
-      if (!definition && field.type === 'date')
+      if (field.type === 'date')
         return transformDateValue(value, field, direction) as
           JsonValue | undefined
       // Keep saved labels available until a reference resolves; writes stay scalar.
       if (
-        !definition &&
-        (direction === 'write' ||
-          !['reference', 'select'].includes(String(field.type)))
+        direction === 'write' ||
+        !['reference', 'select'].includes(String(field.type))
       )
         value = normalizeFieldValue(field, value)
-      if (
-        direction === 'write' &&
-        definition?.schema &&
-        value !== undefined &&
-        value !== null &&
-        value !== ''
-      ) {
-        const parsed = definition.schema(field).safeParse(value)
-        if (!parsed.success)
-          throw new Error(
-            `${String(field.name)}: ${parsed.error?.issues[0]?.message ?? 'Invalid value'}`,
-          )
-        value = parsed.data === undefined ? undefined : toJsonValue(parsed.data)
-      }
-      const hook = definition?.[direction]
-      return hook
-        ? hook(
-            value,
-            field,
-            settings.configuration && freezeJson(settings.configuration),
-          )
-        : value
+      return value
     }
     const value = result[field.name]
     const next =
@@ -132,11 +98,7 @@ export function projectContentFields(
     )
       continue
     const scalar = (value: JsonValue): JsonValue => {
-      if (
-        customFieldDefinition(String(field.type ?? field.component)) ||
-        !object(value) ||
-        !['object', 'block'].includes(String(field.type))
-      )
+      if (!object(value) || !['object', 'block'].includes(String(field.type)))
         return value
       const projected = projectContentFields(
         childFields(field, value),

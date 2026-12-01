@@ -1,12 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
-import {
-  filterConfigurationForDiscovery,
-  getConfigurationActionNames,
-} from '#/shared/configuration-discovery'
+import { getConfigurationActionNames } from '#/shared/configuration-discovery'
 
-describe('filterConfigurationForDiscovery', () => {
-  it('removes undiscoverable schemas and actions from the client projection', () => {
+describe('getConfigurationActionNames', () => {
+  it('collects top-level, collection and media actions once each', () => {
     const configuration = {
       content: [
         {
@@ -43,60 +40,9 @@ describe('filterConfigurationForDiscovery', () => {
       },
     }
 
-    expect(
-      filterConfigurationForDiscovery(configuration, {
-        visibility: 'filtered',
-        resources: [
-          { type: 'collection', name: 'posts' },
-          { type: 'media', name: 'default' },
-          { type: 'action', name: 'publish' },
-        ],
-      }),
-    ).toEqual({
-      content: [
-        {
-          type: 'collection',
-          name: 'posts',
-          actions: [
-            { name: 'publish', label: 'Publish', workflow: 'publish.yml' },
-          ],
-        },
-      ],
-      media: [{ name: 'default' }],
-      actions: [{ name: 'publish', label: 'Publish', workflow: 'publish.yml' }],
-      navigation: {
-        content: [
-          {
-            type: 'group',
-            name: 'writing',
-            items: [{ type: 'collection', name: 'posts' }],
-          },
-        ],
-        media: [{ type: 'media', name: 'default' }],
-      },
-    })
-
     expect(getConfigurationActionNames(configuration)).toEqual([
       'publish',
       'preview',
     ])
   })
-})
-
-it('preserves Overview action placement in a filtered client projection', () => {
-  const action = {
-    name: 'deploy',
-    label: 'Deploy',
-    workflow: 'deploy.yml',
-    scope: 'overview',
-  }
-  expect(
-    filterConfigurationForDiscovery(
-      { actions: [action] },
-      {
-        visibility: 'filtered',
-        resources: [{ type: 'action', name: 'deploy' }],
-      },
-    ).actions,
-  ).toEqual([action])
 })

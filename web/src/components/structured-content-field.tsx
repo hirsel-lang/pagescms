@@ -1431,7 +1431,7 @@ function MediaFieldControl({
   }, [])
   const settings = isContentField(field.options) ? field.options : {}
   const media = resolveFieldMedia(field, context.media ?? [])
-  const canViewGitHub = useMediaGitHubLink(context, media)
+  const canViewGitHub = useMediaGitHubLink(media)
   const multiple =
     settings.multiple === true || isContentField(settings.multiple)
   const max = multiple

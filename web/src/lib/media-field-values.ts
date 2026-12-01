@@ -1,5 +1,4 @@
 import { extensionCategories, getFileExtension } from './file-types'
-import { customFieldDefinition } from '#/fields/registry'
 
 import type { JsonObject, JsonValue } from '#/shared/json'
 import type { FieldIssue } from './field-values'
@@ -168,7 +167,6 @@ function transformScalar(
   media: FieldMediaSchema[],
   direction: Direction,
 ): JsonValue | undefined {
-  if (customFieldDefinition(String(field.type ?? field.component))) return value
   if (field.type === 'image' || field.type === 'file') {
     return transformMediaValue(value, field, media, direction)
   }
@@ -289,8 +287,6 @@ function validateObject(
   const errors: FieldIssue[] = []
   for (const candidate of fields) {
     if (!isObject(candidate) || typeof candidate.name !== 'string') continue
-    if (customFieldDefinition(String(candidate.type ?? candidate.component)))
-      continue
     const path = parent ? `${parent}.${candidate.name}` : candidate.name
     const raw = content[candidate.name]
     if (candidate.localized === true) {

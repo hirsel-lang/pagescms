@@ -1,23 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { isLocale, preferredLocale } from './locale'
-import { parseLanguageUpdate } from '#/shared/requests/ui-language'
 
 describe('UI language negotiation', () => {
-  it('accepts only enabled languages and requires an account for persistence', () => {
+  it('accepts only enabled languages', () => {
     expect(isLocale('fr')).toBe(true)
     expect(isLocale('fr-FR')).toBe(false)
-    expect(parseLanguageUpdate({ accountId: 'one', language: 'fr' })).toEqual({
-      accountId: 'one',
-      language: 'fr',
-    })
-    for (const value of [
-      null,
-      [],
-      {},
-      { accountId: '', language: 'fr' },
-      { accountId: 'one', language: 'nl' },
-    ])
-      expect(() => parseLanguageUpdate(value)).toThrow()
   })
 })
 

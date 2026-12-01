@@ -14,9 +14,6 @@ import { z } from 'zod'
 import type { ZodType } from 'zod'
 
 import { normalizeGitPath } from '#/shared/git-path'
-import { customFieldDefinition } from '#/fields/registry'
-import clientDeployment from '#pagescms/deployment/client'
-import type { ConfigurationSchemaContribution } from '#/plugins/client'
 
 const fieldTypes = new Set([
   'boolean',
@@ -487,10 +484,7 @@ const generateFieldObjectSchema = (
           })
           .min(1, { message: "'type' cannot be empty." })
           .refine(
-            (val) =>
-              fieldTypes.has(val) ||
-              ['object', 'block'].includes(val) ||
-              Boolean(customFieldDefinition(val)),
+            (val) => fieldTypes.has(val) || ['object', 'block'].includes(val),
             {
               message: "'type' must be a valid field type.",
               path: ['type'],
@@ -970,70 +964,8 @@ const ContentObjectSchema: z.ZodType = z.lazy(() =>
   z.union([ContentLeafSchema, ContentGroupSchema]),
 )
 
-// Plugins can add, replace, or remove media properties. Core identity and path properties remain fixed.
-// Contributions are composed once per deployment and shared by browser and server.
-export function createMediaConfigurationShape(
-  contributions: readonly {
-    id: string
-    configurationSchema?: ConfigurationSchemaContribution
-  }[] = [],
-) {
-  const shape: Record<string, z.ZodType> = { ...MediaConfigObject.shape }
-  const touched = new Set<string>()
-  for (const { id, configurationSchema } of contributions) {
-    if (!configurationSchema) continue
-    if (
-      !isRecord(configurationSchema) ||
-      Object.keys(configurationSchema).some((key) => key !== 'media') ||
-      (configurationSchema.media !== undefined &&
-        !isRecord(configurationSchema.media))
-    )
-      throw new Error(
-        `Invalid configuration schema contribution in plugin ${id}`,
-      )
-    for (const [name, change] of Object.entries(
-      configurationSchema.media ?? {},
-    )) {
-      if (
-        !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name) ||
-        !isRecord(change) ||
-        !['add', 'replace', 'remove'].includes(String(change.action))
-      )
-        throw new Error(`Invalid media property ${name} in plugin ${id}`)
-      if (['name', 'input', 'output'].includes(name))
-        throw new Error(
-          `Media property ${name} is required by core and cannot be modified`,
-        )
-      if (touched.has(name))
-        throw new Error(`Conflicting media property ${name}`)
-      touched.add(name)
-      const exists = Object.hasOwn(shape, name)
-      if (change.action === 'add' ? exists : !exists)
-        throw new Error(`Cannot ${change.action} media property ${name}`)
-      if (change.action === 'remove') {
-        delete shape[name]
-      } else {
-        if (typeof change.schema !== 'function')
-          throw new Error(`Invalid schema for media property ${name}`)
-        const value = change.schema(z)
-        if (!(value instanceof z.ZodType))
-          throw new Error(`Invalid schema for media property ${name}`)
-        shape[name] = value
-      }
-    }
-  }
-  return shape
-}
-
-export function createConfigurationSchema(
-  contributions: readonly {
-    id: string
-    configurationSchema?: ConfigurationSchemaContribution
-  }[] = [],
-  shape = createMediaConfigurationShape(contributions),
-) {
-  // Preserve the core compile-time shape; plugin changes are checked at runtime.
-  const mediaConfig = z.object(shape).strict() as typeof MediaConfigObject
+function createConfigurationSchema() {
+  const mediaConfig = MediaConfigObject
   // Named media configuration schema (for array entries)
   const NamedMediaConfig = mediaConfig.extend({
     name: z.string({
@@ -1246,11 +1178,5 @@ export function createConfigurationSchema(
 }
 
 const ConfigurationSchema = createConfigurationSchema()
-export const DeploymentMediaConfigurationShape = createMediaConfigurationShape(
-  clientDeployment.plugins,
-)
-export const DeploymentConfigurationSchema = createConfigurationSchema(
-  [],
-  DeploymentMediaConfigurationShape,
-)
+export const MediaConfigurationShape = MediaConfigObject.shape
 export { ConfigurationSchema }

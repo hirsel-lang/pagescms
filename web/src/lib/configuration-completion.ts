@@ -2,7 +2,7 @@ import { autocompletion } from '@codemirror/autocomplete'
 import type { Completion, CompletionContext } from '@codemirror/autocomplete'
 import type { z } from 'zod'
 
-import { DeploymentMediaConfigurationShape } from '#/shared/configuration-schema'
+import { MediaConfigurationShape } from '#/shared/configuration-schema'
 
 /** Complete properties directly inside a top-level media object or list item. */
 export function mediaCompletionAt(
@@ -57,5 +57,5 @@ export function createMediaCompletion(shape: Record<string, z.ZodType>) {
 }
 
 export const configurationCompletion = autocompletion({
-  override: [createMediaCompletion(DeploymentMediaConfigurationShape)],
+  override: [createMediaCompletion(MediaConfigurationShape)],
 })

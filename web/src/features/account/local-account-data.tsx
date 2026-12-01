@@ -2,8 +2,8 @@ import { watchAccountNotifications } from '#/features/pending-writes/account-ope
 import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { getDeletedLocalAccounts } from '#/client/api/local-account'
-import { readAuthenticationState } from '#/client/api/authentication'
-import { authClient } from '#/client/api/auth'
+import { refreshSession } from '#/place'
+import { authClient } from '#/place'
 import { queryKeys } from '#/client/queries/keys'
 import type { AuthenticationState } from '#/lib/authentication'
 import {
@@ -59,7 +59,7 @@ export function LocalAccountData() {
             deleted.add(active)
             await authClient.signOut()
           } else {
-            const confirmed = await readAuthenticationState()
+            const confirmed = await refreshSession()
             if (!isMounted() || current()?.user?.id !== active) return
             signedOut = !confirmed.user
             forgetDeletedAccount(active)

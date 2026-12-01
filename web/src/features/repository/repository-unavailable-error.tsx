@@ -8,7 +8,7 @@ import {
 } from '@lingui/react/macro'
 
 import { ApiNotFoundError } from '#/client/api'
-import { authClient } from '#/client/api/auth'
+import { authClient } from '#/place'
 import { authenticationQueryOptions } from '#/client/queries/session'
 import { Button } from '#/components/ui/button'
 import {

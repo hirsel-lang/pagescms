@@ -32,7 +32,7 @@ import {
   AccountAccessTable,
   accountAccessCellClassName,
 } from './account-access-table'
-import { authClient, signIn } from '#/client/api/auth'
+import { authClient, signIn } from '#/place'
 import { queryKeys } from '#/client/queries/keys'
 import { UserSettingsSkeleton } from './user-settings-skeleton'
 import { SharedProjects } from './shared-projects'

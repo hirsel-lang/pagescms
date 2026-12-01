@@ -5,7 +5,6 @@ import {
   repositoryIdentityKey,
 } from './repository-identity'
 import { contentDraftKey } from '#/features/drafts/draft-store'
-import { queryKeys } from '#/client/queries/keys'
 
 it('preserves the entry suffix, encoded branch, query and fragment during canonical redirects', () => {
   expect(
@@ -17,7 +16,7 @@ it('preserves the entry suffix, encoded branch, query and fragment during canoni
     '/github/NewOwner/NewRepo/feature%2Fa/collection/posts/entry/posts/a.md?draft=abc#body',
   )
 })
-it('uses the same draft and query identity after rename and a different identity after name reuse', () => {
+it('uses the same draft identity after rename and a different identity after name reuse', () => {
   const old = {
     owner: 'identity-old',
     repo: 'identity-demo',
@@ -35,7 +34,6 @@ it('uses the same draft and query identity after rename and a different identity
   expect(contentDraftKey('account', 'github.com', old)).toBe(
     contentDraftKey('account', 'github.com', current),
   )
-  expect(queryKeys.branch(old)).toEqual(queryKeys.branch(current))
   expect(contentDraftKey('other-account', 'github.com', current)).not.toBe(
     contentDraftKey('account', 'github.com', current),
   )

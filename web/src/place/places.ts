@@ -55,6 +55,25 @@ export function openDirectory(): Promise<PagesPlace> {
   return open('directory', '/hirsel', 'directory')
 }
 
+let directory: Promise<PagesPlace> | undefined
+
+/** The tab's one Directory connection, opened on first use; a failed open is not kept. */
+export function sharedDirectory(): Promise<PagesPlace> {
+  const opening = (directory ??= openDirectory())
+  opening.catch(() => {
+    if (directory === opening) directory = undefined
+  })
+  return opening
+}
+
+/** Closes the tab's Directory (after sign-out); the next `sharedDirectory` opens a new one. */
+export async function closeDirectory(): Promise<void> {
+  const opening = directory
+  directory = undefined
+  const place = await opening?.catch(() => undefined)
+  await place?.close()
+}
+
 /** Why a repository could not be opened: the Directory's refusal, or a call that had no result. */
 export class RepoOpenError extends Error {
   constructor(

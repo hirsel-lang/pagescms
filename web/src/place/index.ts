@@ -39,10 +39,12 @@ export {
 export * from './iface'
 export {
   acquireRepo,
+  closeDirectory,
   openDirectory,
   openRepo,
   RepoOpenError,
   REPO_LINGER_MS,
+  sharedDirectory,
   token,
   type PagesPlace,
 } from './places'
@@ -57,6 +59,7 @@ export {
   useRepoPlace,
   type RepoOpening,
 } from './providers'
+export { readSession, refreshSession } from './session'
 export type { DraftKey, Paging, RepoCalls, RepoViews } from './repo-api'
 export {
   some,
