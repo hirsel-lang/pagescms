@@ -4,7 +4,6 @@ import {
   preloadDestination,
   startComponentPreloading,
 } from '#/lib/component-preloading'
-import { preloadRepositoryPluginPage } from '#/features/admin/plugin-page'
 import { preloadEditorComponents } from '#/features/editor/editor-component-loaders'
 
 export default function ComponentPreloading() {
@@ -13,7 +12,6 @@ export default function ComponentPreloading() {
     () =>
       startComponentPreloading((url, intent) =>
         preloadDestination(router, url, intent, {
-          plugin: preloadRepositoryPluginPage,
           editor: preloadEditorComponents,
         }),
       ),

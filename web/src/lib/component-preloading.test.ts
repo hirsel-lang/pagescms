@@ -55,7 +55,6 @@ it('loads real router components and hosted contribution code without running lo
     history: createMemoryHistory(),
   })
   const extras = {
-    plugin: vi.fn(async (_key: string) => {}),
     editor: vi.fn(async () => {}),
   }
   await preloadDestination(
@@ -65,7 +64,6 @@ it('loads real router components and hosted contribution code without running lo
     extras,
   )
   expect(loadComponent).toHaveBeenCalledOnce()
-  expect(extras.plugin).toHaveBeenCalledExactlyOnceWith('storage')
   expect(extras.editor).not.toHaveBeenCalled()
   expect(beforeLoad).not.toHaveBeenCalled()
   expect(loader).not.toHaveBeenCalled()
@@ -84,7 +82,6 @@ it('warms nested editor implementations only for an editor destination with inte
     history: createMemoryHistory(),
   })
   const extras = {
-    plugin: vi.fn(async (_key: string) => {}),
     editor: vi.fn(async () => {}),
   }
   const url = new URL(

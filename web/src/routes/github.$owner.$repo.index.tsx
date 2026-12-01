@@ -4,11 +4,9 @@ import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
-import deployment from '#pagescms/deployment/client'
-import { repositoryPageKey } from '#/lib/repository-page-path'
 import { pageTitle } from '#/lib/page-title'
-import { createFileRoute, redirect, notFound } from '@tanstack/react-router'
-import { useSuspenseQuery } from '@tanstack/react-query'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { useEffect } from 'react'
 
 import {
   Empty,
@@ -16,50 +14,21 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from '#/components/ui/empty'
-import { getSignInUrl } from '#/lib/auth-redirect'
-import { repositoryQueryOptions } from '#/client/queries/repository'
 import { requireConfirmedProfile } from '#/features/account/require-profile'
 import { RepositoryUnavailableError } from '#/features/repository/repository-unavailable-error'
+import {
+  RepoOpenError,
+  RepoProvider,
+  refusalMessage,
+  useRepoView,
+  type Refusal,
+} from '#/place'
 
 export const Route = createFileRoute('/github/$owner/$repo/')({
-  validateSearch: (search: Record<string, unknown>): { page?: string } => ({
-    page: typeof search.page === 'string' ? search.page : undefined,
-  }),
-  loaderDeps: ({ search }) => search,
-  loader: async ({ context, params, location, deps }) => {
-    try {
-      await requireConfirmedProfile(context.queryClient, location.href)
-      const repositoryData = await context.queryClient.ensureQueryData(
-        repositoryQueryOptions({
-          owner: params.owner,
-          repo: params.repo,
-        }),
-      )
-      if (
-        deps.page &&
-        !repositoryPageKey(deployment.repositoryPages, deps.page)
-      )
-        throw notFound()
-      if (!(repositoryData.branch ?? repositoryData.repository.defaultBranch))
-        return
-      throw redirect({
-        href: `/github/${encodeURIComponent(repositoryData.repository.owner)}/${encodeURIComponent(repositoryData.repository.repo)}/${encodeURIComponent(repositoryData.branch ?? repositoryData.repository.defaultBranch)}${deps.page ? `/${encodeURIComponent(deps.page)}` : ''}`,
-      })
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === 'Authentication required'
-      ) {
-        throw redirect({
-          href: getSignInUrl(`/github/${params.owner}/${params.repo}`),
-        })
-      }
-      throw error
-    }
-  },
+  beforeLoad: ({ location }) => requireConfirmedProfile(location.href),
   pendingMs: 120,
   pendingComponent: RepositoryLoading,
-  component: EmptyRepository,
+  component: RepositoryRoot,
   errorComponent: RepositoryUnavailableError,
   head: ({ params, matches }) =>
     pageTitle(
@@ -68,11 +37,52 @@ export const Route = createFileRoute('/github/$owner/$repo/')({
     ),
 })
 
-function EmptyRepository() {
-  const params = Route.useParams()
-  useSuspenseQuery(
-    repositoryQueryOptions({ owner: params.owner, repo: params.repo }),
+function RepositoryRoot() {
+  const { owner, repo } = Route.useParams()
+  return (
+    <RepoProvider
+      owner={owner}
+      repo={repo}
+      pending={<RepositoryLoading />}
+      failed={(error) => (
+        <RepositoryUnavailableError error={error} reset={() => {}} />
+      )}
+    >
+      <DefaultBranch />
+    </RepoProvider>
   )
+}
+
+/** Opens the repository's default branch; a repository without one is empty. */
+function DefaultBranch() {
+  const navigate = useNavigate()
+  const shell = useRepoView('shell', { branch: '' })
+  const target =
+    shell.status === 'ready' && shell.value.default_branch
+      ? `/github/${encodeURIComponent(shell.value.owner)}/${encodeURIComponent(shell.value.name)}/${encodeURIComponent(shell.value.default_branch)}`
+      : undefined
+  useEffect(() => {
+    if (target) void navigate({ href: target, replace: true })
+  }, [navigate, target])
+  if (shell.status === 'refused' || shell.status === 'ended')
+    return (
+      <RepositoryUnavailableError
+        error={
+          new RepoOpenError(
+            shell.status === 'refused' ? (shell.refusal as Refusal) : undefined,
+            shell.status === 'refused'
+              ? refusalMessage(shell.refusal)
+              : 'The repository closed',
+          )
+        }
+        reset={() => {}}
+      />
+    )
+  if (shell.status === 'pending' || target) return <RepositoryLoading />
+  return <EmptyRepository />
+}
+
+function EmptyRepository() {
   return (
     <main className="flex min-h-screen items-center justify-center p-4 md:p-6">
       <Empty className="max-w-xs p-0">

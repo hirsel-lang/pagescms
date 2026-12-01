@@ -10,14 +10,12 @@ export async function preloadDestination(
   url: URL,
   intent: boolean,
   extras: {
-    plugin: (key: string) => Promise<void>
     editor: () => Promise<void>
   },
 ) {
-  const [routes, params, found] = router.getMatchedRoutes(url.pathname)
+  const [routes, , found] = router.getMatchedRoutes(url.pathname)
   if (!found) return
   const loads = routes.map((route) => router.loadRouteChunk(route))
-  if (params.page) loads.push(extras.plugin(decodeURIComponent(params.page)))
   if (
     intent &&
     (found.fullPath.includes('/entry/$') ||

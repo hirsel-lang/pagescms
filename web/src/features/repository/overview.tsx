@@ -2,7 +2,6 @@ import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
-import { useQuery } from '@tanstack/react-query'
 import { TooltipProvider } from '#/components/ui/tooltip'
 import {
   RepositoryPageHeader,
@@ -10,8 +9,8 @@ import {
 } from '#/components/repository-page-header'
 import { OperationError } from '#/components/operation-error'
 import { ActivityFeed } from '#/features/activity/activity-feed'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import { repositoryQueryOptions } from '#/client/queries/repository'
+import { useAuthentication } from '#/features/account/directory-session'
+import { useRepository } from './repository-context'
 import { getConfigurationNavigation } from '#/shared/configuration-navigation'
 import { OverviewShortcuts } from './overview-shortcuts'
 import { OverviewLocalFiles } from './overview-local-files'
@@ -24,15 +23,14 @@ export function RepositoryOverview({
 }) {
   const { t: _t } = useUiMessages()
 
-  const { data: auth } = useQuery(authenticationQueryOptions())
-  const { data: workspace } = useQuery(repositoryQueryOptions(coordinates))
-  const account = auth?.user?.id
+  const account = useAuthentication().user?.id
+  const workspace = useRepository()
   const local = useOverviewFiles(coordinates)
-  const configuration = workspace?.configuration?.object
+  const configuration = workspace.configuration
   const navigation = configuration
     ? getConfigurationNavigation(configuration)
     : []
-  const scope = JSON.stringify([account, workspace?.source, coordinates])
+  const scope = JSON.stringify([account, workspace.source, coordinates])
 
   return (
     <div className="-m-4 md:-m-6">
@@ -59,7 +57,7 @@ export function RepositoryOverview({
             <OverviewShortcuts
               configuration={configuration}
               coordinates={coordinates}
-              runnableActions={workspace.runnableRepositoryActions}
+              runnableActions={workspace.runnableActions}
             />
           ) : null}
           <ActivityFeed

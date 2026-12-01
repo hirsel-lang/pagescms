@@ -4,12 +4,6 @@ import {
 } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
-import { repositoryRequest } from '#/lib/repository-identity'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
 import { CollaboratorInviteInput } from '#/components/collaborator-invite-input'
 import { CollaboratorIdentity } from '#/components/collaborator-identity'
 import {
@@ -17,12 +11,9 @@ import {
   parseCollaboratorEmails,
 } from '#/lib/collaborator-invites'
 import { SearchInput } from '#/components/search-input'
-import { useEffect, useRef, useState } from 'react'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import UserPlus from '@hugeicons/core-free-icons/UserPlusIcon'
 import Trash2 from '@hugeicons/core-free-icons/Delete02Icon'
-
-import { authenticationQueryOptions } from '#/client/queries/session'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -33,8 +24,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '#/components/ui/alert-dialog'
-import { CollaboratorStatus } from '#/features/collaborators/collaborator-status'
-import { collaboratorStatus } from '#/lib/collaborator-status'
 import { Button } from '#/components/ui/button'
 import {
   Dialog,
@@ -53,50 +42,42 @@ import {
   TableHeader,
   TableRow,
 } from '#/components/ui/table'
-import {
-  hasRepositoryCollaborators,
-  RepositoryCollaboratorsContribution,
-} from '#/features/collaborators/collaborators-contribution'
-import {
-  addCollaborators,
-  deleteCollaborator,
-} from '#/client/api/collaborators'
-import { collaboratorsQueryOptions } from '#/client/queries/repository'
-
+import { notifyError, toast } from '#/lib/notifications'
+import { some, useDirectoryCall, useRepoView } from '#/place'
+import { settled } from '#/features/account/directory-session'
+import { useRepository } from '#/features/repository/repository-context'
+import { CollaboratorsSkeleton } from './collaborators-skeleton'
 import { RepositoryAdminPage } from './repository-admin-page'
 
-function BasicCollaboratorsPage({
-  owner,
-  repo,
-  branch,
-  repoId,
-}: {
-  owner: string
-  repo: string
-  branch: string
-  repoId?: string
-}) {
+// The repository's collaborators are the Repo's `collaborators` view; invitations and removals
+// are Directory ops (docs/DESIGN.md §3.5). The view re-runs once an op reaches the Repo, so the
+// rows an op added or removed are overlaid until the view shows them.
+export function CollaboratorsPage() {
   const { t: _t } = useUiMessages()
-
-  const params = { owner, repo, branch, repoId }
-  const {
-    data: collaborators,
-    error: readError,
-    refetch,
-    isFetching,
-  } = useSuspenseQuery(collaboratorsQueryOptions(params))
-  const queryClient = useQueryClient()
+  const { repoId } = useRepository()
+  const view = useRepoView('collaborators', undefined)
+  const listed = view.status === 'ready' ? view.value : undefined
+  const readError = view.status === 'refused' || view.status === 'ended'
+  const [added, setAdded] = useState<string[]>([])
+  const [removed, setRemoved] = useState<string[]>([])
+  useEffect(() => {
+    setAdded([])
+    setRemoved([])
+  }, [listed])
+  const collaborators = useMemo(() => {
+    const rows = (listed ?? []).map((person) => ({
+      email: person.email,
+      name: some(person.name) ?? null,
+    }))
+    for (const email of added)
+      if (!rows.some((person) => person.email === email))
+        rows.push({ email, name: null })
+    return rows.filter((person) => !removed.includes(person.email))
+  }, [listed, added, removed])
   const [search, setSearch] = useState('')
   const query = search.trim().toLowerCase()
   const visibleCollaborators = collaborators.filter((collaborator) =>
-    [
-      collaborator.name,
-      collaborator.email,
-      collaboratorStatus(
-        Boolean(collaborator.userId),
-        collaborator.inviteExpiresAt,
-      ),
-    ]
+    [collaborator.name, collaborator.email]
       .join(' ')
       .toLowerCase()
       .includes(query),
@@ -110,13 +91,9 @@ function BasicCollaboratorsPage({
     [],
   )
   const [emails, setEmails] = useState('')
-  const invitation = useOperation<Awaited<ReturnType<typeof addCollaborators>>>(
-    operationKey('collaborator-invite', { owner, repo }),
-  )
-  const removal = useOperation<Awaited<ReturnType<typeof deleteCollaborator>>>(
-    operationKey('collaborator-remove', { owner, repo }),
-  )
-  const inviting = invitation.pending
+  const invitation = useDirectoryCall('collab.invite')
+  const removal = useDirectoryCall('collab.remove')
+  const inviting = invitation.busy
   const [removing, setRemoving] = useState<
     (typeof collaborators)[number] | null
   >(null)
@@ -126,13 +103,11 @@ function BasicCollaboratorsPage({
     setInviteOpen(open)
     setInviteError(null)
   }
+  const repo_id = { id: BigInt(repoId) }
 
   async function invite() {
-    if (invitation.pending) return
+    if (invitation.busy) return
     setInviteError(null)
-    const account = queryClient.getQueryData(
-      authenticationQueryOptions().queryKey,
-    )?.user?.id
     try {
       const recipients = parseCollaboratorEmails(emails)
       for (const email of recipients) {
@@ -141,87 +116,47 @@ function BasicCollaboratorsPage({
         )
           throw new Error(`${email} is already a collaborator`)
       }
-      const submittedEmails = emails
-      await invitation.run({
-        failureMessage: _t({ message: 'Could not invite collaborators.' }),
-        handledError: (cause) =>
-          inviteVisible.current && Boolean(collaboratorInviteFieldError(cause)),
-        run: () =>
-          addCollaborators({
-            ...repositoryRequest(params),
-            emails: submittedEmails,
-          }),
-        successMessage: (added) => {
-          const invited = added.filter((person) => !person.userId).length
-          return invited === added.length
-            ? added.length === 1
-              ? 'Invitation sent'
-              : `${added.length} invitations sent`
-            : added.length === 1
-              ? 'Collaborator added'
-              : `${added.length} collaborators added`
-        },
-        confirmed: (added, active) => {
-          if (!active()) return
-          queryClient.setQueryData(
-            collaboratorsQueryOptions(params).queryKey,
-            (previous) =>
-              previous
-                ? [
-                    ...previous.filter(
-                      (person) => !added.some((item) => item.id === person.id),
-                    ),
-                    ...added,
-                  ]
-                : previous,
-          )
-          refreshQueries(queryClient, [
-            collaboratorsQueryOptions(params).queryKey,
-          ])
-        },
-      })
+      settled(
+        await invitation.run({
+          repo_id,
+          emails: recipients.map((lower) => ({ lower })),
+        }),
+      )
+      setAdded((rows) => [...rows, ...recipients])
+      toast.success(
+        recipients.length === 1
+          ? 'Invitation sent'
+          : `${recipients.length} invitations sent`,
+      )
       setEmails('')
       changeInviteOpen(false)
     } catch (cause) {
-      if (
-        queryClient.getQueryData(authenticationQueryOptions().queryKey)?.user
-          ?.id !== account
-      )
-        return
       if (inviteVisible.current && collaboratorInviteFieldError(cause))
         setInviteError(cause)
+      else
+        notifyError(cause, _t({ message: 'Could not invite collaborators.' }))
     }
   }
 
   async function remove() {
-    if (!removing || removal.pending) return
+    if (!removing || removal.busy) return
     const collaborator = removing
     try {
-      await removal.run({
-        failureMessage: _t({ message: 'Could not remove collaborator.' }),
-        successMessage: _t({ message: 'Collaborator removed' }),
-        run: () =>
-          deleteCollaborator({
-            ...repositoryRequest(params),
-            id: collaborator.id,
-          }),
-        confirmed: (_result, active) => {
-          if (!active()) return
-          queryClient.setQueryData(
-            collaboratorsQueryOptions(params).queryKey,
-            (previous) =>
-              previous?.filter((person) => person.id !== collaborator.id),
-          )
-          refreshQueries(queryClient, [
-            collaboratorsQueryOptions(params).queryKey,
-          ])
-        },
-      })
+      settled(
+        await removal.run({
+          repo_id,
+          email: { lower: collaborator.email.toLowerCase() },
+        }),
+      )
+      setRemoved((rows) => [...rows, collaborator.email])
+      toast.success(_t({ message: 'Collaborator removed' }))
       setRemoving(null)
-    } catch {
-      // The operation boundary reports this failure.
+    } catch (cause) {
+      notifyError(cause, _t({ message: 'Could not remove collaborator.' }))
     }
   }
+
+  if (view.status === 'pending') return <CollaboratorsSkeleton />
 
   const searchControl = (
     <SearchInput
@@ -265,31 +200,22 @@ function BasicCollaboratorsPage({
             <TableHead>
               <UiTrans>Collaborator</UiTrans>
             </TableHead>
-            <TableHead>
-              <UiTrans>Status</UiTrans>
-            </TableHead>
             <TableHead className="w-px" />
           </TableRow>
         </TableHeader>
         <TableBody>
           {visibleCollaborators.length ? (
             visibleCollaborators.map((collaborator) => (
-              <TableRow key={collaborator.id}>
+              <TableRow key={collaborator.email}>
                 <TableCell>
                   <CollaboratorIdentity {...collaborator} />
-                </TableCell>
-                <TableCell>
-                  <CollaboratorStatus
-                    active={Boolean(collaborator.userId)}
-                    expiresAt={collaborator.inviteExpiresAt}
-                  />
                 </TableCell>
                 <TableCell className="py-0 text-right">
                   <Button
                     aria-label={_t({ message: `Remove ${collaborator.email}` })}
                     size="icon-sm"
                     variant="destructive"
-                    disabled={removal.pending}
+                    disabled={removal.busy}
                     onClick={() => setRemoving(collaborator)}
                   >
                     <HugeiconsIcon aria-hidden="true" icon={Trash2} />
@@ -301,7 +227,7 @@ function BasicCollaboratorsPage({
             <TableRow className="hover:bg-transparent">
               <TableCell
                 className="text-center text-muted-foreground"
-                colSpan={3}
+                colSpan={2}
               >
                 {query
                   ? _t({ message: 'No matching collaborators.' })
@@ -311,13 +237,13 @@ function BasicCollaboratorsPage({
           ) : null}
           {readError ? (
             <TableErrorRow
-              colSpan={3}
+              colSpan={2}
               message={_t({
                 message:
                   'Could not refresh collaborators. The displayed results may be out of date.',
               })}
-              onRetry={() => void refetch()}
-              retrying={isFetching}
+              onRetry={() => window.location.reload()}
+              retrying={false}
             />
           ) : null}
         </TableBody>
@@ -386,16 +312,16 @@ function BasicCollaboratorsPage({
               <UiTrans>Cancel</UiTrans>
             </AlertDialogCancel>
             <AlertDialogAction
-              aria-busy={removal.pending}
+              aria-busy={removal.busy}
               variant="destructive"
-              disabled={removal.pending}
+              disabled={removal.busy}
               onClick={(event) => {
                 event.preventDefault()
                 void remove()
               }}
             >
               <UiTrans>Remove</UiTrans>
-              {removal.pending ? (
+              {removal.busy ? (
                 <Spinner aria-hidden="true" data-icon="inline-end" />
               ) : null}
             </AlertDialogAction>
@@ -404,22 +330,4 @@ function BasicCollaboratorsPage({
       </AlertDialog>
     </RepositoryAdminPage>
   )
-}
-
-export function CollaboratorsPage(props: {
-  owner: string
-  repo: string
-  branch: string
-  repoId?: string
-}) {
-  const { t: _t } = useUiMessages()
-
-  if (hasRepositoryCollaborators) {
-    return (
-      <RepositoryAdminPage title={_t({ message: 'Collaborators' })}>
-        <RepositoryCollaboratorsContribution {...props} />
-      </RepositoryAdminPage>
-    )
-  }
-  return <BasicCollaboratorsPage {...props} />
 }
