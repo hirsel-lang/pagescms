@@ -54,14 +54,28 @@ e2e/               Playwright, fake-github/, fake-mail/
 deploy/            host group specs, provisioning notes
 ```
 
-Directories other than `iface/`, `web/` and `e2e/` do not exist yet; the lane that first
-writes one creates it and adds the member to `hirsel.hcfg`.
+Every Wave 1 member already exists as an empty package that depends on `iface` and is listed
+in `hirsel.hcfg`, so a Wave 1 lane edits only its own member and never the workspace manifest.
+`places/` and `deploy/` do not exist yet; the M1 lane that first writes one creates it and
+adds the member.
 
 ## Package map
 
 | Path | Package | Lane | DESIGN |
 |---|---|---|---|
-| `iface/` | `hirsel.ai/pagescms/iface` | W0-b | §2.4, §2.5, §2.7 |
+| `iface/` | `hirsel.ai/pagescms/iface` | W0-b | §2.4, §2.5, §2.7, §2.9 |
+| `config/` | `hirsel.ai/pagescms/config` | K6 | D9 |
+| `index/` | `hirsel.ai/pagescms/index` | K6 | §2.5 `entries` |
+| `github/` | `hirsel.ai/pagescms/github` | K7 | §2.9, §3.8 |
+| `kernel/directory/` | `hirsel.ai/pagescms/directory_kernel` | K1, K2 | §2.4, §3 |
+| `kernel/repo/` | `hirsel.ai/pagescms/repo_kernel` | K3, K4, K5 | §2.5–2.7 |
+| `laws/` | `hirsel.ai/pagescms/laws` | L1 | §2.9 |
+
+`iface/` is frozen: `iface.hirsel` (ids, limits, refusals, auth-facing types, the `ensure`
+answers), `wire.hirsel` (webhook `Event`, `RepoCall`/`RepoReply`, `DirectoryItem`, the two
+effect unions, GitHub and mail as data), `config.hirsel` (typed `Config`) and `rows.hirsel`
+(rows of tables more than one lane touches), all in module `iface`. A lane that needs a
+shared type changed changes it there and `docs/DESIGN.md` in the same push.
 
 A lane adds dependencies only in its own member's `hirsel.hcfg`.
 

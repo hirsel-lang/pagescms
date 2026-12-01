@@ -1,0 +1,2 @@
+// YAML to `iface.Config` (docs/DESIGN.md D9). Written by lane K6, which adds the
+// `hirsel.ai/yaml` dependency here once that package is published.

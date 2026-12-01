@@ -1,0 +1,2 @@
+// Pure GitHub request builders and response decoders over `iface.GitHubRequest` and
+// `iface.GitHubResponse` (docs/DESIGN.md §2.9, §3.8). Written by lane K7.

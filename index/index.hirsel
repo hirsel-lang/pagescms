@@ -1,0 +1,2 @@
+// Front matter to `iface.FieldCell` values for `entries.fields` (docs/DESIGN.md §2.5).
+// Written by lane K6, which adds the yaml and toml dependencies here once they are published.

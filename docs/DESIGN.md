@@ -116,7 +116,7 @@ Each decision names the /wholehog end-state, what was chosen, and how reversible
                                         Repo(r-101.0)     Repo(r-102.0)  …   Repo(r-N.0)
                                         packed, no Net, no Secret; cold when unused
 
- Directory ──(EdDSA bearer, keyed calls)──► Repo:   admit, revoke, ingest, mirror_*, complete, purge
+ Directory ──(EdDSA bearer, keyed calls)──► Repo:   identify, admit, revoke, ingest, mirror_*, complete, purge
  Directory ◄──(claim on queue "directory")── Repo:   GitHub ops, sync requests, membership notices
  Directory ──► api.github.com, github.com, Google, api.resend.com
 ```
@@ -150,25 +150,34 @@ depend on it; the Directory *shell* (M1) does. See §6.1 and gap G1 (§7.1).
 Keys are byte-ordered. `uid` is a 26-character ULID (`std.ulid`), which fits
 `SUBJECT_MAX` = 64 [V].
 
+**The frozen types are `iface/`.** Every id, row, call, reply and effect that more than one
+lane uses is declared there (`iface.hirsel` ids, limits, refusals and the `ensure` answers;
+`wire.hirsel` what the two Places say to each other; `config.hirsel` the typed `Config`;
+`rows.hirsel` the shared rows), and where a name there differs from these tables `iface/`
+is right. Every time is a `u64` of Unix milliseconds: a column written `*_at` here is the
+field `*_ms` there. A table that one lane owns alone (`session_meta`, `oauth_states`,
+`email_codes`, `http_rate`, `allow_rules`, `installations`, `repos`, `deliveries`) keeps
+its row type in that lane's kernel.
+
 | Table | Key | Value | Indexes |
 |---|---|---|---|
 | `users` | `uid` | `name`, `email` (lowercased), `email_verified`, `image` (data URL ≤100 KB or `https` avatar URL), `github_login?`, `onboarding_completed_at?`, `preferences` (typed), `language?`, `created_at`, `updated_at` | `by_email` unique |
-| `identities` | `(provider, account_id)`; provider ∈ `GitHub`, `Google` | `uid`, `scope`, `access_wrapped?`, `refresh_wrapped?`, `access_expires_at?`, `refresh_expires_at?`, timestamps. Google tokens are not stored: nothing uses them after sign-in. | `by_user (uid, provider)` |
+| `identities` | `(provider, account_id)`; provider ∈ `GitHub`, `Google` | `uid`, `scope`, `access_wrapped?`, `access_expires_at?`, timestamps. No refresh token: nothing refreshes a GitHub user token (§3.4). Google tokens are not stored: nothing uses them after sign-in. | `by_user (uid, provider)` |
 | `auth.*` | — | The `auth` package's own tables from `auth.declare` (sessions, OIDC state, provider cache). Session principal = `uid`. [V `core/programs/auth/auth.hirsel:31`] | — |
 | `session_meta` | session id (22 chars) | `uid`, `created_at`, `renewed_at`, `ip`, `user_agent` | `by_user (uid, created_at)` |
 | `oauth_states` | state (43 chars) | `provider`, `pkce_verifier`, `callback_url`, `error_callback_url`, `link_uid?`, `browser_binding`, `expires_at` (10 min). GitHub only; Google uses `auth.begin_oidc`. | — |
 | `email_codes` | lowercased email | `sealed_code`, `attempts` (≤5), `expires_at` (send + 300 s), `sent_at` | — |
-| `email_rate` | `(kind, subject, window_start)`; kinds `Otp(hmac(email))`, `InviteUser(uid)`, `InviteRepo(repo_id)` | `count` | — |
+| `email_rate` | `(kind, window_start)`; kind is `Otp(hmac(email))`, `InviteUser(uid)` or `InviteRepo(repo_id)` | `count` | — |
 | `http_rate` | `(route_class, client_key, window_start)` | `count` | — |
 | `allow_rules` | `(type, value)`; type ∈ `Email`, `Domain`, `Pattern` | `id`, `created_at` | — |
-| `settings` | cell | `default_language`, `admin_emails` (from deployment config, read at start), provider flags | — |
+| `settings` | cell | `default_language`, `admin_emails` (from deployment config, read at start), `methods` (which of GitHub, Google and email sign-in are offered) | — |
 | `installations` | `installation_id` | `account_id`, `account_login`, `account_type`, `selection` (`All`/`Selected`), `suspended`, `token_wrapped?`, `token_expires_at?` | `by_account` |
-| `repos` | `repo_id` (GitHub's opaque id, u64) | `owner_id`, `owner`, `name`, `installation_id?`, `epoch`, `reach?` (opaque, from `ensure`), `state` (`Live`/`Purging`/`Purged`), `last_opened_at`, `work` (`Idle`/`MaybeWork`/`PollAt(ms)`), `seq` (admission version counter) | `by_address (lower(owner), lower(name))` unique; `by_work` |
+| `repos` | `repo_id` (GitHub's opaque id, u64) | `owner_id`, `owner`, `name`, `default_branch`, `installation_id?`, `epoch`, `reach?` (opaque, from `ensure`), `state` (`Live`/`Purging`/`Purged`), `last_opened_at`, `work` (`Idle`/`MaybeWork`/`PollAt(ms)`), `seq` (version counter for admissions and for `identify`) | `by_address (lower(owner), lower(name))` unique; `by_work` |
 | `memberships` | `(repo_id, lowercased email)` | `uid?`, `version`. Derived routing index (D4). | `by_user (uid)`, `by_email` |
 | `live_admissions` | `(uid, repo_id)` | `good_until_ms`, `version` | `by_repo` |
 | `deliveries` | GitHub delivery id | `event`, `repo_id?`, normalized event (≤64 KiB), `state` (`Pending`/`Routed`/`Dropped`), `received_at` | `by_state` |
-| `ops` | op id (ULID) | A Directory-orchestrated multi-step operation: `Invite`, `RemoveCollaborator`, `DeleteAccount`, `PurgeRepo`; step, inputs, per-item results | `by_state` |
-| `mail_outbox` | ULID | `to`, `template`, `locale`, `params`, `attempts`, `next_at`, `op?` | `by_next` |
+| `ops` | op id (ULID) | A Directory-orchestrated multi-step operation: `starter?`, a body (`Invite(repo, items with per-item progress)`, `RemoveCollaborator(repo, email)`, `DeleteAccount(uid, email, repos left)`, `PurgeRepo(repo)`), a phase (`Running(step)`/`Succeeded`/`Failed(reason)`), timestamps | `by_state` |
+| `mail_outbox` | ULID | `to`, `template` (`SignInCode(sealed)`, `Invite(…)` or `Added(…)`: the template carries its own parameters), `locale`, `attempts`, `next_at`, `op?` | `by_next` |
 
 Derived state, not stored: instance admin = `email_verified` and email ∈ `admin_emails`
 (upstream rule, `isDeploymentAdmin`).
@@ -233,7 +242,7 @@ restart resumes from the Store.
 
 | Worker | Driven by | Does |
 |---|---|---|
-| `fanout` | `deliveries.by_state = Pending` | Routes a normalized webhook to `Repo.ingest`, keyed by delivery id |
+| `fanout` | `deliveries.by_state = Pending` | Routes a normalized `push`, branch `delete` or `workflow_run` to `Repo.ingest`, keyed by delivery id. A rename, transfer or default-branch change updates `repos` and is sent as `Repo.identify` |
 | `github` | `repos.by_work` | For each repo with `MaybeWork` or a due `PollAt`: loops `claim("directory", 25 s)` on that Repo, executes, completes; sets `Idle` when the claim answers `Idle` and no admission is live |
 | `mail` | `mail_outbox.by_next` | Sends through Resend; backoff; reports to the owning op |
 | `ops` | `ops.by_state` | Advances multi-step operations and their compensations |
@@ -249,24 +258,25 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 
 | Table | Key | Value | Indexes |
 |---|---|---|---|
-| `identity` | cell | `repo_id`, `owner_id`, `owner`, `name`, `default_branch`, `state` (`Live`/`Purged`) | — |
+| `identity` | cell | `repo_id` (from the seed at genesis), `facts?` (`owner_id`, `owner`, `name`, `default_branch`, `version`; absent until the first `identify`), `state` (`Live`/`Purged`) | — |
 | `directory_keys` | cell | Directory issuer, Ed25519 verification keys, version (genesis from `Seed`) | — |
 | `admissions` | `uid` | `name`, `image`, `email`, `email_verified`, `github_login?`, `source` (`User`/`Installation`), `version`, `good_until_ms` | — |
 | `collaborators` | lowercased email | `uid?`, `name?`, `invited_by`, `created_at`, `installation_id`, `owner_id` | `by_uid` |
 | `branches` | branch | `head_sha`, `protected?`, `sync` (`Fresh(sha)`/`Syncing(target)`/`Failed(err)`), `synced_at` | — |
-| `configs` | branch | `sha`, `version`, `raw` (YAML text ≤ 256 KiB), `config: Option[Config]`, `errors`, `checked_at` | — |
-| `tree` | `(branch, path)` | `sha`, `size`, `kind` (`File`/`Dir`), `area` (`Content(collection)`/`File(name)`/`Media(name)`/`Config`/`Other`) | `by_parent (branch, parent_path, name)` |
-| `file_parts` | `(branch, path, n)` | ≤ 64 KiB of file text; only for `Content`, `File` and `Config` areas, and only when the file is ≤ `FILE_MAX` | — |
-| `entries` | `(branch, collection, path)` | `sha`, `fields` (the listing, sort and search fields the config names, ≤ 2 KiB), `parse_error?`, `commit_at?` | `by_sort (branch, collection, sort_key, path)` for the configured default sort |
+| `configs` | branch | `sha`, `version`, `config: Option[Config]`, `errors`, `checked_at`. The YAML text is not copied here: it is the `file_parts` of `.pages.yml` (area `Config`) | — |
+| `tree` | `(branch, path)` | `sha`, `size`, `kind` (`File`/`Dir`), `area` (`Content(collection)`/`File(name)`/`Media(name)`/`Config`/`Other`), `parts` (number of `file_parts` rows; 0 when the text is not held) | `by_parent (branch, parent_path, name)` |
+| `file_parts` | `(branch, path, n)` | ≤ 32 KiB of file text (`PART_MAX`); only for `Content`, `File` and `Config` areas, and only when the file is ≤ `FILE_MAX` | — |
+| `entries` | `(branch, collection, path)` | `sha`, `fields` (the listing, sort and search fields the config names, as `(name, value)` pairs, ≤ 2 KiB), `parse_error?`, `commit_at?` | `by_sort (branch, collection, sort_key, path)` for the configured default sort |
 | `dir_meta` | `(branch, area, parent_path)` | `commit_sha`, `refreshed_at`, `status`, `error?` | — |
-| `drafts` | `(uid, branch, entry_id)` | `base_sha?`, `rev`, `state` (`Editing`/`Saving(op, rev)`/`Conflict(latest_sha)`), `updated_at`, `size` | `by_user_recent (uid, branch, updated_at)` |
-| `draft_parts` | `(uid, branch, entry_id, slot, n)`; slot ∈ `Base`, `Local`, `Latest` | ≤ 64 KiB | — |
+| `drafts` | `(uid, branch, entry_id)`; `entry_id` is `Entry(collection, path)`, `File(name)`, `New(collection, ulid)` or `Config` | `base_sha?`, `rev`, `state` (`Editing`/`Saving(op, rev)`/`Conflict(latest_sha)`), `updated_at`, `size`, and the number of parts in each slot | `by_user_recent (uid, branch, updated_at)` |
+| `draft_parts` | `(uid, branch, entry_id, slot, n)`; slot ∈ `Base`, `Local`, `Latest` | ≤ 32 KiB | — |
 | `visits` | `(uid, branch, visited_at)` | `entry_id`, `title`; trimmed to 50 per user and branch | — |
-| `outbox` | op id (monotonic u64) | `uid`, `source`, `kind`, `branch`, `paths`, `base_shas`, `message`, `author`, `state` (`Queued`/`Leased(until, holder)`/`Done(result)`/`Dead(reason)`), `attempts`, `not_before` | `by_state (state, op)`; `by_path (branch, path)` |
-| `outbox_parts` | `(op, file_no, n)` | ≤ 64 KiB of submitted content | — |
-| `activity` | `(branch, occurred_at, id)`; branch `""` is repo-wide | `kind`, `area`, `resource`, `path`, `previous_path?`, `actor`, `actor_image`, `actor_id`, `title`, `commit_sha?`, `origin` | — |
+| `outbox` | op id (monotonic u64) | `uid`, `source`, `kind`, `branch`, `files` (count), `message`, `author` (`App` or a person's name and email), `state` (`Queued`/`Leased(until, holder)`/`Done(result)`/`Dead(reason)`), `attempts`, `not_before`, `created_at` | `by_state (state, op)` |
+| `outbox_files` | `(op, file_no)` | `path`, `base?` (the blob the author saw; absent asserts the path does not exist), `change` (`Put(parts, size)`/`Remove`/`MoveFrom(old_path)`) | `by_path (path, op)` |
+| `outbox_parts` | `(op, file_no, n)` | ≤ 32 KiB of submitted content | — |
+| `activity` | `(branch, occurred_at, id)`; branch `""` is repo-wide | `kind`, `area`, `subject` (upstream's `resource`, a reserved word in Hirsel), `path`, `previous_path?`, `actor`, `actor_image`, `actor_id`, `title`, `commit_sha?`, `origin` | — |
 | `action_runs` | run key | `ref`, `workflow`, `workflow_run_id?`, `action_name`, context, `status`, `conclusion?`, `html_url?`, `triggered_by`, `failure?`, timestamps | `by_run_id` unique; `by_context` |
-| `seen` | `(kind, key)` | Idempotency marks for Directory entries: delivery ids, `(uid, version)`, mirror batch ids | — |
+| `seen` | `(kind, key)` | The committed reply of a Directory entry, returned to a retry: delivery ids, `(uid, version)`, mirror batch ids, leases | — |
 
 `FILE_MAX` = 512 KiB (D-limit, §2.10). Upstream's `collaborator_invite` token table has
 no successor: a 3.x invite is membership by email, and the invitee signs in with a code
@@ -317,23 +327,33 @@ committed reply.
 
 | Entry | Key | Effect |
 |---|---|---|
+| `identify(RepoFacts)` | `version` | Sets `identity.facts` when `version` (the Directory's `repos.seq`) is newer. The first one queues `Sync(default_branch, Opened)` and `Branches`. Called after `ensure` on first open and whenever `repos` changes address or default branch |
 | `admit(Admission)` | `(uid, version)` | Upserts `admissions[uid]` when `version` is newer; binds `collaborators[email].uid` when the email is verified and the row has none |
 | `revoke(uid, version)` | `(uid, version)` | Deletes `admissions[uid]` |
-| `collab_put(op, items)`, `collab_remove(op, email)`, `forget(uid, email)` | op id | Membership changes; emit `Membership` notices and `activity` rows |
-| `ingest(event)` | delivery id | Applies a webhook: branch head, branch delete, repository rename, workflow run |
-| `mirror_apply(branch, target_sha, batch)`, `mirror_seal(branch, target_sha)` | `(branch, target, seq)` | Mirror writes in ≤ 128 KiB batches; `seal` moves `branches.head_sha` and derives `entries` |
-| `config_put(branch, sha, raw, Option[Config], errors)` | `(branch, sha)` | Typed config for a config file revision |
-| `claim("directory", within_ms)`, `complete(op, lease, result)`, `release(op, lease, not_before)` | lease | The S&R 3953 task queue [S]. `claim` re-checks the op's author still has access and marks it `Dead(Denied)` if not |
-| `outbox_part(op, file_no, n)` | — | Read: one content part of a leased op |
-| `authorize_media(uid, branch, path, verb)` | — | Read: policy decision and resolved repository path for a media request |
-| `cache_reset(scope)`, `keys(keyset, version)`, `purge(op)` | op id / version | Admin reset; key rotation signed by the previous key; D12 |
+| `collab_put(op, items)`, `collab_remove(op, email)`, `forget(uid, email)` | op id | Membership changes; emit `Membership` notices and `activity` rows. `collab_put` answers `Added` or `Duplicate` per email |
+| `ingest(delivery, event)` | delivery id | Applies a webhook: `Push` (branch head), `BranchDelete`, `WorkflowRun` |
+| `branches_put(heads, version)` | `version` | Replaces the branch list with GitHub's (the answer to a `Branches` item) |
+| `mirror_apply(batch)` | `(branch, target, seq)` | One batch of ≤ 128 KiB of tree nodes and text parts. `Stage` rows wait for the seal; `Patch` rows replace the named paths at once (the latest text before a `Conflict`; an uploaded media file, attributed by `by`). Answers `Want`: the positions in the batch of the nodes whose text the Repo wants |
+| `mirror_seal(branch, target)` | `(branch, target)` | Makes the staged tree the branch's tree, deletes every row it does not name, moves `branches.head_sha` and derives `entries` |
+| `config_put(branch, sha, Option[Config], errors)` | `(branch, sha)` | Typed config for a config file revision. A typed config over 128 KiB is put as `None` with one error |
+| `claim(within_ms)`, `complete(lease, result)`, `release(lease, not_before)` | lease | The S&R 3953 task queue [S] on queue `"directory"`. `claim` answers `Idle` or `Work(lease, until, item)`; a lease is `(item, grant)` and `grant` changes at every claim. `claim` re-checks the op's author still has access and marks it `Dead(Denied)` if not |
+| `outbox_op(op)`, `outbox_files(op, from)`, `outbox_part(op, file_no, n)` | — | Reads of a leased op: its row, its files from `file_no = from` (as many as fit one reply), one content part |
+| `authorize_media(uid, branch, media, path, verb, upload_key?)` | — | Read: policy decision, the repository path after the rename policy, the blob there now, and for a write the commit message and author |
+| `cache_reset(scope)`, `keys(keyset, signature)`, `purge(op)` | op id / version | Admin reset; key rotation signed by a key of the current set; D12 |
+
+`iface.RepoCall` is the union of these with their arguments and `iface.RepoReply` the union
+of their replies. A reply is one call reply, at most `runner.REPLY_CEILING` = 52,376 B
+(§2.10), so no reply carries a list that grows with the repository: the wants of a batch
+are positions, and an op's files are read in pages.
 
 #### Effects
 
-The kernel returns effects as data and the shell writes them in the same transaction:
-`Queue(DirectoryItem)` where `DirectoryItem` is `GitHubOp(op)`, `Sync{branch, reason}`,
-`ParseConfig{branch, sha}`, `Membership{email, uid?, present, version}`,
-`Touched{last_opened_at, owner, name}`; and `Wake(at_ms)` for lease expiry.
+The kernel returns effects as data and the shell writes them in the same transaction.
+A Repo kernel returns `iface.RepoEffect`: `Queue(DirectoryItem)` or `Wake(at_ms)` for
+lease expiry. It has no other variant, so a Repo kernel cannot ask for the network (D1).
+`DirectoryItem` is `GitHubOp(op)`, `Sync(branch, reason)`, `Branches`,
+`ParseConfig(branch, sha)`, `Membership{email, uid?, present, version}` or
+`Touched(last_opened_ms)`. The Directory's kernels return `iface.DirectoryEffect` (§2.9).
 
 ### 2.6 Browser to Place wiring and capability propagation
 
@@ -422,10 +442,17 @@ needed.
   the installation token when the author is also a collaborator. Before any installation
   call the executor checks the repository id and owner id still match the address, and
   refuses with "The repository at this address changed. Reload before continuing."
-- **Results:** `complete(op, lease, Committed{commit_sha, file_shas})`,
-  `Conflict{path, latest_sha}` preceded by `mirror_apply` of the latest text,
-  `Denied`, or `release(…, not_before)` for a retryable failure (secondary rate limit,
-  5xx, network).
+- **Results:** `complete(lease, Op(result))` where `result` is
+  `Committed{commit_sha, files}`, `Dispatched(run_id?)` or `Cancelled` for the two action
+  ops, `Conflict(path, latest_sha)` preceded by a `Patch` `mirror_apply` of the latest
+  text, `Denied`, or `Rejected(reason)` for a failure no retry can fix (GitHub 422, a
+  missing workflow), which ends the op `Dead`; or `release(lease, not_before)` for a
+  retryable failure (secondary rate limit, 5xx, network). Every other item ends
+  `complete(lease, Done)`.
+- **Repository facts.** The seed holds only what never changes for `(repo_id, epoch)`
+  (§2.9). Owner, name and default branch reach a Repo through `identify`, versioned by
+  `repos.seq`, so a rename is one Directory write and one keyed call, not a webhook the
+  Repo has to interpret.
 
 ### 2.8 Webhook fan-out
 
@@ -441,13 +468,14 @@ needed.
 
 Normalization keeps only what the kernels use: event, action, repository id and names,
 installation and account, `ref`, `before`, `after`, per-commit added/modified/removed
-paths (when more than 3,000 paths, a `truncated` flag that forces a tree sync), and the
-`workflow_run` fields.
+paths (when more than 3,000 paths, or when they would take the event over 64 KiB, a
+`truncated` flag that forces a tree sync), and the `workflow_run` fields. The result is
+`iface.Event`; a verified delivery nothing uses is `Other` and is stored `Dropped`.
 
 | Event | Directory | Repo (`ingest`) |
 |---|---|---|
 | `installation`, `installation_repositories`, `installation_target` | `installations`, `repos.installation_id`, owner rename | — |
-| `repository` renamed / transferred | `repos`, `by_address` | `identity` |
+| `repository` renamed / transferred / default branch edited | `repos`, `by_address`, `++repos.seq` | `identify` with the new facts |
 | `repository` deleted | `PurgeRepo` op; `memberships` rows deleted | `purge` |
 | `push` to a branch | — | New head → `Sync` item; a change to `.pages.yml` → `ParseConfig` item |
 | `delete` of a branch | — | Branch rows removed |
@@ -475,15 +503,23 @@ The Directory calls `places.ensure` in exactly one function:
 fn provision(p: places.Places, repo_id: u64, epoch: u32, seed: Bytes)
     -> Result[places.Reach, Provision]
 // key  = "r-<repo_id>.<epoch>"
-// seed = encode(Seed{ repo_id, issuer, directory_store, genesis_key: [u8; 32], origin })
+// seed = encode(iface.Seed{ repo_id, epoch, issuer, directory_store, genesis_key (32 bytes), origin })
 ```
 
 | `ensure` answer | Directory behaviour |
 |---|---|
-| `Created(reach)`, `Exists(reach)` | Store `repos.reach` (idempotent); continue |
+| `Created(reach)`, `Exists(reach)` | Store `repos.reach` (idempotent); `identify`; continue |
+| `Full(limit)`; limit is `Class(n)`, `Tenant(bytes)`, `KeyBytes(n)` or `SeedBytes(n)` | `Class` and `Tenant`: refuse with `Capacity`; the SPA shows "This server is at capacity"; shown on the admin page. `KeyBytes` and `SeedBytes` cannot happen for this key and seed: a bug, handled as `Conflict` |
 | `Conflict` | Same key, different seed: a bug. Refuse the open with `Unavailable`, log, count |
 | `Gone` | Refuse with `Retired`. Not reached under `retire: Keep` |
-| `Full(limit)` | Refuse with `Capacity`; the SPA shows "This server is at capacity"; shown on the admin page |
+| `Denied` | The Directory's `Places` grant does not cover class `repos`: a deployment fault. Refuse with `Unavailable`, log, count |
+| `Unavailable` | The host could not answer now. Refuse the open with `Unavailable`; the next open retries |
+
+These seven are the answer union of `places.ensure` in the frozen S1 spec (`18c5fa03`,
+`capabilities.md` CAP-5: `Ensured = Created | Exists`, `Refused = Full(Limit) | Conflict |
+Gone | Denied | Unavailable`), copied into `iface` as `Ensured` and `EnsureRefused` with
+iface's own `PlaceKey` and `Reach`, because `places.PlaceKey` is opaque and the kernels
+and the sim must not need the `places` package.
 
 The Repo reads `places.seed_bytes` at every start and writes `identity` and
 `directory_keys` at genesis only. Key rotation is the `keys` entry signed by the previous
@@ -496,11 +532,21 @@ Fank's, verified in `kernel/`, `laws/sim.hirsel` and `laws/repo_sim.hirsel` at `
    `fn(mut tx: store.Tx, t: Tables, now_ms: u64, input: I) -> Result[List[Effect], Refusal]`.
    No grant, clock, randomness, network or `places` value reaches a kernel. Ids and codes
    that need randomness arrive in the input.
-2. **Effects are data.** `EnsureRepo{repo_id, epoch, seed}`, `CallRepo{repo_id, entry}`,
-   `Queue(item)`, `Mail(...)`, `GitHub(request)`, `Wake(at)`.
+   The `Refusal` in `iface` is what crosses the wire; a kernel that also needs
+   `store.Error` wraps the two in a type of its own.
+2. **Effects are data.** A Repo kernel returns `RepoEffect` (§2.5). A Directory kernel
+   returns `DirectoryEffect`: `EnsureRepo(ticket, seed)`, `CallRepo(ticket, repo_id,
+   RepoCall)`, `GitHub(ticket, request)`, `Token(ticket, ask)`, `SendMail(ticket, mail)`,
+   `Wake(at)`. The `ticket` is bytes the kernel chooses; the shell hands it back unread
+   with the `Answer`, so the kernel finds the row the answer belongs to. A GitHub request
+   is HTTP-shaped (`host`, `method`, `path`, `query`, `body`, `cred`), built and decoded
+   by `github/`, and its credential is `Anonymous`, `AppJwt` or `Wrapped(blob)`: the
+   stored wrapped token, which only the executor unwraps. Obtaining a token is its own
+   effect because the executor must wrap the new token before a kernel sees the answer
+   (`TokenGrant{wrapped, scope, expires_ms}`).
 3. **One sim.** `laws/sim.hirsel` holds one Directory kernel and N Repo kernels on
    `memory@1` stores with a virtual clock and a seeded scheduler. It implements
-   `EnsureRepo` by creating a store and returning a reach, with the five answers above
+   `EnsureRepo` by creating a store and returning a reach, with the seven answers above
    written from the frozen S1 spec (`18c5fa03`), and it implements the queue as
    `claim`/`complete`/`release` kernel inputs. A crash discards volatile state and rebuilds
    from rows. GitHub and mail are models written from their API documentation, not from
@@ -520,9 +566,9 @@ server. This is the M0 browser gate (§6.3). It uses no code that ships.
 | Limit | Value | Source | Consequence |
 |---|---|---|---|
 | Store value | 16,711,680 B | [V] `VALUE_LIMIT` | Media never in a Store (D7) |
-| Wire frame | `socket.max_frame` 256 KiB default | [V] RUNNER-SPEC Settings | Text moves in ≤ 64 KiB parts; Directory → Repo batches ≤ 128 KiB |
+| Wire frame | `socket.max_frame` 256 KiB default | [V] RUNNER-SPEC Settings | Directory → Repo batches ≤ 128 KiB (`BATCH_MAX`) |
 | Largest call item | `min(max_frame − 12, place.call_window.item_bytes (786,432 default), pool)` | [V] §3.1 | `draft.put` uses `Part` above 128 KiB |
-| Call reply | `REPLY_CEILING` = ⌊(262,144 − 24)/5⌋ − 48 = 52,376 B | [V] §1.3 | Lists are views or paged calls, never one reply |
+| Call reply | `REPLY_CEILING` = ⌊(262,144 − 24)/5⌋ − 48 = 52,376 B | [V] §1.3 | Lists are views or paged calls, never one reply. Text moves in ≤ 32 KiB parts (`PART_MAX`), because the executor reads an op's content one part per call reply |
 | Publication budget | 1 MiB per session, 128 subscriptions | [V] Settings | `FILE_MAX` = 512 KiB; pages ≤ 100 rows × ≤ 2 KiB |
 | Query cover | 16 spans, 2³⁰ steps | [V] Settings | Listing views scan one collection span |
 | Scoped token | ≤ 300,000 ms and ≤ session expiry | [V] `auth/token.hirsel` | Re-admission interval |
@@ -530,7 +576,7 @@ server. This is the M0 browser gate (§6.3). It uses no code that ships.
 
 A text file above `FILE_MAX` is listed but opens read-only with a link to GitHub.
 Upstream's 30 MiB bound on entry requests is a transport ceiling, not a product promise;
-this is recorded as deviation P4 in §3.9. Whether one row of 64 KiB and a 512 KiB view
+this is recorded as deviation P4 in §3.9. Whether one row of 32 KiB and a 512 KiB view
 deliver at default settings is spike S2 (§6.2).
 
 ---
@@ -616,7 +662,7 @@ Non-auth endpoints are mapped in §5.2.
 | Allowlist | Not allowed → `access_denied`, "This email address is not allowed to sign in." | Same code and message |
 | User | Created with name (`name ?? login`), image `avatar_url`, `githubUsername: login`; `overrideUserInfoOnSignIn: false` | Same; an existing user's name and image are not overwritten |
 | Linking | Enabled; `trustedProviders: []`; `updateUserInfoOnLink: false`. **[V] Correction:** `trustedProviders: []` does *not* turn off implicit linking. A sign-in whose provider email matches an existing user without that identity **links** when the provider marks the email verified and the local user is verified (`requireLocalEmailVerified` defaults to true). Otherwise it redirects to the error URL with `?error=account_not_linked` (no description). For GitHub, "verified" is the `/user/emails` entry equal to the profile email (the primary when the profile email is null). The settings page's "Connect GitHub" calls `signIn.social`, which never carries the session's user, so it follows the same email rule: a GitHub account whose email differs from the user's signs in as, or creates, a *different* user. §3.10 L1–L4 | Same email rule: link when both emails are verified, else `account_not_linked` to `errorCallbackURL`. A callback started while signed in links the identity to the session's user, whatever its email (deviation P10). |
-| Tokens | Access/refresh/id tokens encrypted with AES-GCM under a key derived from the app secret. Columns: `access_token`, `refresh_token`, `id_token`, `access_token_expires_at`, `refresh_token_expires_at`, `scope` [V `up:src/server/db/schema.ts:63-68`]. Every GitHub sign-in overwrites the tokens and expiries (`updateAccountOnSignIn` default). **[V] U9: nothing refreshes a GitHub user token.** Better Auth refreshes only inside `/get-access-token` and `/refresh-token`. Both are disabled upstream, and upstream never calls `auth.api.getAccessToken` or `refreshToken`. Once `access_token_expires_at` has passed, upstream's reader throws "GitHub credentials have expired. Reconnect GitHub." [`up:src/server/auth/oauth-account.ts:115-116`]. §3.10 G1–G3 | `secret.wrap` under the token KEK (§4.3). The id token is not stored. Same no-refresh rule and same message. Nothing would read `refresh_wrapped` or `refresh_expires_at` in `identities` (§2.4), so the lane that builds that table drops them. |
+| Tokens | Access/refresh/id tokens encrypted with AES-GCM under a key derived from the app secret. Columns: `access_token`, `refresh_token`, `id_token`, `access_token_expires_at`, `refresh_token_expires_at`, `scope` [V `up:src/server/db/schema.ts:63-68`]. Every GitHub sign-in overwrites the tokens and expiries (`updateAccountOnSignIn` default). **[V] U9: nothing refreshes a GitHub user token.** Better Auth refreshes only inside `/get-access-token` and `/refresh-token`. Both are disabled upstream, and upstream never calls `auth.api.getAccessToken` or `refreshToken`. Once `access_token_expires_at` has passed, upstream's reader throws "GitHub credentials have expired. Reconnect GitHub." [`up:src/server/auth/oauth-account.ts:115-116`]. §3.10 G1–G3 | `secret.wrap` under the token KEK (§4.3). The id token is not stored. Same no-refresh rule and same message. `identities` has no refresh columns (§2.4). |
 | After session | `syncGitHubProfile`, best effort | Same, as a non-blocking follow-up in the callback attempt |
 
 **Google** (scope `openid email profile`, default scope disabled):
@@ -972,8 +1018,8 @@ Rules that keep every view inside the Runner's defaults (§2.10):
    search scans the collection's key span inside the 2³⁰-step bound. A collection of
    10,000 entries × 2 KiB is a 20 MiB scan [E]; spike S2 measures the steps and sets the
    size above which the UI offers only the indexed sort.
-4. **Text arrives as rows of ≤ 64 KiB** (`file_parts`, `draft_parts`), assembled in the
-   adapter. No value above 64 KiB crosses the wire in one row.
+4. **Text arrives as rows of ≤ 32 KiB** (`file_parts`, `draft_parts`), assembled in the
+   adapter. No value above 32 KiB crosses the wire in one row.
 5. **At most about 20 subscriptions per page** [E], against a limit of 128.
 6. Upstream's `staleTime` values (5 s to 1 min) and its invalidation table
    (`queries/repository-invalidation.ts`) have no successor: a read-set hit re-runs the
@@ -1176,7 +1222,7 @@ the module named after the last component of the package name. Reference clones 
 |---|---|---|---|
 | **W0-a** bootstrap | Lead, directly | Create the repository and layout; import only the upstream trees that stay (§5.1), at `e23a34b`, with the MIT notice | `ci/laws.sh` runs on an empty workspace; the SPA typecheck fails only on the deleted imports |
 | **W0-b** iface freeze | Astra high | §2.4–2.5 and §2.7 as Hirsel type declarations in `iface/`; the `places.ensure` answer union copied from the frozen spec | `hirsel check iface` passes; every Wave 1 lane compiles against it |
-| **W0-c** spikes | Astra high | **S1** one Place with wire + raw route + assets on the pin, or the exact lane that delivers it. **S2** a 64 KiB row, a 512 KiB view, a 128 KiB `Part` call and a 10,000-row scan at default settings. **S3** RS256 from a DER grant, `wrap` → restart → `unwrap` → GitHub call, one request per §4.2 host. **S4** two generated SDKs in one Vite app, nested providers, `openPlace('/place/<key>/hirsel')` in dev. **S5** streamed 27 MB outbound body | A one-page result per spike appended to §7.3 of this document; each **[U]** closed or turned into a named lane |
+| **W0-c** spikes | Astra high | **S1** one Place with wire + raw route + assets on the pin, or the exact lane that delivers it. **S2** a 32 KiB row, a 512 KiB view, a 128 KiB `Part` call and a 10,000-row scan at default settings. **S3** RS256 from a DER grant, `wrap` → restart → `unwrap` → GitHub call, one request per §4.2 host. **S4** two generated SDKs in one Vite app, nested providers, `openPlace('/place/<key>/hirsel')` in dev. **S5** streamed 27 MB outbound body | A one-page result per spike appended to §7.3 of this document; each **[U]** closed or turned into a named lane |
 | **W0-d** Better Auth facts | Sol high | Read `better-auth@1.7.25`: cookie names and attributes, session expiry and update age, limiter rules, error codes, account-linking error | The **[U]** cells in §3 replaced with verified values |
 
 ### 6.3 Milestones
@@ -1202,7 +1248,7 @@ documentation, never from the code under test.
 | Lane | Model | Scope | Laws (harness: bug caught) |
 |---|---|---|---|
 | **K1** Directory identity | Sol | `users`, `identities`, sessions, `oauth_states`, `email_codes`, `allow_rules`, rate tables, admin, `DeleteAccount` | `directory_laws`: **otp_limits** (a 4th send in 10 min is refused; a non-allowlisted address gets success, no mail, and still consumes the limit; a correct code after 5 wrong ones fails) · **allowlist_gates_every_session** (a rule removed after sign-up stops the next session) · **unverified_email_never_signs_in** · **no_link_by_email** (a signed-out callback never attaches to an existing user) · **last_method_stays** · **delete_account_resumes** (a crash after any step still ends with no row naming the user in any store) |
-| **K2** Directory repos | Sol | `repos`, admission, `installations`, `memberships`, `live_admissions`, `deliveries` and normalization, `ops` (invite, remove, purge), `mail_outbox`, `repos.work` | `directory_laws`: **invite_limits_hold** (concurrent invites never pass 100 / 200 per UTC day, and a failed op returns its reservation) · **invite_mail_failure_removes_member** · **delivery_routed_once** · **webhook_never_creates_place** · **ensure_answers** (each of the five answers; `Full` leaves no `reach`) |
+| **K2** Directory repos | Sol | `repos`, admission, `installations`, `memberships`, `live_admissions`, `deliveries` and normalization, `ops` (invite, remove, purge), `mail_outbox`, `repos.work` | `directory_laws`: **invite_limits_hold** (concurrent invites never pass 100 / 200 per UTC day, and a failed op returns its reservation) · **invite_mail_failure_removes_member** · **delivery_routed_once** · **webhook_never_creates_place** · **ensure_answers** (each of the seven answers; a refusal leaves no `reach`) |
 | **K3** Repo access | Sol | `admissions`, `collaborators`, `Config` policy checks, `activity`, `seen` | `repo_laws`: **removed_member_reads_nothing** (after `collab_remove` every view of that Caller ends at that version and every call refuses: catches a cached decision) · **old_admission_is_inert** (`admit(v1)` after `revoke(v2)` grants nothing) · **policy_is_per_path** (differential against a model written from upstream's policy documentation) |
 | **K4** Repo mirror and views | Sol | `branches`, `tree`, `file_parts`, `entries`, `dir_meta`, `ingest`, `mirror_*`, the paged views | `repo_laws`: **entries_follow_mirror** (after any sequence of batches and a seal, `entries` equals the model's extraction over the files) · **ingest_duplicate_is_inert** · **page_is_stable** (a page's rows equal the model's sort and slice for every sort, search and page) |
 | **K5** Repo drafts and outbox | Sol | `drafts`, parts, `outbox`, `claim`/`complete`/`release`, conflicts, `action_runs`, `purge` | `repo_laws`: **one_commit_per_save** (under any interleaving of puts, saves, lease expiry, crash and duplicated `complete`, the model GitHub receives each op once and in order per path) · **edits_during_save_survive** · **conflict_keeps_local** · **denied_author_op_never_runs** · **purge_leaves_nothing** |
@@ -1277,7 +1323,7 @@ Wave 1.
 |---|---|---|
 | ~~U1~~ | **Closed [V] by W0-d, 2026-12-01.** Cookie names, 7-day / 1-day numbers (no token rotation), limiter rules (429 + `X-Retry-After`), `account_not_linked` (302 `?error=`), `TOO_MANY_ATTEMPTS` (403) are in §3.3–§3.5, §3.9 and §3.10. Two findings: implicit linking by verified email *is* on upstream, and "Connect GitHub" does not bind to the session (P10, for the lead to ratify) | §3.10 |
 | U2 | Which 9012 slice lets one Place own wire and raw routes | S1 |
-| U3 | Delivery of 64 KiB rows and a 512 KiB view at default settings; steps for a 10,000-row scan | S2 |
+| U3 | Delivery of 32 KiB rows and a 512 KiB view at default settings; steps for a 10,000-row scan | S2 |
 | U4 | A DER file grant accepted for `sign(rs256)`; exact policy strings for `wrap`, `hmac_sha256`, AEAD | S3 |
 | U5 | Google's JWKS host | S3 |
 | U6 | Two generated SDKs in one app; `openPlace` on `/place/<key>/hirsel` under `hirsel dev` | S4 |

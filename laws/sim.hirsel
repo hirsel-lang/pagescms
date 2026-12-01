@@ -1,0 +1,2 @@
+// The sim: one Directory kernel and N Repo kernels on a virtual clock (docs/DESIGN.md §2.9).
+// Written by lane L1.

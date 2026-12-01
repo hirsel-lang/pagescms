@@ -1,0 +1,251 @@
+// The typed `.pages.yml` (docs/DESIGN.md D9). `config/` (lane K6) builds a `Config` from YAML,
+// applying upstream's normalization: groups flattened into `content` with `navigation` kept
+// beside it, `media` always a list, components resolved into fields, `format`, `extension` and
+// `filename` defaulted, legacy keys folded. Kernels read a `Config` and never YAML. It carries
+// what a kernel decides on or shows; editor-only field options stay in the raw text, which the
+// SPA parses itself (D6).
+pub type CommitIdentity: codec + send = App | User
+
+/// Commit message templates as written. `None` means the built-in template.
+pub type CommitTemplates: codec + send {
+    create: Option[String],
+    update: Option[String],
+    delete: Option[String],
+    rename: Option[String]
+}
+
+/// A `commit` block as written at one level. A kernel resolves item, then `settings`, then the
+/// built-in default.
+pub type Commit: codec + send {
+    templates: CommitTemplates,
+    allow_custom_message: Option[bool],
+    identity: Option[CommitIdentity]
+}
+
+// ---- Actions -----------------------------------------------------------------------------------
+pub type ActionScope: codec + send = Collection | Entry | Sidebar | Overview
+
+pub type ActionInput: codec + send = Text | Textarea | Select | Checkbox | Number
+
+pub type ActionValue: codec + send = Str(String) | Num(f64) | Flag(bool)
+
+pub type ActionOption: codec + send {
+    label: String,
+    value: String
+}
+
+pub type ActionField: codec + send {
+    name: String,
+    label: String,
+    input: ActionInput,
+    required: bool,
+    default: Option[ActionValue],
+    options: List[ActionOption]
+}
+
+pub type Confirm: codec + send = Off | On | Custom(ConfirmText)
+
+pub type ConfirmText: codec + send {
+    title: Option[String],
+    message: Option[String],
+    button: Option[String]
+}
+
+/// A GitHub Actions workflow the CMS may dispatch. `scope` is `None` on a file or media action.
+pub type Action: codec + send {
+    name: String,
+    label: String,
+    workflow: String,
+    ref_name: Option[String],
+    cancelable: bool,
+    scope: Option[ActionScope],
+    confirm: Confirm,
+    fields: List[ActionField]
+}
+
+// ---- Localization ------------------------------------------------------------------------------
+pub type Locale: codec + send {
+    code: String,
+    label: Option[String]
+}
+
+pub type RepoI18n: codec + send {
+    default: Option[String],
+    locales: List[Locale]
+}
+
+pub type I18nScheme: codec + send = Files | Fields
+
+pub type I18nDefault: codec + send = Omit | Explicit
+
+pub type AffixPosition: codec + send = Prefix | Suffix
+
+pub type FolderPosition: codec + send = Root | Collection | Parent | Custom
+
+pub type I18nFilename: codec + send {
+    position: AffixPosition,
+    separator: Option[String],
+    default: Option[I18nDefault]
+}
+
+pub type I18nFolder: codec + send {
+    position: FolderPosition,
+    after: Option[String],
+    default: Option[I18nDefault]
+}
+
+pub type I18nPath: codec + send = Filename(I18nFilename) | Folder(I18nFolder)
+
+/// A content item's `i18n` after the repository-level locales are applied.
+pub type ContentI18n: codec + send {
+    scheme: I18nScheme,
+    default: Option[String],
+    locales: List[Locale],
+    path: Option[I18nPath]
+}
+
+// ---- Fields ------------------------------------------------------------------------------------
+/// A field's type. `Reference` names the collection it points at. `Custom` is a field type the
+/// SPA registers that the kernels treat as opaque text.
+pub type FieldKind: codec + send = Boolean | Code | Date | File | Image | Number | Reference(String)
+    | RichText | Select | Str | Text | Uuid | Object | Block | Custom(String)
+
+/// One field of a content item. `fields` are an object's children; `blocks` a block field's
+/// alternatives, each a field whose `name` is the block name, with `block_key` the key that
+/// stores it.
+pub type Field: codec + send {
+    name: String,
+    kind: FieldKind,
+    list: bool,
+    required: bool,
+    localized: bool,
+    fields: List[Field],
+    blocks: List[Field],
+    block_key: Option[String]
+}
+
+// ---- Content -----------------------------------------------------------------------------------
+pub type ContentKind: codec + send = Collection | File
+
+pub type Format: codec + send = YamlFrontmatter | JsonFrontmatter | TomlFrontmatter | Yaml | Json
+    | Toml | Datagrid | Code | Raw
+
+/// Which structural operations the collection allows. `operations: false` is all three false.
+pub type Operations: codec + send {
+    create: bool,
+    rename: bool,
+    delete: bool
+}
+
+pub type FilenameField: codec + send = Hidden | Shown | OnCreate
+
+pub type Layout: codec + send = Tree | Flat
+
+pub type HideDirs: codec + send = All | Nodes | Others
+
+pub type Node: codec + send {
+    filename: String,
+    hide_dirs: Option[HideDirs]
+}
+
+pub type Order: codec + send = Asc | Desc
+
+/// A collection's `view`. `fields`, `sort` and `search` name the fields the mirror keeps in
+/// `entries.fields`; a nested field is named with dots.
+pub type View: codec + send {
+    layout: Option[Layout],
+    folders_first: Option[bool],
+    node: Option[Node],
+    fields: List[String],
+    primary: Option[String],
+    sort: List[String],
+    search: List[String],
+    default_search: Option[String],
+    default_sort: Option[String],
+    default_order: Option[Order]
+}
+
+/// One collection or single file. `path` is the collection's folder or the file's path.
+/// `filename` is the collection's filename template; `delimiters` the front matter fences.
+pub type ContentItem: codec + send {
+    name: String,
+    label: String,
+    icon: Option[String],
+    kind: ContentKind,
+    path: String,
+    format: Format,
+    extension: String,
+    delimiters: Option[(String, String)],
+    filename: Option[String],
+    filename_field: Option[FilenameField],
+    subfolders: bool,
+    exclude: List[String],
+    large: bool,
+    operations: Operations,
+    listing: View,
+    fields: List[Field],
+    list: bool,
+    i18n: Option[ContentI18n],
+    commit: Commit,
+    actions: List[Action]
+}
+
+// ---- Media -------------------------------------------------------------------------------------
+/// How an upload's name is changed: `Safe` slugs it, `Random` replaces it with 24 hex digits.
+pub type Rename: codec + send = Keep | Safe | Random
+
+/// One media root. `input` is the repository folder, `output` the public path prefix. An
+/// `extensions` of `None` allows every extension; `categories` are already expanded into it.
+pub type MediaRoot: codec + send {
+    name: String,
+    label: String,
+    icon: Option[String],
+    input: String,
+    output: String,
+    path: Option[String],
+    extensions: Option[List[String]],
+    rename: Rename,
+    commit: Commit,
+    actions: List[Action]
+}
+
+// ---- Root --------------------------------------------------------------------------------------
+/// `config` is whether `.pages.yml` may be edited in the CMS; `cache` whether cache management
+/// is shown; `merge` is `settings.content.merge`.
+pub type Settings: codec + send {
+    config: bool,
+    cache: bool,
+    merge: Option[bool],
+    commit: Commit
+}
+
+pub type NavKind: codec + send = Group | Collection | File | Media
+
+/// The sidebar tree. Only a `Group` has `items`.
+pub type NavNode: codec + send {
+    kind: NavKind,
+    name: String,
+    label: String,
+    icon: Option[String],
+    items: List[NavNode]
+}
+
+pub type Navigation: codec + send {
+    content: List[NavNode],
+    media: List[NavNode]
+}
+
+pub type Config: codec + send {
+    content: List[ContentItem],
+    media: List[MediaRoot],
+    actions: List[Action],
+    settings: Settings,
+    i18n: Option[RepoI18n],
+    navigation: Navigation
+}
+
+/// One problem found in a `.pages.yml`. `path` is the dotted YAML path, empty for the root.
+pub type ConfigError: codec + send {
+    path: String,
+    message: String
+}

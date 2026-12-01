@@ -1,0 +1,2 @@
+// The Repo kernel (docs/DESIGN.md §2.5, §2.6, §2.7): pure functions over one Repo's tables.
+// Written by lanes K3, K4 and K5; the shared types are in `iface`.

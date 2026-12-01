@@ -1,3 +1,177 @@
-// Wire types shared by the Directory and Repo Places, their kernels and the laws
-// (docs/DESIGN.md §2.4, §2.5, §2.7). Lane W0-b writes them; every type here crosses a
-// Place boundary, so every one is `codec`.
+// Types shared by the Directory and Repo Places, their kernels, `github/`, the SPA adapter and
+// the laws (docs/DESIGN.md §2.4–2.7, §2.9, §3). This file: ids, limits, refusals, the
+// auth-facing types and the `places.ensure` answers. `wire.hirsel` holds what the two Places
+// say to each other, `config.hirsel` the typed `.pages.yml`, `rows.hirsel` the table rows more
+// than one lane reads. Every type crosses a Place or Store boundary, so every one is `codec`.
+//
+// Conventions. A time is `u64` Unix milliseconds in a field named `*_ms`. A text id that is a
+// table key is its own record type, so a `Uid` is never passed where an `Email` is wanted. A
+// branch name and a repository path are plain `String`: paths have no leading or trailing `/`.
+// ---- Limits (§2.10) --------------------------------------------------------------------------
+/// Largest text file the mirror stores and the editor opens for writing.
+pub const FILE_MAX: u64 = 524288
+
+/// Bytes of one `file_parts`, `draft_parts` or `outbox_parts` row, and of one `Patch.Part`. A
+/// part is the reply of `OutboxPart`, so it fits a call reply (at most 52,376 bytes).
+pub const PART_MAX: u64 = 32768
+
+/// Encoded bytes of the largest Directory → Repo call: a `MirrorBatch` or a `ConfigPut`.
+pub const BATCH_MAX: u64 = 131072
+
+/// Bytes of the listing fields of one `entries` row.
+pub const ENTRY_FIELDS_MAX: u64 = 2048
+
+/// Lifetime of a scoped token and of the admission minted with it (§2.6).
+pub const ADMISSION_MS: u64 = 300000
+
+// ---- Ids ---------------------------------------------------------------------------------------
+/// A user: a 26-character ULID. The session principal and the subject of a Repo token.
+pub type Uid: codec + key + send {
+    ulid: String
+}
+
+/// GitHub's repository id.
+pub type RepoId: codec + key + send {
+    id: u64
+}
+
+/// An email address, trimmed and lowercased.
+pub type Email: codec + key + send {
+    lower: String
+}
+
+/// A git object id as GitHub prints it: 40 or 64 lowercase hex digits.
+pub type Sha: codec + key + send {
+    hex: String
+}
+
+/// One op of a Repo's `outbox`: a counter that never repeats within the Repo.
+pub type OpId: codec + key + send {
+    n: u64
+}
+
+/// One Directory-orchestrated operation in `ops`: a ULID.
+pub type DirOp: codec + key + send {
+    ulid: String
+}
+
+/// What a draft, a visit or an entry view names. `New` is an entry that has no path yet: the
+/// client's ULID stands in until the first save. `Config` is `.pages.yml` of the branch.
+pub type EntryId: codec + key + send = Entry(String, String) | File(String) | New(String, String)
+    | Config
+
+// ---- Refusals ----------------------------------------------------------------------------------
+/// Why a kernel refused a typed call or view. A `String` payload is the sentence the SPA shows,
+/// word for word what upstream answers for the same case.
+pub type Refusal: codec + send = Unauthenticated | PermissionDenied(String) | NotFound(String)
+    | Invalid(String) | Stale(u64) | Conflict(String) | Busy(String) | RateLimited(u32, String)
+    | TooLarge(u64) | Unavailable(String) | Capacity | Retired | Purged
+
+/// The `code` of an auth raw route's `{code, message}` error body, or the `error` query value of
+/// an OAuth error redirect (§3.2–3.5). The shell owns status and message.
+pub type AuthError: codec + send = SessionNotFresh | FailedToUnlinkLastAccount | AccountNotFound
+    | OtpExpired | InvalidOtp | TooManyAttempts | NotAllowed | AccessDenied | EmailNotVerified
+    | AccountNotLinked | InvalidEmail | TooManyEmails | TooManyRequests(u32) | MailUnavailable
+    | ReauthenticationRequired | CredentialsExpired
+
+// ---- Auth-facing types (§3.1–3.3) ------------------------------------------------------------
+pub type Provider: codec + key + send = GitHub | Google
+
+/// Which sign-in methods this deployment offers.
+pub type Methods: codec + send {
+    github: bool,
+    google: bool,
+    email: bool
+}
+
+pub type AuthUser: codec + send {
+    id: Uid,
+    name: String,
+    email: Email,
+    image: String,
+    github_username: Option[String]
+}
+
+/// The body of `GET /api/session` and the value of the `me` view. `user` is `None` signed out.
+pub type AuthState: codec + send {
+    user: Option[AuthUser],
+    is_admin: bool,
+    profile_completed: bool,
+    methods: Methods,
+    locale: String,
+    local_data_receipt: Option[String]
+}
+
+// ---- Admission (§2.6) ------------------------------------------------------------------------
+/// How a user reaches a repository: their own GitHub push access, or membership by verified
+/// email through the App installation.
+pub type Source: codec + key + send = User | Installation
+
+/// What the Directory tells a Repo about one user at each token mint. It is also the value of
+/// `admissions[uid]`. A higher `version` wins; `good_until_ms` is the token's expiry.
+pub type Admission: codec + send {
+    uid: Uid,
+    name: String,
+    image: String,
+    email: Email,
+    email_verified: bool,
+    github_login: Option[String],
+    source: Source,
+    version: u64,
+    good_until_ms: u64
+}
+
+/// The repository's mutable GitHub facts as the Directory last read them. `version` is the
+/// Directory's `repos.seq` at that read; a Repo applies only a higher one.
+pub type RepoFacts: codec + send {
+    owner_id: u64,
+    owner: String,
+    name: String,
+    default_branch: String,
+    version: u64
+}
+
+// ---- `places.ensure` (§2.9) ------------------------------------------------------------------
+// Copied from `places` (docs/spec/capabilities.md CAP-5, frozen S1 spec 18c5fa03) with the
+// mapping of Runtime 9021 R1: the kernels and the sim name these, and the Directory shell
+// converts from the `places` values, whose `PlaceKey` is opaque.
+/// The `PlaceKey` text of a class child (33 bytes); the audience of its scoped tokens.
+pub type PlaceKey: codec + key + send {
+    text: String
+}
+
+/// Where a child is served: `base` is the Front origin followed by `/place/<PlaceKey>/hirsel`.
+pub type Reach: codec + send {
+    place: PlaceKey,
+    base: String
+}
+
+pub type Ensured: codec + send = Created(Reach) | Exists(Reach)
+
+pub type Limit: codec + send = Class(u32) | Tenant(u64) | KeyBytes(u32) | SeedBytes(u32)
+
+pub type EnsureRefused: codec + send = Full(Limit) | Conflict | Gone | Denied | Unavailable
+
+/// The seed of a Repo, encoded as the `seed` argument of `ensure`. It holds only facts that
+/// never change for `(repo_id, epoch)`, so a repeated `ensure` sends the same bytes.
+/// `genesis_key` is the Directory's first Ed25519 verification key (32 bytes).
+pub type Seed: codec + send {
+    repo_id: RepoId,
+    epoch: u32,
+    issuer: String,
+    directory_store: Bytes,
+    genesis_key: Bytes,
+    origin: String
+}
+
+pub type VerifyKey: codec + send {
+    kid: String,
+    ed25519: Bytes
+}
+
+/// The value of a Repo's `directory_keys` cell: who may call its Directory-only entries.
+pub type KeySet: codec + send {
+    issuer: String,
+    keys: List[VerifyKey],
+    version: u64
+}

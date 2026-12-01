@@ -1,0 +1,248 @@
+// Rows of the tables more than one lane reads or writes (docs/DESIGN.md §2.4, §2.5). Each row
+// names its table and key. A kernel package declares the `store.Table` values and indexes; a
+// table one lane owns alone keeps its row type in that lane's kernel.
+// ---- Directory (§2.4) ------------------------------------------------------------------------
+pub type NewTranslations: codec + send = Ask | Blank | Copy
+
+pub type Preferences: codec + send {
+    new_translations: NewTranslations
+}
+
+/// A user being deleted keeps the row until the `DeleteAccount` op ends and can do nothing.
+pub type UserState: codec + send = Active | Deleting
+
+/// `users[uid]`. Index `by_email` unique. `image` is a data URL (≤ 100 KB) or an https URL.
+pub type UserRow: codec + send {
+    name: String,
+    email: Email,
+    email_verified: bool,
+    image: String,
+    github_login: Option[String],
+    onboarding_completed_ms: Option[u64],
+    preferences: Preferences,
+    language: Option[String],
+    state: UserState,
+    created_ms: u64,
+    updated_ms: u64
+}
+
+/// `identities[(provider, account_id)]`. Index `by_user (uid, provider)`. Google rows hold no
+/// token. Nothing refreshes a GitHub user token (§3.4), so there is no refresh token.
+pub type IdentityRow: codec + send {
+    uid: Uid,
+    scope: String,
+    access_wrapped: Option[Bytes],
+    access_expires_ms: Option[u64],
+    created_ms: u64,
+    updated_ms: u64
+}
+
+/// The first part of an `email_rate` key `(kind, window_start_ms)`; the value is a `u32`
+/// count. `Otp` holds `HMAC-SHA256(mac_key, "auth-email-rate\0" ‖ email)`.
+pub type RateKind: codec + key + send = Otp(Bytes) | InviteUser(Uid) | InviteRepo(RepoId)
+
+/// The `settings` cell: deployment configuration read at start (§3.1).
+pub type Deployment: codec + send {
+    default_language: String,
+    admin_emails: List[Email],
+    methods: Methods
+}
+
+/// `memberships[(repo_id, email)]`. Indexes `by_user (uid)`, `by_email`. Derived from the
+/// Repos' `Membership` notices (D4); `version` is the notice's.
+pub type MembershipRow: codec + send {
+    uid: Option[Uid],
+    version: u64
+}
+
+/// `live_admissions[(uid, repo_id)]`. Index `by_repo`.
+pub type LiveAdmissionRow: codec + send {
+    good_until_ms: u64,
+    version: u64
+}
+
+pub type InviteProgress: codec + send = Reserved | Put | Mailed | Duplicate | Failed(String)
+
+pub type InviteItem: codec + send {
+    email: Email,
+    uid: Option[Uid],
+    progress: InviteProgress
+}
+
+/// What an `ops` row is doing and what is left of it (§3.6, §3.7, D12). `DeleteAccount` and
+/// `PurgeRepo` list the repositories still to call.
+pub type OpBody: codec + send = Invite(RepoId, List[InviteItem]) | RemoveCollaborator(RepoId, Email)
+    | DeleteAccount(Uid, Email, List[RepoId]) | PurgeRepo(RepoId)
+
+pub type OpPhase: codec + send = Running(u32) | Succeeded | Failed(String)
+
+/// `ops[op]`. Index `by_state`. `phase` is `Running(step)` until the op ends.
+pub type OpRow: codec + send {
+    starter: Option[Uid],
+    body: OpBody,
+    phase: OpPhase,
+    created_ms: u64,
+    updated_ms: u64
+}
+
+/// `mail_outbox[ulid]`. Index `by_next`.
+pub type MailRow: codec + send {
+    mail: Mail,
+    attempts: u32,
+    next_ms: u64,
+    op: Option[DirOp]
+}
+
+// ---- Repo (§2.5) -----------------------------------------------------------------------------
+pub type RepoState: codec + send = Live | Purged
+
+/// The `identity` cell. `facts` is `None` between genesis, which writes `repo_id` from the
+/// seed, and the first `Identify`.
+pub type RepoIdentity: codec + send {
+    repo_id: RepoId,
+    facts: Option[RepoFacts],
+    state: RepoState
+}
+
+/// `collaborators[email]`. Index `by_uid`. `invited_by` is cleared when that user is deleted.
+pub type CollaboratorRow: codec + send {
+    uid: Option[Uid],
+    name: Option[String],
+    invited_by: Option[Uid],
+    created_ms: u64,
+    installation_id: u64,
+    owner_id: u64
+}
+
+pub type SyncState: codec + send = Fresh(Sha) | Syncing(Sha) | Failed(String)
+
+/// `branches[branch]`.
+pub type BranchRow: codec + send {
+    head: Sha,
+    protected: Option[bool],
+    sync: SyncState,
+    synced_ms: u64
+}
+
+/// `configs[branch]`: the typed config of the `.pages.yml` blob `sha`. The YAML text is the
+/// `file_parts` of that path. `version` rises by one at each `ConfigPut` of the branch.
+pub type ConfigRow: codec + send {
+    sha: Sha,
+    version: u64,
+    config: Option[Config],
+    errors: List[ConfigError],
+    checked_ms: u64
+}
+
+/// Which part of the configured file universe a path belongs to: a collection, a single file
+/// or a media root, each by name.
+pub type Area: codec + key + send = Content(String) | File(String) | Media(String) | Config | Other
+
+/// `tree[(branch, path)]`. Index `by_parent (branch, parent_path, name)`. `parts` counts the
+/// `file_parts[(branch, path, n)]` rows, 0 when the text is not held.
+pub type TreeRow: codec + send {
+    sha: Sha,
+    size: u64,
+    kind: NodeKind,
+    area: Area,
+    parts: u32
+}
+
+pub type Value: codec + send = Null | Bool(bool) | Int(i64) | Float(f64) | Text(String) | Many(List[
+    Value])
+
+pub type FieldCell: codec + send {
+    name: String,
+    value: Value
+}
+
+/// `entries[(branch, collection, path)]`. Index `by_sort (branch, collection, sort_key, path)`.
+/// `fields` holds the fields the collection's `View` names, at most `ENTRY_FIELDS_MAX` bytes.
+pub type EntryRow: codec + send {
+    sha: Sha,
+    fields: List[FieldCell],
+    parse_error: Option[String],
+    commit_ms: Option[u64]
+}
+
+pub type DirStatus: codec + send = Fresh | Refreshing | Failed
+
+/// `dir_meta[(branch, area, parent_path)]`.
+pub type DirMetaRow: codec + send {
+    commit_sha: Option[Sha],
+    refreshed_ms: u64,
+    status: DirStatus,
+    error: Option[String]
+}
+
+/// `Saving(op, rev)`: the outbox op and the draft revision it carries.
+pub type DraftState: codec + send = Editing | Saving(OpId, u64) | Conflict(Sha)
+
+/// The third part of a `draft_parts` key `(uid, branch, entry, slot, n)`.
+pub type DraftSlot: codec + key + send = Base | Local | Latest
+
+/// `drafts[(uid, branch, entry)]`. Index `by_user_recent (uid, branch, updated_ms)`. The three
+/// counts are the rows of each slot; `size` is the bytes of `Local`.
+pub type DraftRow: codec + send {
+    base_sha: Option[Sha],
+    rev: u64,
+    state: DraftState,
+    updated_ms: u64,
+    size: u64,
+    base_parts: u32,
+    local_parts: u32,
+    latest_parts: u32
+}
+
+/// The text of a `draft.put`: `Part(n, of, bytes)` above 128 KiB, each at most `PART_MAX`.
+pub type Patch: codec + send = Whole(Bytes) | Part(u32, u32, Bytes)
+
+/// `visits[(uid, branch, visited_ms)]`.
+pub type VisitRow: codec + send {
+    entry: EntryId,
+    title: String
+}
+
+pub type ActivityKind: codec + send = Added | Edited | Uploaded | Deleted | Renamed | Invited
+    | Removed | Updated | Run
+
+pub type ActivityArea: codec + send = Collection | File | Media | Configuration | Collaborator
+    | Permissions | Action
+
+/// Whether the CMS made the change or a push webhook reported it.
+pub type Origin: codec + send = Cms | GitHub
+
+/// `activity[(branch, occurred_ms, id)]`; branch `""` is repository-wide.
+pub type ActivityRow: codec + send {
+    kind: ActivityKind,
+    area: ActivityArea,
+    subject: String,
+    path: String,
+    previous_path: Option[String],
+    actor: Option[String],
+    actor_image: Option[String],
+    actor_id: Option[Uid],
+    title: Option[String],
+    commit_sha: Option[Sha],
+    origin: Origin
+}
+
+/// `action_runs[run_key]`. Indexes `by_run_id` unique, `by_context`.
+pub type ActionRunRow: codec + send {
+    ref_name: String,
+    workflow: String,
+    workflow_run_id: Option[u64],
+    action_name: String,
+    context: ActionContext,
+    status: RunStatus,
+    conclusion: Option[String],
+    html_url: Option[String],
+    triggered_by: Uid,
+    failure: Option[String],
+    created_ms: u64,
+    updated_ms: u64
+}
+
+/// The first part of a `seen` key `(kind, key)`; the value is the `RepoReply` a retry returns.
+pub type SeenKind: codec + key + send = Delivery | Admission | Facts | Mirror | Config | Op | Lease
+    | Keys

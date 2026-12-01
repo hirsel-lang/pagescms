@@ -2,10 +2,46 @@
 version = 2
 
 [[package]]
+id = "hirsel.ai/pagescms/config@1"
+version = "1.0.0"
+source = "member:config"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/directory_kernel@1"
+version = "1.0.0"
+source = "member:kernel/directory"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/github@1"
+version = "1.0.0"
+source = "member:github"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
+
+[[package]]
 id = "hirsel.ai/pagescms/iface@1"
 version = "1.0.0"
 source = "member:iface"
 edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/index@1"
+version = "1.0.0"
+source = "member:index"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/laws@1"
+version = "1.0.0"
+source = "member:laws"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/repo_kernel@1"
+version = "1.0.0"
+source = "member:kernel/repo"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
 
 [[package]]
 id = "std@1"

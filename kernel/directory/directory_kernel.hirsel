@@ -1,0 +1,2 @@
+// The Directory kernel (docs/DESIGN.md §2.4, §3): pure functions over the Directory's tables.
+// Written by lanes K1 and K2; the shared types are in `iface`.
