@@ -6,33 +6,27 @@ import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
-import { authenticationQueryOptions } from '#/client/queries/session'
 import {
   collectionLocalePreference,
   rememberTranslationPreference,
 } from '#/features/editor/translation-preferences'
-import { repositoryIdentityKey } from '#/lib/repository-identity'
 import { parseLocalizedPath, localizedPath } from '#/lib/i18n'
 import { Spinner } from '#/components/ui/spinner'
 import { HugeiconsIcon } from '@hugeicons/react'
 import ChevronDown from '@hugeicons/core-free-icons/ChevronDownIcon'
-import { useRepositoryCoordinates } from '#/hooks/use-repository-coordinates'
 import { useEntryActions } from '#/features/content/use-entry-actions'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEntryReader } from '#/features/content/use-entry-reader'
 import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
-import {
-  keepPreviousData,
-  useQueryClient,
-  useQuery,
-} from '@tanstack/react-query'
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { getRouteApi, useRouter } from '@tanstack/react-router'
 
 import { isContentField } from '#/lib/content-field'
-import { notifyError } from '#/lib/notifications'
 import { ErrorAlert } from '#/components/error-alert'
 import {
   AlertDialog,
@@ -62,58 +56,118 @@ import { Field, FieldLabel } from '#/components/ui/field'
 import { Input } from '#/components/ui/input'
 import { CollectionTable } from '#/features/collections/collection-table'
 import { collectionViewModel } from '#/features/collections/collection-model'
-import { getCollection } from '#/client/api/collections'
-import { createCollectionFolder } from '#/client/api/entry-write'
-import { collectionQueryOptions } from '#/client/queries/content'
-import { queryKeys } from '#/client/queries/keys'
+import {
+  collectionRows,
+  type CollectionItem,
+  type CollectionSchema,
+} from '#/features/collections/collection-data'
+import { configuredMediaSchemas } from '#/shared/configuration-content'
+import { useRepository } from '#/features/repository/repository-context'
+import { useHeldView } from '#/features/repository/use-held-view'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import {
+  refusalMessage,
+  useRepoView,
+  type CollectionPage as CollectionView,
+  type Frozen,
+  type Projection,
+} from '#/place'
 
-type CollectionData = Awaited<ReturnType<typeof getCollection>>
-type CollectionItem = CollectionData['contents'][number]
+type FileItem = Extract<CollectionItem, { type: 'file' }>
 
-interface ExpandedCollection {
+/** Rows per page of the `collection` view (§5.3: at most 100). */
+export const COLLECTION_PAGE = 25
+/** The first page of an expanded folder in the tree layout. */
+const FOLDER_PAGE = 100
+
+export interface CollectionSorting {
+  id: string
+  desc: boolean
+}
+
+interface ExpandedFolder {
+  directory: string
   loading: boolean
   contents?: CollectionItem[]
   parseErrorPaths?: string[]
-  request?: { path: string; locale?: string }
+  error?: string
 }
 
 const Route = getRouteApi('/github/$owner/$repo/$branch/collection/$name')
 
-export function CollectionPage({
-  data: loaded,
+function viewLocale(collection: CollectionSchema) {
+  return collection.i18n && collection.locale
+    ? { tag: 'Some' as const, value: collection.locale }
+    : { tag: 'None' as const }
+}
+
+/** One expanded folder of the tree: its own page of the `collection` view. */
+function CollectionFolder({
+  collection,
+  directory,
+  onChange,
 }: {
-  data: Awaited<ReturnType<typeof getCollection>>
+  collection: CollectionSchema
+  directory: string
+  onChange: (state: Omit<ExpandedFolder, 'directory'>) => void
+}) {
+  const view = useRepoView('collection', {
+    branch: useRepository().branch,
+    name: collection.name,
+    folder: directory,
+    locale: viewLocale(collection),
+    search: '',
+    sort: '',
+    dir: { tag: 'Asc' },
+    page: 0,
+    size: FOLDER_PAGE,
+  })
+  const report = useRef(onChange)
+  report.current = onChange
+  useEffect(() => {
+    if (view.status === 'ready')
+      report.current({
+        loading: false,
+        error: undefined,
+        ...collectionRows(collection, view.value.items),
+      })
+    else if (view.status === 'refused')
+      report.current({ loading: false, error: refusalMessage(view.refusal) })
+    else if (view.status === 'ended')
+      report.current({ loading: false, error: 'The repository closed' })
+  }, [view, collection])
+  return null
+}
+
+export function CollectionPage({
+  collection,
+}: {
+  collection: CollectionSchema
 }) {
   const { t: _t } = useUiMessages()
 
-  const params = useRepositoryCoordinates(Route.useParams())
+  const params = Route.useParams()
   const search = Route.useSearch()
-  const { collectionLocale } = Route.useRouteContext()
+  const { collectionLocale, authentication } = Route.useRouteContext()
+  const userId = authentication.user?.id
+  const repository = useRepository()
   const router = useRouter()
-  const queryClient = useQueryClient()
   const entryActions = useEntryActions()
-  const auth = useQuery(authenticationQueryOptions())
-  const collectionQuery = useQuery({
-    ...collectionQueryOptions({
-      ...params,
-      path: search.path,
-      locale: collectionLocale,
-    }),
-    placeholderData: keepPreviousData,
-  })
-  const data = collectionQuery.data ?? loaded
-  const isFetching = collectionQuery.isFetching
-  const preferenceScope = `collection:${JSON.stringify([repositoryIdentityKey(params), params.branch, params.name])}`
+  const media = useMemo(
+    () => configuredMediaSchemas(repository.configuration ?? {}),
+    [repository.configuration],
+  )
+  const preferenceScope = `collection:${JSON.stringify([repository.repoId, params.branch, params.name])}`
   const restored = useRef<string | null>(null)
   useEffect(() => {
-    if (!auth.data?.user) return
-    const scope = JSON.stringify([auth.data.user.id, preferenceScope])
+    if (!userId) return
+    const scope = JSON.stringify([userId, preferenceScope])
     if (restored.current === scope) return
     restored.current = scope
     const remembered = collectionLocalePreference(
-      auth.data.user.id,
+      userId,
       preferenceScope,
-      data.collection.i18n,
+      collection.i18n,
     )
     if (remembered && search.locale === undefined) {
       void router.navigate({
@@ -123,29 +177,21 @@ export function CollectionPage({
         resetScroll: false,
       })
     }
-  }, [
-    auth.data?.user?.id,
-    preferenceScope,
-    search.locale,
-    data.collection.i18n,
-    router,
-  ])
+  }, [userId, preferenceScope, search.locale, collection.i18n, router])
   const fields = useMemo(
     () =>
-      Array.isArray(data.collection.fields)
-        ? data.collection.fields.filter(isContentField)
+      Array.isArray(collection.fields)
+        ? collection.fields.filter(isContentField)
         : [],
-    [data.collection.fields],
+    [collection.fields],
   )
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [parseErrorsOpen, setParseErrorsOpen] = useState(false)
-  const [refreshingFiles, setRefreshingFiles] = useState(false)
   const [folder, setFolder] = useState('')
-  const folderCreation = useOperation<
-    Awaited<ReturnType<typeof createCollectionFolder>>
-  >(operationKey('collection-folder', params))
+  const folderCreation = useRepoOperation('folder.create')
+  const refresh = useRepoOperation('cache.refresh')
   const [entrySaving, setSaving] = useState(false)
-  const saving = entrySaving || folderCreation.pending
+  const saving = entrySaving || folderCreation.busy
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -153,35 +199,25 @@ export function CollectionPage({
       mounted.current = false
     }
   }, [])
-  const [expanded, setExpanded] = useState<
-    Partial<Record<string, ExpandedCollection>>
-  >({})
-  const refreshScope = JSON.stringify([params, search.path, collectionLocale])
-  const currentRefreshScope = useRef(refreshScope)
-  currentRefreshScope.current = refreshScope
-  useEffect(() => setRefreshingFiles(false), [refreshScope])
-  const [renaming, setRenaming] = useState<
-    Extract<CollectionItem, { type: 'file' }> | undefined
-  >()
-  const [deleting, setDeleting] = useState<
-    Extract<CollectionItem, { type: 'file' }> | undefined
-  >()
-  const [promoting, setPromoting] = useState<
-    Extract<CollectionItem, { type: 'file' }> | undefined
-  >()
+  const [renaming, setRenaming] = useState<FileItem | undefined>()
+  const [deleting, setDeleting] = useState<FileItem | undefined>()
+  const [promoting, setPromoting] = useState<FileItem | undefined>()
   const [renamedFilename, setRenamedFilename] = useState('')
   const view =
-    data.collection.view &&
-    typeof data.collection.view === 'object' &&
-    !Array.isArray(data.collection.view)
-      ? data.collection.view
+    collection.view &&
+    typeof collection.view === 'object' &&
+    !Array.isArray(collection.view)
+      ? collection.view
       : undefined
   const tableModel = useMemo(
-    () =>
-      collectionViewModel({ fields, filename: data.collection.filename, view }),
-    [data.collection.filename, fields, view],
+    () => collectionViewModel({ fields, filename: collection.filename, view }),
+    [collection.filename, fields, view],
   )
   const [tableSearch, setTableSearch] = useState(tableModel.initial.search)
+  const [sorting, setSorting] = useState<CollectionSorting[]>(
+    tableModel.initial.sorting,
+  )
+  const [pageIndex, setPageIndex] = useState(0)
   const nodeView =
     view?.node && typeof view.node === 'object' && !Array.isArray(view.node)
       ? view.node
@@ -189,97 +225,144 @@ export function CollectionPage({
   const nodeFilename =
     typeof nodeView?.filename === 'string' ? nodeView.filename : undefined
 
+  const [expanded, setExpanded] = useState<
+    Partial<Record<string, ExpandedFolder>>
+  >({})
   useEffect(() => {
     setExpanded({})
     setTableSearch(tableModel.initial.search)
-  }, [
-    data.collection.name,
-    data.collection.path,
-    params.branch,
-    params.owner,
-    params.repo,
-    tableModel.initial.search,
-  ])
-
+    setSorting(tableModel.initial.sorting)
+    setPageIndex(0)
+  }, [collection.name, collection.path, params.branch, tableModel.initial])
   useEffect(() => {
     setExpanded({})
-  }, [data.collection.locale])
+  }, [collection.locale])
 
-  const currentDirectory = search.path ?? data.collection.rootPath
+  const query = useDeferredValue(tableSearch)
+  const [sort] = sorting
+  const live = useRepoView('collection', {
+    branch: params.branch,
+    name: collection.name,
+    folder: collection.path,
+    locale: viewLocale(collection),
+    search: query,
+    sort: sort?.id ?? '',
+    dir: sort?.desc ? { tag: 'Desc' } : { tag: 'Asc' },
+    page: pageIndex,
+    size: COLLECTION_PAGE,
+  })
+  const held = useHeldView(live)
+  const isFetching = held.fetching
+  const page = useMemo(
+    () =>
+      held.value
+        ? collectionRows(collection, held.value.items)
+        : { contents: [], parseErrorPaths: [] },
+    [held.value, collection],
+  )
+
+  /** Previews a change of one row of the shown page; the Repo's reply reconciles it. */
+  const projectRows = useCallback(
+    (
+      change: (
+        items: Frozen<CollectionView>['items'],
+      ) => Frozen<CollectionView>['items'],
+    ) =>
+      live.status === 'ready'
+        ? (projection: Projection) => {
+            const items = change(live.value.items)
+            projection.value(live.subscription, {
+              tag: 'Ok',
+              value: {
+                items: items as CollectionView['items'],
+                total:
+                  live.value.total -
+                  BigInt(live.value.items.length - items.length),
+              },
+            })
+          }
+        : undefined,
+    [live],
+  )
+  const withoutPath = (path: string) =>
+    projectRows((items) =>
+      items.filter((item) => item.tag !== 'Entry' || item.values[0] !== path),
+    )
+  const renamedPath = (path: string) => (destination: string) =>
+    projectRows((items) =>
+      items.map((item) =>
+        item.tag === 'Entry' && item.values[0] === path
+          ? { tag: 'Entry', values: [destination, item.values[1]] }
+          : item,
+      ),
+    )!
+
+  const currentDirectory = search.path ?? collection.rootPath
   const creatorHref = useCallback(
     (parent = currentDirectory) => {
       const pathname = `/github/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/${encodeURIComponent(params.branch)}/collection/${encodeURIComponent(params.name)}/new`
-      const creationLocale = data.collection.locale ?? undefined
+      const creationLocale = collection.locale ?? undefined
       const query = new URLSearchParams({
-        ...(parent !== data.collection.rootPath ? { parent } : {}),
+        ...(parent !== collection.rootPath ? { parent } : {}),
         ...(creationLocale ? { locale: creationLocale } : {}),
       })
       return `${pathname}${query.size ? '?' + query : ''}`
     },
-    [params, data.collection, currentDirectory],
+    [params, collection, currentDirectory],
   )
 
+  const readEntry = useEntryReader()
+  const duplicateSource = useMemo(
+    () => ({
+      configuration: repository.configuration ?? undefined,
+      entry: (path: string) => readEntry(params.name, path),
+      collection: async () => ({
+        ...collection,
+        list: Boolean(collection.list),
+      }),
+    }),
+    [repository.configuration, readEntry, params.name, collection],
+  )
   const duplicateEntry = useDuplicateEntry(
     params,
-    data.collection.locale ?? undefined,
-    data.collection,
+    duplicateSource,
+    collection.locale ?? undefined,
   )
 
   const toggleTreeEntry = useCallback(
     async (entry: CollectionItem) => {
       if (entry.type !== 'dir' && !entry.isNode) return
-      const key = entry.path
-      const current = expanded[key]
-      if (current?.contents) return
+      if (expanded[entry.path]?.contents) return
       setExpanded((values) => ({
         ...values,
-        [key]: { loading: true },
+        [entry.path]: {
+          directory: entry.type === 'file' ? entry.parentPath : entry.path,
+          loading: true,
+        },
       }))
-      try {
-        const request = {
-          locale: data.collection.locale ?? undefined,
-          path: entry.type === 'file' ? entry.parentPath : entry.path,
-        }
-        const result = await queryClient.ensureQueryData(
-          collectionQueryOptions({
-            ...params,
-            ...request,
-          }),
-        )
-        setExpanded((values) => ({
-          ...values,
-          [key]: {
-            loading: false,
-            contents: result.contents,
-            parseErrorPaths: result.parseErrorPaths,
-            request,
-          },
-        }))
-      } catch (cause) {
-        setExpanded((values) => ({
-          ...values,
-          [key]: { loading: false },
-        }))
-        throw cause
-      }
     },
-    [expanded, queryClient, params, data.collection.locale],
+    [expanded],
+  )
+  const folderChanged = useCallback(
+    (path: string) => (state: Omit<ExpandedFolder, 'directory'>) =>
+      setExpanded((values) =>
+        values[path]
+          ? { ...values, [path]: { ...values[path], ...state } }
+          : values,
+      ),
+    [],
   )
 
-  async function promoteToNode(
-    entry: Extract<CollectionItem, { type: 'file' }>,
-  ) {
+  async function promoteToNode(entry: FileItem) {
     if (!nodeFilename || !entry.sha) return
-    const extension = data.collection.extension
-      ? `.${data.collection.extension}`
-      : ''
+    const extension = collection.extension ? `.${collection.extension}` : ''
     const schema = {
       type: 'collection',
-      path: data.collection.rootPath,
-      i18n: data.collection.i18n,
+      path: collection.rootPath,
+      i18n: collection.i18n,
     }
     const parsed =
-      data.collection.i18n?.scheme === 'files'
+      collection.i18n?.scheme === 'files'
         ? parseLocalizedPath(schema, entry.path)
         : undefined
     const canonical = parsed?.canonical ?? entry.path
@@ -290,15 +373,18 @@ export function CollectionPage({
     const newPath = localizedPath(
       schema,
       `${basePath}/${nodeFilename}`,
-      parsed?.locale ?? data.collection.locale ?? '',
+      parsed?.locale ?? collection.locale ?? '',
     )
     const origin = router.state.location.href
     try {
       setSaving(true)
       const result = await entryActions.changePath(
-        { ...params, path: entry.path },
+        { branch: params.branch, name: params.name, path: entry.path },
         entry.sha,
         { newPath },
+        undefined,
+        undefined,
+        renamedPath(entry.path),
       )
       if (
         result === null ||
@@ -306,7 +392,6 @@ export function CollectionPage({
         router.state.location.href !== origin
       )
         return
-      refreshQueries(queryClient, [queryKeys.branch(params)])
       setPromoting(undefined)
       void router.navigate({ to: creatorHref(basePath) })
     } catch {
@@ -318,29 +403,21 @@ export function CollectionPage({
 
   async function createFolder() {
     const origin = router.state.location.href
-    const submittedFolder = folder
-    const parent = currentDirectory
     try {
-      await folderCreation.run({
-        failureMessage: _t({ message: 'Could not create folder.' }),
-        successMessage: _t({ message: 'Folder created' }),
-        coordinates: params,
-        paths: [joinGitPath(parent, submittedFolder, '.gitkeep')],
-        run: () =>
-          createCollectionFolder({
-            ...params,
-            parent,
-            folder: submittedFolder,
-            locale: data.collection.locale ?? undefined,
-          }),
-        confirmed: async (_result, active) => {
-          if (!active()) return
-          refreshQueries(queryClient, [queryKeys.branch(params)])
-          if (!mounted.current || router.state.location.href !== origin) return
-          setCreatingFolder(false)
-          setFolder('')
+      await folderCreation.run(
+        {
+          branch: params.branch,
+          collection: params.name,
+          path: joinGitPath(currentDirectory, folder),
         },
-      })
+        {
+          failureMessage: _t({ message: 'Could not create folder.' }),
+          successMessage: _t({ message: 'Folder created' }),
+        },
+      )
+      if (!mounted.current || router.state.location.href !== origin) return
+      setCreatingFolder(false)
+      setFolder('')
     } catch {
       // The action boundary reports this failure.
     }
@@ -351,9 +428,12 @@ export function CollectionPage({
     setSaving(true)
     try {
       const renamed = await entryActions.changeName(
-        { ...params, path: renaming.path },
+        { branch: params.branch, name: params.name, path: renaming.path },
         renaming.sha,
         renamedFilename.trim(),
+        undefined,
+        undefined,
+        renamedPath(renaming.path),
       )
       if (renamed !== null) setRenaming(undefined)
     } catch {
@@ -367,8 +447,11 @@ export function CollectionPage({
     setSaving(true)
     try {
       await entryActions.remove(
-        { ...params, path: deleting.path },
+        { branch: params.branch, name: params.name, path: deleting.path },
         deleting.sha,
+        undefined,
+        undefined,
+        withoutPath(deleting.path),
       )
       setDeleting(undefined)
     } catch {
@@ -402,8 +485,8 @@ export function CollectionPage({
       tableModel.layout === 'tree' &&
       (entry.type === 'dir' ||
         entry.isNode ||
-        Boolean(nodeFilename && data.collection.operations.rename)),
-    [tableModel.layout, nodeFilename, data.collection.operations.rename],
+        Boolean(nodeFilename && collection.operations.rename)),
+    [tableModel.layout, nodeFilename, collection.operations.rename],
   )
 
   const addChild = useCallback(
@@ -412,7 +495,7 @@ export function CollectionPage({
         entry.type === 'file' &&
         !entry.isNode &&
         nodeFilename &&
-        data.collection.operations.rename
+        collection.operations.rename
       ) {
         setPromoting(entry)
         return
@@ -421,93 +504,47 @@ export function CollectionPage({
         to: creatorHref(entry.type === 'file' ? entry.parentPath : entry.path),
       })
     },
-    [nodeFilename, data.collection.operations.rename, router, creatorHref],
+    [nodeFilename, collection.operations.rename, router, creatorHref],
   )
 
-  const startRename = useCallback(
-    (entry: Extract<CollectionItem, { type: 'file' }>) => {
-      setRenaming(entry)
-      setRenamedFilename(entry.name)
-    },
-    [],
-  )
+  const startRename = useCallback((entry: FileItem) => {
+    setRenaming(entry)
+    setRenamedFilename(entry.name)
+  }, [])
   const parseErrorPaths = [
     ...new Set([
-      ...data.parseErrorPaths,
+      ...page.parseErrorPaths,
       ...Object.values(expanded).flatMap(
         (entry) => entry?.parseErrorPaths ?? [],
       ),
     ]),
   ]
-
+  const refreshingFiles = refresh.busy
   async function refreshFiles() {
-    setRefreshingFiles(true)
-    const scope = refreshScope
-    const requests = [
-      { ...params, path: search.path, locale: collectionLocale },
-      ...Object.values(expanded).flatMap((entry) =>
-        entry?.request && entry.parseErrorPaths?.length
-          ? [{ ...params, ...entry.request }]
-          : [],
-      ),
-    ]
-    const uniqueRequests = new Map(
-      requests.map((request) => [
-        JSON.stringify(collectionQueryOptions(request).queryKey),
-        request,
-      ]),
-    )
-    const results = await Promise.allSettled(
-      [...uniqueRequests.values()].map(async (request) => {
-        const queryKey = collectionQueryOptions(request).queryKey
-        await queryClient.cancelQueries({ queryKey, exact: true })
-        const result = await getCollection({ ...request, forceRefresh: true })
-        queryClient.setQueryData(queryKey, result)
-        if (mounted.current && currentRefreshScope.current === scope) {
-          setExpanded((values) =>
-            Object.fromEntries(
-              Object.entries(values).map(([key, entry]) => [
-                key,
-                entry?.request &&
-                JSON.stringify(
-                  collectionQueryOptions({ ...params, ...entry.request })
-                    .queryKey,
-                ) === JSON.stringify(queryKey)
-                  ? {
-                      ...entry,
-                      contents: result.contents,
-                      parseErrorPaths: result.parseErrorPaths,
-                    }
-                  : entry,
-              ]),
-            ),
-          )
-        }
-      }),
-    )
-    if (mounted.current && currentRefreshScope.current === scope) {
-      setRefreshingFiles(false)
-      const failed = results.find((result) => result.status === 'rejected')
-      if (failed?.status === 'rejected')
-        notifyError(failed.reason, _t({ message: 'Could not refresh files.' }))
+    try {
+      await refresh.run(
+        { branch: params.branch, scope: { tag: 'Content' } },
+        { failureMessage: _t({ message: 'Could not refresh files.' }) },
+      )
+    } catch {
+      // The action boundary reports this failure.
     }
   }
+  const failedFolder = Object.entries(expanded).find(
+    ([, state]) => state?.error,
+  )
 
   return (
     <CollectionLayout>
       <CollectionHeader
-        collection={data.collection}
+        collection={collection}
         params={params}
         filter={tableSearch}
         onFilterChange={setTableSearch}
         refreshing={isFetching}
         locale={collectionLocale}
         onLocaleChange={(locale) => {
-          rememberTranslationPreference(
-            auth.data?.user?.id,
-            preferenceScope,
-            locale,
-          )
+          rememberTranslationPreference(userId, preferenceScope, locale)
           void router.navigate({
             to: '.',
             search: { ...search, locale },
@@ -518,9 +555,7 @@ export function CollectionPage({
           setFolder('')
           setCreatingFolder(true)
         }}
-        createHref={
-          data.collection.operations.create ? creatorHref() : undefined
-        }
+        createHref={collection.operations.create ? creatorHref() : undefined}
       />
 
       <Dialog
@@ -538,7 +573,7 @@ export function CollectionPage({
               <UiTrans>Create a folder</UiTrans>
             </DialogTitle>
             <DialogDescription>
-              <UiTrans>Choose a path under {data.collection.path}.</UiTrans>
+              <UiTrans>Choose a path under {collection.path}.</UiTrans>
             </DialogDescription>
           </DialogHeader>
           <form
@@ -664,37 +699,63 @@ export function CollectionPage({
         </Collapsible>
       ) : null}
 
-      <div aria-busy={isFetching} inert={collectionQuery.isPlaceholderData}>
+      {Object.entries(expanded).map(([path, state]) =>
+        state ? (
+          <CollectionFolder
+            key={path}
+            collection={collection}
+            directory={state.directory}
+            onChange={folderChanged(path)}
+          />
+        ) : null,
+      )}
+      <div aria-busy={isFetching} inert={isFetching}>
         <CollectionTable
-          collection={data.collection}
-          locale={data.collection.locale ?? undefined}
-          key={`${params.owner}:${params.repo}:${params.branch}:${data.collection.name}:${data.collection.path}`}
+          collection={collection}
+          locale={collection.locale ?? undefined}
+          key={`${params.owner}:${params.repo}:${params.branch}:${collection.name}:${collection.path}`}
+          rowCount={Number(held.value?.total ?? 0n)}
+          sorting={sorting}
+          onSortingChange={(next) => {
+            setSorting(next)
+            setPageIndex(0)
+          }}
+          pageIndex={pageIndex}
+          onPageChange={setPageIndex}
           canAddChild={canAddChild}
-          canCreate={data.collection.operations.create}
-          canDelete={data.collection.operations.delete}
-          canRename={data.collection.operations.rename}
+          canCreate={collection.operations.create}
+          canDelete={collection.operations.delete}
+          canRename={collection.operations.rename}
           children={childRows}
-          data={data.contents}
-          directory={data.collection.path}
+          data={page.contents}
           loading={loadingRows}
-          media={data.media}
+          media={media}
           model={tableModel}
           repository={params}
           search={tableSearch}
-          onSearchChange={setTableSearch}
+          onSearchChange={(next) => {
+            setTableSearch(next)
+            setPageIndex(0)
+          }}
           onAddChild={addChild}
           onDuplicate={duplicateEntry}
           onDelete={setDeleting}
           onExpand={toggleTreeEntry}
           readError={
-            collectionQuery.error
+            held.refusal
               ? {
-                  message: _t({
-                    message:
-                      'Could not load this language. Previous results are still shown.',
-                  }),
-                  onRetry: () => void collectionQuery.refetch(),
-                  retrying: isFetching,
+                  message:
+                    held.refusal === 'ended'
+                      ? _t({ message: 'The repository closed.' })
+                      : refusalMessage(held.refusal),
+                }
+              : undefined
+          }
+          failedFolder={
+            failedFolder
+              ? {
+                  path: failedFolder[0],
+                  message: failedFolder[1]!.error!,
                 }
               : undefined
           }

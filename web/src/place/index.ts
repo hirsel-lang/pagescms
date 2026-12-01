@@ -33,6 +33,7 @@ export {
   useDirectoryView,
   useRepoCall,
   useRepoView,
+  useRepoRead,
   type CallState,
   type RunOptions,
   type ViewState,

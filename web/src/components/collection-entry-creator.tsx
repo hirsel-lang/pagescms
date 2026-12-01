@@ -17,12 +17,6 @@ import {
   FieldValidationProvider,
   useFieldValidation,
 } from '#/features/editor/fields/field-validation'
-import {
-  confirmContentWrite,
-  refreshContent,
-  useContentActivity,
-  useContentMutation,
-} from '#/features/content/content-mutations'
 import { getEntryTitle } from '#/features/editor/entry-title'
 import { useCommitMessage } from '#/features/editor/commit-message-dialog'
 import { useUnsavedWarning } from '#/hooks/use-unsaved-warning'
@@ -36,7 +30,6 @@ import {
   DraftSaveButton,
 } from '#/features/drafts/draft-save-button'
 import { useMemo, useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 
 import { StructuredContentField } from '#/components/structured-content-field'
@@ -53,19 +46,21 @@ import { Input } from '#/components/ui/input'
 import { Textarea } from '#/components/ui/textarea'
 import { buildEntryBreadcrumb } from '#/features/editor/entry-breadcrumb'
 import { EntryPageHeader } from '#/features/editor/entry-page-header'
-import type { getCollection } from '#/client/api/collections'
-import {
-  createRawCollectionEntry,
-  createStructuredCollectionEntry,
-} from '#/client/api/entry-write'
+import type {
+  CollectionMedia,
+  CollectionSchema,
+} from '#/features/collections/collection-data'
+import { creationPath, serializeEntry } from '#/features/content/entry-data'
+import { useRepository } from '#/features/repository/repository-context'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import { textPatches } from '#/features/drafts/draft-text'
+import { notifyError } from '#/lib/notifications'
 import {
   collectionCreationDraft,
   creationCodec,
 } from '#/features/drafts/collection-creation'
 
 import type { JsonObject, JsonValue } from '#/shared/json'
-
-type CollectionData = Awaited<ReturnType<typeof getCollection>>
 
 interface CollectionEntryCreatorProps {
   coordinates: {
@@ -74,7 +69,7 @@ interface CollectionEntryCreatorProps {
     branch: string
     name: string
   }
-  initial: CollectionData
+  initial: { collection: CollectionSchema; media: CollectionMedia }
   parent?: string
 }
 
@@ -88,10 +83,16 @@ export function CollectionEntryCreator({
   const { t: _t } = useUiMessages()
 
   const router = useRouter()
-  const queryClient = useQueryClient()
+  const { configuration } = useRepository()
+  const put = useRepoOperation('draft.put')
+  const create = useRepoOperation('entry.create')
   const commitMessage = useCommitMessage(initial.collection.allowCustomMessage)
   const { fields, schema, initialValue } = useMemo(
-    () => collectionCreationDraft(initial.collection),
+    () =>
+      collectionCreationDraft({
+        ...initial.collection,
+        list: Boolean(initial.collection.list),
+      }),
     [initial.collection],
   )
 
@@ -157,14 +158,9 @@ export function CollectionEntryCreator({
     draft.setValue((current) => ({ ...current, source: value }))
   const setFilename = (value: string) =>
     draft.setValue((current) => ({ ...current, filename: value }))
-  const mutation = useContentMutation<
-    | Awaited<ReturnType<typeof createStructuredCollectionEntry>>
-    | Awaited<ReturnType<typeof createRawCollectionEntry>>
-  >()
-  const activity = useContentActivity(coordinates, draft.session?.id)
-  const saving = messagePending || activity.pending
+  const saving = messagePending || create.busy
   useUnsavedWarning(draft.dirty || saving)
-  const error = mutation.error ?? activity.error
+  const [error, setError] = useState<unknown>(null)
   const validation = useFieldValidation(
     fields,
     initial.media,
@@ -184,7 +180,7 @@ export function CollectionEntryCreator({
   })
 
   async function createEntry() {
-    if (requestLock.current || activity.pending || !draft.session) return
+    if (requestLock.current || saving || !draft.session || !entryId) return
     if (
       fields.length &&
       !validation.validate(draft.session.getSnapshot().value.content)
@@ -192,65 +188,75 @@ export function CollectionEntryCreator({
       return
     requestLock.current = true
     setMessagePending(true)
+    setError(null)
     const session = draft.session
     const origin = router.state.location.href
+    const key = { branch: coordinates.branch, entry_id: entryId }
+    /** The revision holding the file text while the form is not stored back. */
+    let fileRev: bigint | undefined
     try {
       const message = await commitMessage.request()
       if (message === null) return
+      await session.flush()
       const submitted = session.getSnapshot().value
       if (fields.length && !validation.validate(submitted.content)) return
-      const input = {
-        message,
-        ...coordinates,
-        parent: creationParent,
+      const schema = initial.collection.schema
+      const path = creationPath(
+        schema,
+        creationParent,
         locale,
-        ...(initial.collection.filenameField
+        initial.collection.filenameField
           ? { filename: submitted.filename }
-          : {}),
-      }
-      await mutation.run({
-        id: session.id,
-        coordinates,
-        parent: creationParent,
-        kind: 'create',
-        handledError: (failure) => draft.reportSaveError(failure),
-        locale: locale || undefined,
-        title: getEntryTitle({
-          content: submitted.content,
-          filename: submitted.filename || remainingT({ message: 'New entry' }),
-          primaryField: initial.collection.primaryField,
-          schema: initial.collection,
-        }),
-        fields: fields.length ? submitted.content : undefined,
-        prepare: () => session.flush(),
-        run: () =>
-          fields.length
-            ? createStructuredCollectionEntry({
-                ...input,
-                content: submitted.content,
-              })
-            : createRawCollectionEntry({
-                ...input,
-                source: submitted.source,
-              }),
-        confirmed: async (result, isActiveAccount) => {
-          if (isActiveAccount())
-            confirmContentWrite(queryClient, coordinates, result)
-          if (isActiveAccount()) refreshContent(queryClient, coordinates)
-          if (isActiveAccount() && router.state.location.href === origin)
-            await router.navigate({
-              href: result.entry
-                ? `${collectionHref}/entry/${result.path.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`
-                : collectionHref,
-            })
-          // The entry exists now; its creation draft has served its purpose.
-          await session.discard()
+          : { content: fields.length ? submitted.content : {} },
+      )
+      const text = fields.length
+        ? serializeEntry(
+            configuration ?? {},
+            schema,
+            submitted.content,
+            undefined,
+          )
+        : submitted.source
+      // The Repo commits the draft's text: store the file over the form, then create from it.
+      const failureMessage = _t({ message: 'Could not create the entry.' })
+      let rev = session.getSnapshot().rev
+      for (const patch of textPatches(text))
+        rev = await put.run(
+          { key, expected_rev: rev, patch },
+          { failureMessage },
+        )
+      fileRev = rev
+      await create.run(
+        { key, rev, path, message: message || undefined },
+        {
+          failureMessage,
+          successMessage: _t({ message: 'Entry created' }),
         },
-      })
+      )
+      fileRev = undefined
+      if (router.state.location.href === origin)
+        await router.navigate({
+          href: `${collectionHref}/entry/${path.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`,
+        })
     } catch (cause) {
+      setError(cause)
       validation.accept(cause)
-      /* Recovery remains in the draft and mutation cache. */
+      if (!(cause instanceof Error && 'refusal' in cause))
+        notifyError(cause, _t({ message: 'Could not create the entry.' }))
     } finally {
+      // A refused create leaves the form stored as it was typed.
+      if (fileRev !== undefined) {
+        let rev = fileRev
+        for (const patch of textPatches(
+          session.codec.encode(session.getSnapshot().value),
+        ))
+          rev = await put
+            .run(
+              { key, expected_rev: rev, patch },
+              { failureMessage: _t({ message: 'Could not store the draft.' }) },
+            )
+            .catch(() => rev)
+      }
       requestLock.current = false
       setMessagePending(false)
     }

@@ -3,35 +3,23 @@ import {
   CollectionDataRow,
   CollectionTableLayout,
 } from './collection-table-layout'
-import { isRecord } from '#/shared/json'
 import {
   Trans as UiTrans,
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
-import {
-  optimisticRows,
-  useContentJobs,
-} from '#/features/content/content-mutations'
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react'
-import type { Dispatch, SetStateAction } from 'react'
-import { useQueries, useQuery } from '@tanstack/react-query'
+import { Fragment, memo, useEffect, useMemo } from 'react'
 import {
   columnFilteringFeature,
   columnVisibilityFeature,
   createColumnHelper,
   createExpandedRowModel,
-  createFilteredRowModel,
-  createPaginatedRowModel,
-  createSortedRowModel,
   FlexRender,
-  filterFn_includesString,
   globalFilteringFeature,
   rowExpandingFeature,
   rowPaginationFeature,
   rowSortingFeature,
-  sortFn_alphanumeric,
   tableFeatures,
   useTable,
 } from '@tanstack/react-table'
@@ -61,33 +49,22 @@ import {
   PaginationItem,
   PaginationLink,
 } from '#/components/ui/pagination'
-import {
-  TableBody,
-  TableCell,
-  TableErrorRow,
-  TableRow,
-} from '#/components/ui/table'
-import type { getCollection } from '#/client/api/collections'
-import { selectedReferencesQueryOptions } from '#/client/queries/references'
-import { authenticationQueryOptions } from '#/client/queries/session'
+import { TableBody, TableCell, TableRow } from '#/components/ui/table'
 import { cn } from 'cn'
-import { collectionQueryOptions } from '#/client/queries/content'
+import type { JsonValue } from '#/shared/json'
+import type {
+  CollectionItem,
+  CollectionMedia,
+  CollectionSchema,
+} from './collection-data'
+import { COLLECTION_PAGE, type CollectionSorting } from './collection-page'
 
-import {
-  CollectionCell,
-  CollectionReferenceLabels,
-  collectionReferenceValues,
-} from './collection-cell'
-import {
-  collectionFluidColumn,
-  collectionValue,
-  rowSearchValue,
-} from './collection-model'
+import { CollectionCell } from './collection-cell'
+import { collectionFluidColumn, collectionValue } from './collection-model'
 
 import type { CollectionViewModel } from './collection-model'
 
-type CollectionData = Awaited<ReturnType<typeof getCollection>>
-export type CollectionItem = CollectionData['contents'][number]
+export type { CollectionItem }
 type FileItem = Extract<CollectionItem, { type: 'file' }>
 
 interface RepositoryCoordinates {
@@ -103,42 +80,13 @@ const features = tableFeatures({
   columnVisibilityFeature,
   columnFilteringFeature,
   globalFilteringFeature,
-  filteredRowModel: createFilteredRowModel(),
-  filterFns: { includesString: filterFn_includesString },
   rowSortingFeature,
-  sortedRowModel: createSortedRowModel(),
-  sortFns: { alphanumeric: sortFn_alphanumeric },
   rowExpandingFeature,
   expandedRowModel: createExpandedRowModel(),
   rowPaginationFeature,
-  paginatedRowModel: createPaginatedRowModel(),
 })
 
 const helper = createColumnHelper<typeof features, CollectionItem>()
-
-function referenceSettings(column: CollectionViewModel['columns'][number]) {
-  if (column.type !== 'reference' || !isRecord(column.field.options)) return
-  const options = column.field.options
-  const collection =
-    typeof options.collection === 'string' ? options.collection : ''
-  if (!collection) return
-  const search = typeof options.search === 'string' ? options.search : 'name'
-  return {
-    collection,
-    valueTemplate: typeof options.value === 'string' ? options.value : '{path}',
-    labelTemplate: typeof options.label === 'string' ? options.label : '{name}',
-    searchFields: search
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean),
-  }
-}
-
-function batches<T>(values: T[], size: number) {
-  return Array.from({ length: Math.ceil(values.length / size) }, (_, index) =>
-    values.slice(index * size, (index + 1) * size),
-  )
-}
 
 function entryValue(entry: CollectionItem, path: string) {
   if (entry.type === 'dir') return
@@ -158,7 +106,6 @@ export function CollectionTable({
   collection,
   locale,
   data,
-  directory,
   model,
   repository,
   media,
@@ -175,15 +122,20 @@ export function CollectionTable({
   onDelete,
   search,
   onSearchChange,
+  rowCount,
+  sorting,
+  onSortingChange,
+  pageIndex,
+  onPageChange,
   readError,
+  failedFolder,
 }: {
-  collection: CollectionData['collection']
+  collection: CollectionSchema
   locale?: string
   data: CollectionItem[]
-  directory: string
   model: CollectionViewModel
   repository: RepositoryCoordinates
-  media: CollectionData['media']
+  media: CollectionMedia
   children: Partial<Record<string, CollectionItem[]>>
   loading: ReadonlySet<string>
   canCreate: boolean
@@ -196,100 +148,23 @@ export function CollectionTable({
   onRename: (entry: FileItem) => void
   onDelete: (entry: FileItem) => void
   search: string
-  onSearchChange: Dispatch<SetStateAction<string>>
-  readError?: { message: string; onRetry: () => void; retrying: boolean }
+  onSearchChange: (search: string) => void
+  /** Rows on every page of the view; the table shows one page of them. */
+  rowCount: number
+  sorting: CollectionSorting[]
+  onSortingChange: (sorting: CollectionSorting[]) => void
+  pageIndex: number
+  onPageChange: (page: number) => void
+  readError?: { message: string }
+  /** An expanded folder whose rows could not be read. */
+  failedFolder?: { path: string; message: string }
 }) {
   const { t: _t, i18n: tableI18n } = useUiMessages()
-  const [failedEntry, setFailedEntry] = useState<CollectionItem | null>(null)
-
-  const jobs = useContentJobs(repository)
-  const pendingJobs = useMemo(
-    () =>
-      jobs
-        .filter((entry) => entry.status === 'pending')
-        .flatMap((entry) => (entry.job ? [entry.job] : [])),
-    [jobs],
+  const displayData = useMemo(
+    // TanStack rebuilds its tree from the root data reference when expanded children change.
+    () => [...data],
+    [data, children],
   )
-  const pendingRows = useMemo(
-    () =>
-      new Map(
-        pendingJobs.flatMap(
-          (job) =>
-            [
-              [
-                job.kind === 'create'
-                  ? `__creating__/${job.id}`
-                  : (job.coordinates.path ?? ''),
-                job.kind,
-              ],
-              ...(job.destination ? [[job.destination, job.kind]] : []),
-            ] as Array<[string, string]>,
-        ),
-      ),
-    [pendingJobs],
-  )
-  const directories = useMemo(() => {
-    const paths = Object.keys(children)
-    if (!paths.length) return []
-    const entries = new Map(
-      [...data, ...Object.values(children).flatMap((rows) => rows ?? [])].map(
-        (entry) => [entry.path, entry],
-      ),
-    )
-    return paths.map((path) => {
-      const entry = entries.get(path)
-      return {
-        path,
-        directory: entry?.type === 'file' ? entry.parentPath : path,
-      }
-    })
-  }, [children, data])
-  const childContents = useQueries({
-    queries: directories.map((child) =>
-      collectionQueryOptions({
-        ...repository,
-        path: child.directory,
-        locale,
-      }),
-    ),
-    combine: (results) => results.map((result) => result.data?.contents),
-  })
-  const { displayData, displayChildren } = useMemo(() => {
-    const roots = optimisticRows(
-      data,
-      pendingJobs,
-      directory,
-      model,
-      collection,
-    )
-    const subRows = new Map<string, CollectionItem[]>()
-    directories.forEach((child, index) => {
-      subRows.set(
-        child.path,
-        optimisticRows(
-          childContents[index] ?? children[child.path] ?? [],
-          pendingJobs,
-          child.directory,
-          model,
-          collection,
-        ),
-      )
-    })
-    // TanStack rebuilds its tree from the root data reference when fetched children change.
-    return {
-      displayData: subRows.size ? [...roots] : roots,
-      displayChildren: subRows,
-    }
-  }, [
-    data,
-    pendingJobs,
-    directory,
-    model,
-    collection,
-    directories,
-    childContents,
-    children,
-  ])
   const canViewGitHub = useRepositoryGitHubLink()
   const fluidColumn = collectionFluidColumn(model)
   const columns = useMemo(() => {
@@ -298,7 +173,6 @@ export function CollectionTable({
         id: column.path,
         enableGlobalFilter: false,
         enableSorting: model.sortFields.includes(column.path),
-        sortFn: 'alphanumeric',
         sortUndefined: model.foldersFirst ? 'first' : 'last',
         cell: ({ row, getValue }) => {
           const entry = row.original
@@ -320,7 +194,7 @@ export function CollectionTable({
                 column={column}
                 media={media}
                 repository={repository}
-                value={getValue()}
+                value={getValue() as JsonValue | undefined}
               />
             )
 
@@ -349,12 +223,9 @@ export function CollectionTable({
                     onClick={() => {
                       if (row.getIsExpanded()) row.toggleExpanded(false)
                       else
-                        void onExpand(entry)
-                          .then(() => {
-                            setFailedEntry(null)
-                            row.toggleExpanded(true)
-                          })
-                          .catch(() => setFailedEntry(entry))
+                        void onExpand(entry).then(() =>
+                          row.toggleExpanded(true),
+                        )
                     }}
                   >
                     {loading.has(entry.path) ? (
@@ -378,24 +249,6 @@ export function CollectionTable({
                 >
                   {content}
                 </Link>
-              ) : entry.type === 'file' &&
-                isPrimary &&
-                pendingRows.get(entry.path) === 'create' ? (
-                <span className="min-w-0 flex-1 truncate font-medium">
-                  {content}
-                  <span className="ml-2 text-xs font-normal text-muted-foreground">
-                    {
-                      {
-                        create: _t({ message: 'Creating…' }),
-                        save: _t({ message: 'Saving…' }),
-                        rename: _t({ message: 'Renaming…' }),
-                      }[
-                        pendingRows.get(entry.path) as
-                          'create' | 'save' | 'rename'
-                      ]
-                    }
-                  </span>
-                </span>
               ) : entry.type === 'file' && isPrimary ? (
                 <Link
                   className="block min-w-0 flex-1 truncate font-medium hover:underline"
@@ -404,13 +257,6 @@ export function CollectionTable({
                   search={{ locale }}
                 >
                   {content}
-                  {pendingRows.has(entry.path) ? (
-                    <span className="ml-2 text-xs font-normal text-muted-foreground">
-                      {pendingRows.get(entry.path) === 'save'
-                        ? _t({ message: 'Saving…' })
-                        : _t({ message: 'Renaming…' })}
-                    </span>
-                  ) : null}
                 </Link>
               ) : (
                 content
@@ -423,18 +269,6 @@ export function CollectionTable({
 
     return helper.columns([
       ...valueColumns,
-      helper.accessor(
-        (entry) =>
-          entry.type === 'dir'
-            ? entry.name
-            : `${entry.name} ${entry.path} ${rowSearchValue(entry.fields, model.searchFields)}`,
-        {
-          id: '_search',
-          header: _t({ message: 'Search' }),
-          enableGlobalFilter: true,
-          enableSorting: false,
-        },
-      ),
       helper.display({
         id: 'actions',
         header: '',
@@ -447,15 +281,7 @@ export function CollectionTable({
             <div className="flex justify-end">
               {entry.type === 'file' ? (
                 <div className="flex items-center gap-2">
-                  {pendingRows.get(entry.path) === 'create' ? (
-                    <Button disabled size="sm" type="button" variant="outline">
-                      {collection.editable !== false ? (
-                        <UiTrans>Edit</UiTrans>
-                      ) : (
-                        <UiTrans>View</UiTrans>
-                      )}
-                    </Button>
-                  ) : (
+                  {
                     <Button asChild size="sm" variant="outline">
                       <Link
                         params={{ ...repository, _splat: entry.path }}
@@ -469,7 +295,7 @@ export function CollectionTable({
                         )}
                       </Link>
                     </Button>
-                  )}
+                  }
                   {canViewGitHub || canRename || canDelete || canCreate ? (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
@@ -477,7 +303,6 @@ export function CollectionTable({
                           aria-label={_t({
                             message: `Actions for ${entry.name}`,
                           })}
-                          disabled={pendingRows.has(entry.path)}
                           size="icon-sm"
                           variant="outline"
                         >
@@ -571,7 +396,6 @@ export function CollectionTable({
     onRename,
     repository,
     fluidColumn,
-    pendingRows,
     locale,
     collection.editable,
     tableI18n,
@@ -583,23 +407,39 @@ export function CollectionTable({
       columns,
       data: displayData,
       getRowId: (entry) => entry.path,
-      getSubRows: (entry) => displayChildren.get(entry.path),
+      getSubRows: (entry) => children[entry.path],
       getRowCanExpand: (row) =>
         model.layout === 'tree' &&
         (row.original.type === 'dir' || row.original.isNode),
-      getColumnCanGlobalFilter: (column) => column.id === '_search',
-      globalFilterFn: 'includesString',
+      // The Repo's `collection` view sorts, searches and pages (docs/DESIGN.md §5.3).
+      manualSorting: true,
+      manualFiltering: true,
+      manualPagination: true,
+      rowCount,
       enableSortingRemoval: false,
       paginateExpandedRows: false,
       autoResetExpanded: false,
       autoResetPageIndex: false,
-      initialState: {
-        sorting: model.initial.sorting,
-        pagination: { pageIndex: 0, pageSize: 25 },
-        columnVisibility: { _search: false },
+      state: {
+        globalFilter: search,
+        sorting,
+        pagination: { pageIndex, pageSize: COLLECTION_PAGE },
       },
-      state: { globalFilter: search },
-      onGlobalFilterChange: onSearchChange,
+      onGlobalFilterChange: (updater) =>
+        onSearchChange(
+          typeof updater === 'function' ? updater(search) : updater,
+        ),
+      onSortingChange: (updater) =>
+        onSortingChange(
+          typeof updater === 'function' ? updater(sorting) : updater,
+        ),
+      onPaginationChange: (updater) =>
+        onPageChange(
+          (typeof updater === 'function'
+            ? updater({ pageIndex, pageSize: COLLECTION_PAGE })
+            : updater
+          ).pageIndex,
+        ),
     },
     (state) => ({
       globalFilter: state.globalFilter,
@@ -611,66 +451,14 @@ export function CollectionTable({
   )
 
   const rows = table.getRowModel().rows
-  const referenceRequests = useMemo(() => {
-    return model.columns.flatMap((column) => {
-      const settings = referenceSettings(column)
-      if (!settings) return []
-      const values = new Set<string>()
-      for (const { original: entry } of rows) {
-        const [first] = collectionReferenceValues(
-          entryValue(entry, column.path),
-        )
-        if (first) values.add(first)
-      }
-      return batches([...values].sort(), 100).map((selectedValues) => ({
-        column: column.path,
-        settings,
-        selectedValues,
-      }))
-    })
-  }, [rows, model.columns])
-  const { data: auth } = useQuery(authenticationQueryOptions())
-  const referenceBatches = useQueries({
-    queries: referenceRequests.map((request) =>
-      selectedReferencesQueryOptions(
-        {
-          ...repository,
-          ...request.settings,
-          selectedValues: request.selectedValues,
-        },
-        auth?.user?.id,
-      ),
-    ),
-    combine: (results) =>
-      results.map((query, index) => ({
-        column: referenceRequests[index].column,
-        options: query.data,
-      })),
-  })
-  const referenceLabels = useMemo(() => {
-    const labels = new Map<string, Map<string, string>>()
-    for (const { column, options } of referenceBatches) {
-      const columnLabels = labels.get(column) ?? new Map()
-      for (const option of options ?? []) {
-        columnLabels.set(option.value, option.label)
-      }
-      labels.set(column, columnLabels)
-    }
-    return labels
-  }, [referenceBatches])
   const pageCount = table.getPageCount()
-  const currentPage = table.state.pagination.pageIndex
+  const currentPage = pageIndex
   const pages = pageOptions(currentPage, pageCount)
-  const previousSearch = useRef(search)
 
   useEffect(() => {
-    if (previousSearch.current !== search) {
-      previousSearch.current = search
-      if (currentPage !== 0) table.setPageIndex(0)
-    } else if (currentPage >= pageCount && currentPage > 0) {
-      table.setPageIndex(Math.max(0, pageCount - 1))
-    }
-  }, [search, table, currentPage, pageCount])
+    if (currentPage >= pageCount && currentPage > 0)
+      onPageChange(Math.max(0, pageCount - 1))
+  }, [currentPage, pageCount, onPageChange])
 
   return (
     <div className="space-y-4">
@@ -681,57 +469,50 @@ export function CollectionTable({
           table.getColumn(id)?.getToggleSortingHandler()?.(event)
         }
       >
-        <CollectionReferenceLabels value={referenceLabels}>
-          <TableBody>
-            {rows.length ? (
-              rows.map((row) => (
-                <CollectionTableRow
-                  key={row.id}
-                  cells={row.getVisibleCells()}
-                  expanded={
-                    row.getCanExpand() ? row.getIsExpanded() : undefined
-                  }
-                  model={model}
-                />
-              ))
-            ) : !readError && !failedEntry ? (
-              <TableRow className="hover:bg-transparent">
-                <TableCell
-                  className="text-center text-muted-foreground"
-                  colSpan={table.getVisibleLeafColumns().length}
-                >
-                  <UiTrans>No results.</UiTrans>
-                </TableCell>
-              </TableRow>
-            ) : null}
-            {readError ? (
-              <TableErrorRow
-                colSpan={table.getVisibleLeafColumns().length}
-                {...readError}
+        <TableBody>
+          {rows.length ? (
+            rows.map((row) => (
+              <CollectionTableRow
+                key={row.id}
+                cells={row.getVisibleCells()}
+                expanded={row.getCanExpand() ? row.getIsExpanded() : undefined}
+                model={model}
               />
-            ) : null}
-            {failedEntry ? (
-              <TableErrorRow
+            ))
+          ) : !readError && !failedFolder ? (
+            <TableRow className="hover:bg-transparent">
+              <TableCell
+                className="text-center text-muted-foreground"
                 colSpan={table.getVisibleLeafColumns().length}
-                message={_t({
-                  message: `Could not load entries for ${failedEntry.name}.`,
-                })}
-                retrying={loading.has(failedEntry.path)}
-                onRetry={() => {
-                  void onExpand(failedEntry)
-                    .then(() => {
-                      table
-                        .getRowModel()
-                        .rows.find((row) => row.id === failedEntry.path)
-                        ?.toggleExpanded(true)
-                      setFailedEntry(null)
-                    })
-                    .catch(() => {})
-                }}
-              />
-            ) : null}
-          </TableBody>
-        </CollectionReferenceLabels>
+              >
+                <UiTrans>No results.</UiTrans>
+              </TableCell>
+            </TableRow>
+          ) : null}
+          {readError ? (
+            <TableRow className="hover:bg-transparent">
+              <TableCell
+                className="text-center text-muted-foreground"
+                colSpan={table.getVisibleLeafColumns().length}
+              >
+                {readError.message}
+              </TableCell>
+            </TableRow>
+          ) : null}
+          {failedFolder ? (
+            <TableRow className="hover:bg-transparent">
+              <TableCell
+                className="text-center text-muted-foreground"
+                colSpan={table.getVisibleLeafColumns().length}
+              >
+                {_t({
+                  message: `Could not load entries for ${failedFolder.path}.`,
+                })}{' '}
+                {failedFolder.message}
+              </TableCell>
+            </TableRow>
+          ) : null}
+        </TableBody>
       </CollectionTableLayout>
 
       {pageCount > 1 ? (

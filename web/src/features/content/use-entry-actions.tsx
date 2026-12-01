@@ -12,47 +12,27 @@ import {
   DialogFooter,
 } from '#/components/ui/dialog'
 import { Button } from '#/components/ui/button'
-import {
-  externalRepositoryId,
-  repositoryRequest,
-} from '#/lib/repository-identity'
-import { useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
-import {
-  OperationAcknowledgementError,
-  withErrorNotification,
-} from '#/lib/notifications'
-import {
-  deleteEntry,
-  renameEntry,
-  moveEntry,
-  getEntryRenamePlan,
-} from '#/client/api/entry-write'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import { repositoryQueryOptions } from '#/client/queries/repository'
-import { entryQueryOptions } from '#/client/queries/content'
-import {
-  contentDraftKey,
-  deleteEntryDraft,
-  readDraft,
-  relocateEntryDraft,
-} from '#/features/drafts/draft-store'
-import {
-  refreshContent,
-  removeEntryCache,
-  useContentMutation,
-} from './content-mutations'
-import type { ContentCoordinates } from './content-mutations'
-import type { readRawEntry as getRawEntry } from '#/server/services/content'
-import type { getCollection } from '#/client/api/collections'
+import { useRepoOperation } from '#/features/repository/use-repo-operation'
+import type { Projection } from '#/place'
 import type { DraftSession } from '#/features/drafts/draft-session'
-import { queryKeys } from '#/client/queries/keys'
 
-type FileCoordinates = ContentCoordinates & { path: string }
+// Delete, rename and move of one entry as Repo calls (docs/DESIGN.md §2.5). The Repo moves or
+// drops the caller's drafts with the files, so the page only stores what was typed first.
+
+export interface FileCoordinates {
+  branch: string
+  /** The collection. */
+  name: string
+  path: string
+}
+type Draft = Pick<DraftSession<unknown>, 'flush'>
+type Optimistic = (projection: Projection) => void
+
 export function useEntryActions() {
   const { t: _t } = useUiMessages()
 
-  type Move = { path: string; newPath: string; sha: string }
+  type Move = { path: string; newPath: string }
   const [plan, setPlan] = useState<Move[] | null>(null)
   const [planOpen, setPlanOpen] = useState(false)
   const resolver = useRef<((accept: boolean) => void) | undefined>(undefined)
@@ -67,28 +47,25 @@ export function useEntryActions() {
     resolver.current?.(accept)
     resolver.current = undefined
   }
-  async function confirmRename(input: {
-    owner: string
-    repo: string
-    branch: string
-    name: string
-    path: string
-    sha: string
-    repoId?: string
-    filename?: string
-    newPath?: string
-  }) {
-    const account = client.getQueryData(authenticationQueryOptions().queryKey)
-      ?.user?.id
-    const moves = await withErrorNotification(
-      () => getEntryRenamePlan(input),
-      _t({ message: 'Could not prepare the rename.' }),
+  const renamePlan = useRepoOperation('entry.rename_plan')
+  async function confirmRename(coordinates: FileCoordinates, newPath: string) {
+    const reply = await renamePlan.run(
       {
-        active: () =>
-          client.getQueryData(authenticationQueryOptions().queryKey)?.user
-            ?.id === account,
+        key: {
+          branch: coordinates.branch,
+          entry_id: {
+            tag: 'Entry',
+            values: [coordinates.name, coordinates.path],
+          },
+        },
+        new_path: newPath,
       },
+      { failureMessage: _t({ message: 'Could not prepare the rename.' }) },
     )
+    const moves = reply.map((move) => ({
+      path: move.path,
+      newPath: move.new_path,
+    }))
     if (moves.length > 1) {
       setPlan(moves)
       setPlanOpen(true)
@@ -139,261 +116,94 @@ export function useEntryActions() {
       </DialogContent>
     </Dialog>
   )
-  const client = useQueryClient()
   const router = useRouter()
-  const removal = useContentMutation<Awaited<ReturnType<typeof deleteEntry>>>()
-  const rename = useContentMutation<Awaited<ReturnType<typeof renameEntry>>>()
-  function key(coordinates: FileCoordinates) {
-    const account = client.getQueryData(authenticationQueryOptions().queryKey)
-      ?.user?.id
-    const repositoryData = client.getQueryData(
-      repositoryQueryOptions(coordinates).queryKey,
-    )
-    return account && repositoryData
-      ? contentDraftKey(account, repositoryData.source, {
-          ...coordinates,
-          repoId:
-            coordinates.repoId ??
-            externalRepositoryId(repositoryData.repository.id),
-        })
-      : undefined
-  }
+  const removal = useRepoOperation('entry.delete')
+  const rename = useRepoOperation('entry.rename')
+  const move = useRepoOperation('entry.move')
   async function remove(
     coordinates: FileCoordinates,
     sha: string,
     href?: string,
-    draft?: Pick<
-      DraftSession<unknown>,
-      'flush' | 'retain' | 'detach' | 'localError'
-    >,
+    draft?: Draft,
+    optimistic?: Optimistic,
   ) {
     const origin = router.state.location.href
-    const draftKey = key(coordinates)
-    let revision = 0
-    return removal.run({
-      id: draftKey ?? coordinates.path,
-      coordinates,
-      kind: 'delete',
-      title: coordinates.path,
-      retain: draft ? () => draft.retain() : undefined,
-      prepare: async () => {
-        await draft?.flush()
-        if (draftKey) revision = (await readDraft(draftKey))?.revision ?? 0
+    await draft?.flush()
+    await removal.run(
+      {
+        branch: coordinates.branch,
+        collection: coordinates.name,
+        file: { path: coordinates.path, sha: { hex: sha } },
       },
-      run: () => deleteEntry({ ...repositoryRequest(coordinates), sha }),
-      confirmed: async (_result, isActiveAccount) => {
-        let recoveryError: unknown
-        draft?.detach()
-        if (draftKey) {
-          try {
-            await deleteEntryDraft(draftKey, revision)
-          } catch (error) {
-            draft?.localError(error)
-            recoveryError = error
-          }
-        }
-        if (isActiveAccount()) {
-          if (href && router.state.location.href === origin)
-            await router.navigate({ href })
-          if (!isActiveAccount()) return
-          removeEntryCache(client, coordinates)
-          refreshContent(client, coordinates)
-        }
-        if (recoveryError)
-          throw new OperationAcknowledgementError(
-            recoveryError,
-            _t({
-              message:
-                'File deleted. A newer local draft was retained for download.',
-            }),
-          )
+      {
+        optimistic,
+        failureMessage: _t({
+          message: 'Could not complete the file operation.',
+        }),
+        successMessage: _t({ message: 'File deleted' }),
       },
-    })
+    )
+    if (href && router.state.location.href === origin)
+      await router.navigate({ href })
   }
   async function changePath(
     coordinates: FileCoordinates,
     sha: string,
     request: { filename?: string; newPath?: string },
     hrefBase?: string,
-    draft?: Pick<
-      DraftSession<unknown>,
-      'flush' | 'retain' | 'detach' | 'localError'
-    >,
+    draft?: Draft,
+    optimistic?: (destination: string) => Optimistic,
   ) {
-    const confirmedMoves = await confirmRename({
-      ...repositoryRequest(coordinates),
-      sha,
-      ...request,
-    })
-    if (!confirmedMoves) return null
+    const directory = coordinates.path.split('/').slice(0, -1).join('/')
+    const requested =
+      request.newPath ??
+      [directory, request.filename!.trim()].filter(Boolean).join('/')
+    const moves = await confirmRename(coordinates, requested)
+    if (!moves) return null
     const origin = router.state.location.href
-    const draftKey = key(coordinates)
-    const destination = confirmedMoves.find(
-      (move) => move.path === coordinates.path,
-    )!.newPath
-    const filename = destination.split('/').at(-1)!
-    let revision = 0
-    let draftMoved = true
-    const siblingDrafts: {
-      key: string
-      revision: number
-      move: (typeof confirmedMoves)[number]
-    }[] = []
-    return rename.run({
-      id: draftKey ?? coordinates.path,
-      coordinates,
-      destination,
-      filename: filename.trim(),
-      kind: 'rename',
-      title: coordinates.path,
-      retain: draft ? () => draft.retain() : undefined,
-      prepare: async () => {
-        await draft?.flush()
-        for (const move of confirmedMoves) {
-          const sourceKey = key({ ...coordinates, path: move.path })
-          const destinationKey = key({ ...coordinates, path: move.newPath })
-          if (destinationKey && (await readDraft(destinationKey)))
-            throw new Error(
-              'A destination has a local draft. Keep or discard it before renaming.',
-            )
-          if (sourceKey && move.path !== coordinates.path) {
-            const stored = await readDraft(sourceKey)
-            if (stored)
-              siblingDrafts.push({
-                key: sourceKey,
-                revision: stored.revision,
-                move,
-              })
-          }
-        }
-        if (draftKey) revision = (await readDraft(draftKey))?.revision ?? 0
-      },
-      run: () =>
-        request.newPath
-          ? moveEntry({
-              ...repositoryRequest(coordinates),
-              sha,
-              newPath: request.newPath,
-              confirmedMoves,
-            })
-          : renameEntry({
-              ...repositoryRequest(coordinates),
-              sha,
-              filename: request.filename!,
-              confirmedMoves,
-            }),
-      confirmed: async (result, isActiveAccount) => {
-        const recoveryErrors: unknown[] = []
-        for (const sibling of siblingDrafts) {
-          try {
-            await relocateEntryDraft(
-              sibling.key,
-              sibling.revision,
-              sibling.move.newPath,
-            )
-          } catch (error) {
-            recoveryErrors.push(error)
-          }
-        }
-        if (draftKey) {
-          try {
-            await relocateEntryDraft(draftKey, revision, destination)
-            draft?.detach()
-          } catch (error) {
-            draft?.localError(error)
-            recoveryErrors.push(error)
-            draftMoved = false
-            draft?.detach()
-          }
-        }
-        if (!isActiveAccount()) return
-        const old = client.getQueryData(entryQueryOptions(coordinates).queryKey)
-        if (old && old.sha === result.sha)
-          client.setQueryData<Awaited<ReturnType<typeof getRawEntry>>>(
-            entryQueryOptions({ ...coordinates, path: destination }).queryKey,
-            {
-              ...old,
-              path: destination,
-              filename: destination.split('/').at(-1)!,
-              sha: result.sha,
-            },
-          )
-        for (const [queryKey, collection] of client.getQueriesData<
-          Awaited<ReturnType<typeof getCollection>>
-        >({
-          queryKey: [
-            ...queryKeys.branch(coordinates),
-            'collections',
-            coordinates.name,
-          ],
-        })) {
-          if (collection)
-            client.setQueryData(queryKey, {
-              ...collection,
-              contents: collection.contents.map((entry) =>
-                entry.type === 'file' && entry.path === coordinates.path
-                  ? {
-                      ...entry,
-                      path: destination,
-                      name: destination.split('/').at(-1)!,
-                      fields:
-                        typeof entry.fields === 'object' &&
-                        entry.fields &&
-                        !Array.isArray(entry.fields)
-                          ? {
-                              ...entry.fields,
-                              name: destination.split('/').at(-1)!,
-                            }
-                          : entry.fields,
-                      sha: result.sha,
-                    }
-                  : entry,
-              ),
-            })
-        }
-        if (draftMoved && hrefBase && router.state.location.href === origin)
-          await router.navigate({
-            href: `${hrefBase}/${destination.split('/').map(encodeURIComponent).join('/')}${new URLSearchParams(router.state.location.searchStr).get('locale') ? '?locale=' + encodeURIComponent(new URLSearchParams(router.state.location.searchStr).get('locale')!) : ''}`,
-          })
-        if (!isActiveAccount()) return
-        client.removeQueries({
-          queryKey: entryQueryOptions(coordinates).queryKey,
-          exact: true,
-        })
-        for (const move of confirmedMoves)
-          client.removeQueries({
-            queryKey: entryQueryOptions({ ...coordinates, path: move.path })
-              .queryKey,
-            exact: true,
-          })
-        refreshContent(client, coordinates)
-        if (recoveryErrors.length)
-          throw new OperationAcknowledgementError(
-            new AggregateError(recoveryErrors),
-            _t({
-              message:
-                'File renamed. Some local drafts could not be moved and were retained for recovery.',
-            }),
-          )
-      },
-    })
+    const destination =
+      moves.find((entry) => entry.path === coordinates.path)?.newPath ??
+      requested
+    await draft?.flush()
+    const args = {
+      branch: coordinates.branch,
+      collection: coordinates.name,
+      file: { path: coordinates.path, sha: { hex: sha } },
+      new_path: destination,
+    }
+    const options = {
+      optimistic: optimistic?.(destination),
+      failureMessage: _t({
+        message: 'Could not complete the file operation.',
+      }),
+      successMessage: _t({ message: 'File renamed' }),
+    }
+    const op = request.newPath
+      ? await move.run(args, options)
+      : await rename.run({ ...args, rewrite_references: false }, options)
+    if (hrefBase && router.state.location.href === origin) {
+      const locale = new URLSearchParams(router.state.location.searchStr).get(
+        'locale',
+      )
+      await router.navigate({
+        href: `${hrefBase}/${destination.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`,
+      })
+    }
+    return op
   }
   const changeName = (
     coordinates: FileCoordinates,
     sha: string,
     filename: string,
     hrefBase?: string,
-    draft?: Pick<
-      DraftSession<unknown>,
-      'flush' | 'retain' | 'detach' | 'localError'
-    >,
-  ) => changePath(coordinates, sha, { filename }, hrefBase, draft)
+    draft?: Draft,
+    optimistic?: (destination: string) => Optimistic,
+  ) => changePath(coordinates, sha, { filename }, hrefBase, draft, optimistic)
   return {
     remove,
     changeName,
     changePath,
     confirmationDialog,
-    confirmRename,
-    error: removal.error ?? rename.error,
+    busy: removal.busy || rename.busy || move.busy,
   }
 }

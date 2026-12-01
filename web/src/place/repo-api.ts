@@ -216,6 +216,8 @@ export interface RepoViews {
       branch: string
       name: string
       folder: string
+      /** The translation listed; `None` is the collection's default locale. */
+      locale: Option<string>
       search: string
       sort: string
       dir: Order
@@ -333,9 +335,10 @@ export interface RepoCalls {
     args: { branch: string; collection: string; file: Based; new_path: string }
     reply: OpId
   }
+  /** The files a rename moves together (the entry and its translations), the entry first. */
   'entry.rename_plan': {
     args: { key: DraftKey; new_path: string }
-    reply: { paths: string[] }
+    reply: { path: string; new_path: string }[]
   }
   'folder.create': {
     args: { branch: string; collection: string; path: string }

@@ -1,15 +1,13 @@
 import { useMemo } from 'react'
-import { useRouteContext } from '@tanstack/react-router'
+import { useRepository } from '#/features/repository/repository-context'
 
+/** Route coordinates with the identity of the repository the layout opened. */
 export function useRepositoryCoordinates<
   T extends { owner: string; repo: string },
 >(coordinates: T) {
-  const identity = useRouteContext({
-    from: '/github/$owner/$repo/$branch',
-    select: (context) => context.repositoryIdentity,
-  })
+  const { repoId, source } = useRepository()
   return useMemo(
-    () => ({ ...coordinates, ...identity }),
-    [coordinates, identity],
+    () => ({ ...coordinates, repoId, source }),
+    [coordinates, repoId, source],
   )
 }

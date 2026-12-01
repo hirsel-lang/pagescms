@@ -168,3 +168,43 @@ export function refusalMessage(refusal: Frozen<Refusal>): string {
       return 'This repository is no longer available.'
   }
 }
+
+/** Reads one image of a view and closes it: for an action that needs a value it does not show. */
+function readView<V>(own: PagesPlace, name: string, args: unknown): Promise<V> {
+  return new Promise((resolve, reject) => {
+    const subscribe = lookup(own.api.subscribeDecoded, name) as (
+      a: unknown,
+    ) => DecodedSubscription<Result<V, Refusal>>
+    let subscription: DecodedSubscription<Result<V, Refusal>> | undefined
+    let settled = false
+    const check = () => {
+      if (!subscription || settled) return
+      const access = subscription.value()
+      if (access.tag === 'Pending') return
+      settled = true
+      subscription.unsubscribe()
+      if (access.tag !== 'Ready')
+        return reject(new Error(`The view ${name} ended`))
+      const result = access.value as Frozen<Result<V, Refusal>>
+      if (result.tag === 'Ok') resolve(result.value as V)
+      else reject(new Error(refusalMessage(result.value as Frozen<Refusal>)))
+    }
+    subscription = own.api.signals.track(subscribe(args), check)
+    check()
+  })
+}
+
+/** One image of a view of the current repository, as a promise. */
+export function useRepoRead() {
+  const own = useRepoPlace()
+  return useCallback(
+    <N extends keyof RepoViews & string>(
+      name: N,
+      args: RepoViews[N]['args'],
+    ): Promise<Frozen<RepoViews[N]['value']>> =>
+      readView<RepoViews[N]['value']>(own, name, args) as Promise<
+        Frozen<RepoViews[N]['value']>
+      >,
+    [own],
+  )
+}
