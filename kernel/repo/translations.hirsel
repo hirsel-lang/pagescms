@@ -27,7 +27,8 @@ fn tr_canonical(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I1
     }
     match tr_ok(strip_locale(rule, root, physical, code))? {
         Some(take plain) => Ok(take plain),
-        None => refuse(Invalid(string.from("Entry path does not match its configured locale path"))),
+        None => refuse(Invalid(string.from(
+            "Entry path does not match its configured locale path"))),
     }
 }
 

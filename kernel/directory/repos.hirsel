@@ -141,61 +141,68 @@ pub type RepoTables: shareable + send {
 /// Declares the tables of this lane. `email_rate` is declared by its owner (lane K1) and
 /// shared: this lane keeps the `InviteUser` and `InviteRepo` windows in it. Its key is
 /// `(rate_key(kind), window_start_ms)`, because a sum type has no ordered key codec.
-pub fn repos_schema(mut d: store.Declare, email_rate: store.Table[(Bytes, u64), u32]) -> Result[RepoTables, store.Error] {
+pub fn repos_schema(mut d: store.Declare, email_rate: store.Table[(Bytes, u64), u32]) -> Result[
+    RepoTables, store.Error] {
     let repos_decl = store.declare_table(mut d, "repos", (std.codec.key_of() : std.codec.Key[
         iface.RepoId]), (std.codec.of() : std.codec.Codec[RepoRow]))?
     let repos = store.finish(mut d, take repos_decl)?
-    let by_address_decl = store.declare_table(mut d, "repos.by_address", (std.codec.key_of() :
-        std.codec.Key[(String, String)]), (std.codec.of() : std.codec.Codec[iface.RepoId]))?
+    let by_address_decl = store.declare_table(mut d, "repos.by_address",
+        (std.codec.key_of() : std.codec.Key[(String, String)]), (std.codec.of() : std.codec.Codec[
+        iface.RepoId]))?
     let repos_by_address = store.finish(mut d, take by_address_decl)?
-    let by_work_decl = store.declare_table(mut d, "repos.by_work", (std.codec.key_of() :
-        std.codec.Key[(u64, iface.RepoId)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let by_work_decl = store.declare_table(mut d, "repos.by_work",
+        (std.codec.key_of() : std.codec.Key[(u64, iface.RepoId)]),
+        (std.codec.of() : std.codec.Codec[u8]))?
     let repos_by_work = store.finish(mut d, take by_work_decl)?
-    let installations_decl = store.declare_table(mut d, "installations", std.codec.key_u64(), (
-        std.codec.of() : std.codec.Codec[InstallationRow]))?
+    let installations_decl = store.declare_table(mut d, "installations", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[InstallationRow]))?
     let installations = store.finish(mut d, take installations_decl)?
-    let by_account_decl = store.declare_table(mut d, "installations.by_account", (
-        std.codec.key_of() : std.codec.Key[(u64, u64)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let by_account_decl = store.declare_table(mut d, "installations.by_account",
+        (std.codec.key_of() : std.codec.Key[(u64, u64)]), (std.codec.of() : std.codec.Codec[u8]))?
     let installations_by_account = store.finish(mut d, take by_account_decl)?
-    let memberships_decl = store.declare_table(mut d, "memberships", (std.codec.key_of() :
-        std.codec.Key[(iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[
-        iface.MembershipRow]))?
+    let memberships_decl = store.declare_table(mut d, "memberships",
+        (std.codec.key_of() : std.codec.Key[(iface.RepoId, iface.Email)]),
+        (std.codec.of() : std.codec.Codec[iface.MembershipRow]))?
     let memberships = store.finish(mut d, take memberships_decl)?
-    let by_user_decl = store.declare_table(mut d, "memberships.by_user", (std.codec.key_of() :
-        std.codec.Key[(iface.Uid, iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[
-        u8]))?
+    let by_user_decl = store.declare_table(mut d, "memberships.by_user",
+        (std.codec.key_of() : std.codec.Key[(iface.Uid, iface.RepoId, iface.Email)]),
+        (std.codec.of() : std.codec.Codec[u8]))?
     let memberships_by_user = store.finish(mut d, take by_user_decl)?
-    let by_email_decl = store.declare_table(mut d, "memberships.by_email", (std.codec.key_of() :
-        std.codec.Key[(iface.Email, iface.RepoId)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let by_email_decl = store.declare_table(mut d, "memberships.by_email",
+        (std.codec.key_of() : std.codec.Key[(iface.Email, iface.RepoId)]),
+        (std.codec.of() : std.codec.Codec[u8]))?
     let memberships_by_email = store.finish(mut d, take by_email_decl)?
-    let removed_decl = store.declare_table(mut d, "memberships.removed", (std.codec.key_of() :
-        std.codec.Key[(iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[u64]))?
+    let removed_decl = store.declare_table(mut d, "memberships.removed",
+        (std.codec.key_of() : std.codec.Key[(iface.RepoId, iface.Email)]),
+        (std.codec.of() : std.codec.Codec[u64]))?
     let memberships_removed = store.finish(mut d, take removed_decl)?
-    let live_decl = store.declare_table(mut d, "live_admissions", (std.codec.key_of() :
-        std.codec.Key[(iface.Uid, iface.RepoId)]), (std.codec.of() : std.codec.Codec[
-        iface.LiveAdmissionRow]))?
+    let live_decl = store.declare_table(mut d, "live_admissions",
+        (std.codec.key_of() : std.codec.Key[(iface.Uid, iface.RepoId)]),
+        (std.codec.of() : std.codec.Codec[iface.LiveAdmissionRow]))?
     let live_admissions = store.finish(mut d, take live_decl)?
-    let live_by_repo_decl = store.declare_table(mut d, "live_admissions.by_repo", (
-        std.codec.key_of() : std.codec.Key[(iface.RepoId, iface.Uid)]), (std.codec.of() :
-        std.codec.Codec[u8]))?
+    let live_by_repo_decl = store.declare_table(mut d, "live_admissions.by_repo",
+        (std.codec.key_of() : std.codec.Key[(iface.RepoId, iface.Uid)]),
+        (std.codec.of() : std.codec.Codec[u8]))?
     let live_by_repo = store.finish(mut d, take live_by_repo_decl)?
-    let deliveries_decl = store.declare_table(mut d, "deliveries", std.codec.key_string(), (
-        std.codec.of() : std.codec.Codec[DeliveryRow]))?
+    let deliveries_decl = store.declare_table(mut d, "deliveries", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[DeliveryRow]))?
     let deliveries = store.finish(mut d, take deliveries_decl)?
-    let by_state_decl = store.declare_table(mut d, "deliveries.by_state", (std.codec.key_of() :
-        std.codec.Key[(u8, u64, String)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let by_state_decl = store.declare_table(mut d, "deliveries.by_state",
+        (std.codec.key_of() : std.codec.Key[(u8, u64, String)]), (std.codec.of() : std.codec.Codec[
+        u8]))?
     let deliveries_by_state = store.finish(mut d, take by_state_decl)?
     let ops_decl = store.declare_table(mut d, "ops", (std.codec.key_of() : std.codec.Key[
         iface.DirOp]), (std.codec.of() : std.codec.Codec[iface.OpRow]))?
     let ops = store.finish(mut d, take ops_decl)?
-    let ops_by_state_decl = store.declare_table(mut d, "ops.by_state", (std.codec.key_of() :
-        std.codec.Key[iface.DirOp]), (std.codec.of() : std.codec.Codec[u64]))?
+    let ops_by_state_decl = store.declare_table(mut d, "ops.by_state",
+        (std.codec.key_of() : std.codec.Key[iface.DirOp]), (std.codec.of() : std.codec.Codec[u64]))?
     let ops_by_state = store.finish(mut d, take ops_by_state_decl)?
-    let mail_decl = store.declare_table(mut d, "mail_outbox", std.codec.key_string(), (
-        std.codec.of() : std.codec.Codec[iface.MailRow]))?
+    let mail_decl = store.declare_table(mut d, "mail_outbox", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[iface.MailRow]))?
     let mail_outbox = store.finish(mut d, take mail_decl)?
-    let by_next_decl = store.declare_table(mut d, "mail_outbox.by_next", (std.codec.key_of() :
-        std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let by_next_decl = store.declare_table(mut d, "mail_outbox.by_next",
+        (std.codec.key_of() : std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[
+        u8]))?
     let mail_by_next = store.finish(mut d, take by_next_decl)?
     let capacity = store.declare_cell(mut d, "repos.capacity", (std.codec.of() : std.codec.Codec[
         CapacityNote]))?
@@ -293,8 +300,8 @@ fn work_due(w: RepoWork) -> Option[u64] {
 }
 
 /// Writes the row and moves its `by_work` entry from `was` to the row's `work`.
-fn save_repo(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, was: RepoWork, row: RepoRow) -> Result[
-    (), Fault] {
+fn save_repo(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, was: RepoWork, row: RepoRow) ->
+    Result[(), Fault] {
     if let Some(old) = work_due(was) {
         let _ = store.delete(mut tx, t.repos_by_work, (old, id)) ?=> Store
     }
@@ -318,8 +325,8 @@ fn identify(id: iface.RepoId, row: RepoRow) -> iface.DirectoryEffect {
 fn refact(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, owner_id: u64, owner: String,
     name: String, default_branch: String) -> Result[(), Fault] {
     let mut row = repo_row(tx, t, id)?
-    if row.owner_id == owner_id && row.owner == owner && row.name == name
-        && row.default_branch == default_branch {
+    if row.owner_id == owner_id && row.owner == owner && row.name == name && row.default_branch ==
+        default_branch {
         return Ok(())
     }
     let old = address(row.owner, row.name)
@@ -437,9 +444,8 @@ fn source_of(tx: store.Tx, t: RepoTables, id: iface.RepoId, actor: Actor, push: 
 }
 
 fn seed_of(id: iface.RepoId, epoch: u32, base: SeedBase) -> iface.Seed {
-    iface.Seed(repo_id: id, epoch: epoch, issuer: clone(base.issuer),
-        directory_store: clone(base.directory_store), genesis_key: clone(base.genesis_key),
-        origin: clone(base.origin))
+    iface.Seed(repo_id: id, epoch: epoch, issuer: clone(base.issuer), directory_store: clone(
+        base.directory_store), genesis_key: clone(base.genesis_key), origin: clone(base.origin))
 }
 
 /// Admits the user to the repository and provisions its Place on the first open. A
@@ -449,7 +455,8 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
     let mut effects: List[iface.DirectoryEffect] = list.new()
     let id = match input.seen {
         Some(seen) => seen.id,
-        None => match store.fetch(tx, t.repos_by_address, address(input.owner, input.name)) ?=> Store {
+        None => match store.fetch(tx, t.repos_by_address, address(input.owner,
+            input.name)) ?=> Store {
             Some(at) => at,
             None => return Error(Refused(NotFound("Not found"))),
         },
@@ -479,11 +486,12 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
         None => match input.seen {
             None => return Error(Refused(NotFound("Not found"))),
             Some(seen) => {
-                let fresh = RepoRow(owner_id: seen.owner_id, owner: clone(seen.owner),
-                    name: clone(seen.name), default_branch: clone(seen.default_branch),
+                let fresh = RepoRow(owner_id: seen.owner_id, owner: clone(seen.owner), name: clone(
+                    seen.name), default_branch: clone(seen.default_branch),
                     installation_id: seen.installation_id, epoch: 0, reach: None, state: Live,
-                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, claims: 0, claim_open: false, claim_guard_ms: 0, poked: false,
-                    revoking: 0, was_installation: None, was_owner: 0)
+                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0,
+                    claims: 0, claim_open: false, claim_guard_ms: 0, poked: false, revoking: 0,
+                    was_installation: None, was_owner: 0)
                 store.put(mut tx, t.repos_by_address, address(seen.owner, seen.name), id) ?=> Store
                 save_repo(mut tx, t, id, Idle, fresh)?
             },
@@ -544,11 +552,10 @@ pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result
     store.put(mut tx, t.live_admissions, (clone(uid), id), iface.LiveAdmissionRow(
         good_until_ms: good_until, version: version)) ?=> Store
     store.put(mut tx, t.live_by_repo, (id, clone(uid)), 0) ?=> Store
-    let admission = iface.Admission(uid: take uid, name: clone(input.actor.name),
-        image: clone(input.actor.image), email: clone(input.actor.email),
-        email_verified: input.actor.email_verified,
-        github_login: clone(input.actor.github_login), source: source, version: version,
-        good_until_ms: good_until)
+    let admission = iface.Admission(uid: take uid, name: clone(input.actor.name), image: clone(
+        input.actor.image), email: clone(input.actor.email),
+        email_verified: input.actor.email_verified, github_login: clone(input.actor.github_login),
+        source: source, version: version, good_until_ms: good_until)
     let mut effects: List[iface.DirectoryEffect] = list.new()
     list.push(mut effects, CallRepo(ticket(Admitted(id)), id, Admit(clone(admission))))
     Ok((Minted(admission: take admission, reach: take reach), take effects))
@@ -560,8 +567,8 @@ pub fn revoke(mut tx: store.Tx, t: RepoTables, _now_ms: u64, uid: iface.Uid) -> 
     iface.DirectoryEffect], Fault] {
     let mut held: List[iface.RepoId] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.live_admissions, clone(uid), (
-            std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
+        let mut rows = store.range_prefix(tx, t.live_admissions, clone(uid),
+            (std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
         while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
             list.push(mut held, k.1)
         }
@@ -590,7 +597,8 @@ fn drop_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, email: ifa
         return Ok(())
     }
     if let Some(uid) = row.uid {
-        let _ = store.delete(mut tx, t.memberships_by_user, (clone(uid), id, clone(email))) ?=> Store
+        let _ = store.delete(mut tx, t.memberships_by_user, (clone(uid), id, clone(
+            email))) ?=> Store
     }
     let _ = store.delete(mut tx, t.memberships_by_email, (clone(email), id)) ?=> Store
     let _ = store.delete(mut tx, t.memberships, (id, clone(email))) ?=> Store
@@ -599,8 +607,8 @@ fn drop_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, email: ifa
 
 /// Applies a Repo's `Membership` notice. A notice changes a row only when it is newer than
 /// the row and newer than the last removal of that member.
-fn note_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, note: iface.MembershipNote) -> Result[
-    (), Fault] {
+fn note_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, note: iface.MembershipNote) ->
+    Result[(), Fault] {
     let key: (iface.RepoId, iface.Email) = (id, clone(note.email))
     if let Some(row) = store.fetch(tx, t.memberships, clone(key)) ?=> Store {
         if note.version <= row.version {
@@ -709,8 +717,8 @@ pub type TokenPut: codec + send {
 }
 
 /// Stores the wrapped token of an `Installation` token effect.
-pub fn installation_token_put(mut tx: store.Tx, t: RepoTables, _now_ms: u64, input: TokenPut) -> Result[
-    (), Fault] {
+pub fn installation_token_put(mut tx: store.Tx, t: RepoTables, _now_ms: u64, input: TokenPut) ->
+    Result[(), Fault] {
     let Some(take found) = store.fetch(tx, t.installations, input.installation_id) ?=> Store else {
         return Error(Refused(NotFound("Not found")))
     }
@@ -774,14 +782,14 @@ fn rate_get(tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64) -> Resu
     }
 }
 
-fn rate_add(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[
-    (), Fault] {
+fn rate_add(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[(),
+    Fault] {
     let have = rate_get(tx, t, kind, day)?
     Ok(store.put(mut tx, t.email_rate, (rate_key(kind), day), have + n) ?=> Store)
 }
 
-fn rate_sub(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[
-    (), Fault] {
+fn rate_sub(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[(),
+    Fault] {
     let have = rate_get(tx, t, kind, day)?
     if have <= n {
         let _ = store.delete(mut tx, t.email_rate, (rate_key(kind), day)) ?=> Store
@@ -791,8 +799,8 @@ fn rate_sub(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: 
 }
 
 /// Returns `n` invitations of an op to the two budgets of the day the op reserved them in.
-fn release(mut tx: store.Tx, t: RepoTables, of: iface.OpRow, id: iface.RepoId, n: u32) -> Result[
-    (), Fault] {
+fn release(mut tx: store.Tx, t: RepoTables, of: iface.OpRow, id: iface.RepoId, n: u32) -> Result[(),
+    Fault] {
     if n == 0 {
         return Ok(())
     }
@@ -831,8 +839,7 @@ pub type MailPut: codec + send {
 }
 
 /// Queues a mail that belongs to no operation: the sign-in code (§3.5). `id` is a ULID.
-pub fn mail_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: MailPut) -> Result[(),
-    Fault] {
+pub fn mail_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: MailPut) -> Result[(), Fault] {
     mail_arm(mut tx, t, input.id, PARKED, iface.MailRow(mail: clone(input.mail), attempts: 0,
         next_ms: now_ms, op: None))
 }
@@ -1041,8 +1048,8 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
         // The mail waits, in no index, until the Repo says the member was added.
         let planned: Option[iface.Mail] = match person {
             Some(p) => if input.mail {
-                Some(iface.Mail(to: clone(email), template: Added(clone(repo_name), clone(
-                    inviter), clone(inviter_url)), locale: match p.language {
+                Some(iface.Mail(to: clone(email), template: Added(clone(repo_name), clone(inviter),
+                    clone(inviter_url)), locale: match p.language {
                     Some(l) => clone(l),
                     None => clone(input.locale),
                 }))
@@ -1092,9 +1099,9 @@ pub fn remove(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Remove) -> Re
         _ => return Error(Refused(Purged)),
     }
     let _ = manager(row, input.manage)?
-    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)),
-        body: RemoveCollaborator(input.repo_id, clone(input.email)), phase: Running(0),
-        created_ms: now_ms, updated_ms: now_ms)
+    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)), body: RemoveCollaborator(
+        input.repo_id, clone(input.email)), phase: Running(0), created_ms: now_ms,
+        updated_ms: now_ms)
     let mut effects: List[iface.DirectoryEffect] = list.new()
     op_effects(mut tx, t, now_ms, input.op, op_row, mut effects)?
     store.put(mut tx, t.ops, clone(input.op), op_row) ?=> Store
@@ -1136,16 +1143,15 @@ fn invite_effects(tx: store.Tx, t: RepoTables, id: iface.DirOp, op_row: iface.Op
                     Some(n) => n,
                     None => 0,
                 }
-                list.push(mut put, iface.CollabItem(email: clone(item.email),
-                    uid: clone(item.uid), name: None, invited_by: take by,
-                    installation_id: inst, owner_id: owner_id,
+                list.push(mut put, iface.CollabItem(email: clone(item.email), uid: clone(item.uid),
+                    name: None, invited_by: take by, installation_id: inst, owner_id: owner_id,
                     role: iface.collaborator()))
             },
             Failed(_) => {
                 if let Some(_) = store.fetch(tx, t.mail_outbox, mail_id(id, i)) ?=> Store {
                     waiting = true
-                    list.push(mut effects, CallRepo(ticket(OpStep(clone(id), int.truncate(i
-                        + 1))), repo_id, CollabRemove(clone(id), clone(item.email))))
+                    list.push(mut effects, CallRepo(ticket(OpStep(clone(id), int.truncate(i + 1))),
+                        repo_id, CollabRemove(clone(id), clone(item.email))))
                 }
             },
             Put => {
@@ -1159,8 +1165,8 @@ fn invite_effects(tx: store.Tx, t: RepoTables, id: iface.DirOp, op_row: iface.Op
     }
     if list.len(put) > 0 {
         waiting = true
-        list.push(mut effects, CallRepo(ticket(OpStep(clone(id), 0)), repo_id, CollabPut(clone(
-            id), take put)))
+        list.push(mut effects, CallRepo(ticket(OpStep(clone(id), 0)), repo_id, CollabPut(clone(id),
+            take put)))
     }
     Ok(waiting)
 }
@@ -1228,8 +1234,9 @@ fn invite_unanswered(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[bo
 /// here: `Running(n)` with the call to repository `n` out, or `Succeeded` past the last one.
 /// The call waits while an invite to that repository has no answer to its `collab_put`: a
 /// Repo applies each op once, so after the answer no send of that put can add a member.
-fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
-    from: u32, mut effects: List[iface.DirectoryEffect]) -> Result[bool, Fault] {
+fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
+    take op_row: iface.OpRow, from: u32, mut effects: List[iface.DirectoryEffect]) -> Result[bool,
+    Fault] {
     let mut next: iface.OpRow = take op_row
     let (which, repos): (iface.CollabMatch, List[iface.RepoId]) = match next.body {
         RevokeCollaborators(w, r) => (clone(w), clone(r)),
@@ -1261,7 +1268,8 @@ fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, ta
 
 /// Counts a `RevokeCollaborators` op that names the repository in, or out once its Repo
 /// answered or has no live Place.
-fn revoking_add(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, more: bool) -> Result[(), Fault] {
+fn revoking_add(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, more: bool) -> Result[(),
+    Fault] {
     let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
         return Ok(())
     }
@@ -1315,8 +1323,8 @@ fn invite_parts(op_row: iface.OpRow) -> Option[(iface.RepoId, List[iface.InviteI
 
 /// Ends an invite once no item waits on the Repo or on mail: `Succeeded` when every address
 /// was added, else `Failed` with the first failure in the batch's order.
-fn invite_settle(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
-    mut effects: List[iface.DirectoryEffect]) -> Result[(), Fault] {
+fn invite_settle(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
+    take op_row: iface.OpRow, mut effects: List[iface.DirectoryEffect]) -> Result[(), Fault] {
     let Some((_, items)) = invite_parts(op_row) else {
         return Ok(())
     }
@@ -1352,9 +1360,9 @@ fn outcome_of(results: List[iface.CollabResult], email: iface.Email) -> Option[
 
 /// The Repo answered an invite's `collab_put`: an added member's mail is released, and a
 /// duplicate returns its reservation.
-fn invite_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
-    results: List[iface.CollabResult], mut effects: List[iface.DirectoryEffect]) -> Result[(),
-    Fault] {
+fn invite_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
+    take op_row: iface.OpRow, results: List[iface.CollabResult], mut effects: List[
+    iface.DirectoryEffect]) -> Result[(), Fault] {
     let Some((repo_id, old)) = invite_parts(op_row) else {
         return Ok(())
     }
@@ -1395,8 +1403,8 @@ fn invite_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, tak
 }
 
 /// A Repo refused an op for good: every reservation not yet used is returned.
-fn op_refused(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
-    reason: String) -> Result[(), Fault] {
+fn op_refused(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
+    take op_row: iface.OpRow, reason: String) -> Result[(), Fault] {
     if let Invite(repo_id, items) = op_row.body {
         let mut returned: u32 = 0
         let mut i: u64 = 0
@@ -1512,8 +1520,8 @@ fn op_kind(op_row: iface.OpRow) -> OpKind {
 
 /// The answer to an op's Repo call.
 fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step: u32,
-    reply: Result[iface.RepoReply, iface.RepoFault], mut effects: List[iface.DirectoryEffect]) -> Result[
-    (), Fault] {
+    reply: Result[iface.RepoReply, iface.RepoFault], mut effects: List[iface.DirectoryEffect]) ->
+    Result[(), Fault] {
     let Some(take found) = store.fetch(tx, t.ops, clone(id)) ?=> Store else {
         return Ok(())
     }
@@ -1556,7 +1564,8 @@ fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step
             if let Some(r) = refused {
                 return op_end(mut tx, t, now_ms, id, take op_row, Failed(refusal_text(r)))
             }
-            if let Some(member) = store.fetch(tx, t.memberships, (repo_id, clone(email))) ?=> Store {
+            if let Some(member) = store.fetch(tx, t.memberships, (repo_id, clone(
+                email))) ?=> Store {
                 if let Some(uid) = member.uid {
                     drop_live(mut tx, t, repo_id, uid)?
                 }
@@ -1684,11 +1693,11 @@ fn state_code(s: DeliveryState) -> u8 {
 fn delivery_put(mut tx: store.Tx, t: RepoTables, id: String, was: Option[DeliveryState],
     row: DeliveryRow) -> Result[(), Fault] {
     if let Some(old) = was {
-        let _ = store.delete(mut tx, t.deliveries_by_state, (state_code(old),
-            row.event.received_ms, clone(id))) ?=> Store
+        let _ = store.delete(mut tx, t.deliveries_by_state, (state_code(old), row.event.received_ms,
+            clone(id))) ?=> Store
     }
-    store.put(mut tx, t.deliveries_by_state, (state_code(row.state), row.event.received_ms,
-        clone(id)), 0) ?=> Store
+    store.put(mut tx, t.deliveries_by_state, (state_code(row.state), row.event.received_ms, clone(
+        id)), 0) ?=> Store
     Ok(store.put(mut tx, t.deliveries, clone(id), row) ?=> Store)
 }
 
@@ -1745,7 +1754,8 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
         Installation(e) => {
             match e.action {
                 Deleted => {
-                    if let Some(old) = store.fetch(tx, t.installations, e.installation_id) ?=> Store {
+                    if let Some(old) = store.fetch(tx, t.installations,
+                        e.installation_id) ?=> Store {
                         let _ = store.delete(mut tx, t.installations_by_account, (old.account_id,
                             e.installation_id)) ?=> Store
                         let _ = store.delete(mut tx, t.installations, e.installation_id) ?=> Store
@@ -1862,12 +1872,12 @@ pub fn delivery_get(tx: store.Tx, t: RepoTables, id: String) -> Result[Option[De
 // ---- The agenda ----------------------------------------------------------------------------
 /// Sends each repository's oldest `Pending` delivery that is due. A later delivery of the
 /// same repository waits for it, so a Repo sees its deliveries in the order they arrived.
-fn fan_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
-    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+fn fan_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect],
+    mut wake: Option[u64]) -> Result[(), Fault] {
     let mut pending: List[String] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.deliveries_by_state, state_code(Pending), (
-            std.codec.key_of() : std.codec.Key[u8])) ?=> Store
+        let mut rows = store.range_prefix(tx, t.deliveries_by_state, state_code(Pending),
+            (std.codec.key_of() : std.codec.Key[u8])) ?=> Store
         while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
             list.push(mut pending, clone(k.2))
         }
@@ -1915,8 +1925,8 @@ fn sooner(a: Option[u64], b: u64) -> Option[u64] {
 /// Tells each repository with due work its new facts, and claims its queue once when the
 /// Repo has them. While a claim is open the queue is not claimed again before
 /// `claim_guard_ms`.
-fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
-    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect],
+    mut wake: Option[u64]) -> Result[(), Fault] {
     let mut due: List[iface.RepoId] = list.new()
     {
         let mut rows = store.range(tx, t.repos_by_work, Unbounded, Unbounded) ?=> Store
@@ -1963,8 +1973,8 @@ fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
     Ok(())
 }
 
-fn ops_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
-    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+fn ops_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect],
+    mut wake: Option[u64]) -> Result[(), Fault] {
     let mut running: List[(iface.DirOp, u64)] = list.new()
     {
         let mut rows = store.range(tx, t.ops_by_state, Unbounded, Unbounded) ?=> Store
@@ -1988,8 +1998,8 @@ fn ops_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
     Ok(())
 }
 
-fn mail_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
-    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+fn mail_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect],
+    mut wake: Option[u64]) -> Result[(), Fault] {
     let mut due: List[String] = list.new()
     {
         let mut rows = store.range(tx, t.mail_by_next, Unbounded, Unbounded) ?=> Store
@@ -2017,8 +2027,8 @@ fn mail_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
 }
 
 /// Orders everything that is due and one `Wake` for the earliest thing that is not.
-fn work(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect]) -> Result[
-    (), Fault] {
+fn work(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect]) ->
+    Result[(), Fault] {
     let mut wake: Option[u64] = None
     fan_out(mut tx, t, now_ms, mut effects, mut wake)?
     claim_out(mut tx, t, now_ms, mut effects, mut wake)?
@@ -2060,7 +2070,8 @@ fn ensured(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, said:
             SeedBytes(_) => return Ok(Turn(effects: take effects, refusal: Some(take unavailable),
                 job: None)),
             _ => {
-                store.cell_set(mut tx, t.capacity, CapacityNote(at_ms: now_ms, limit: limit)) ?=> Store
+                store.cell_set(mut tx, t.capacity, CapacityNote(at_ms: now_ms,
+                    limit: limit)) ?=> Store
                 return Ok(Turn(effects: take effects, refusal: Some(Capacity), job: None))
             },
         },
@@ -2090,8 +2101,8 @@ fn ensured(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, said:
 
 /// A Repo answered `claim`. The Directory's own items are applied here and completed; any
 /// other is the executor's `Job`.
-fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim: u64, reply: Result[
-    iface.RepoReply, iface.RepoFault]) -> Result[Turn, Fault] {
+fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim: u64,
+    reply: Result[iface.RepoReply, iface.RepoFault]) -> Result[Turn, Fault] {
     let mut effects: List[iface.DirectoryEffect] = list.new()
     let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
         return Ok(quiet(take effects))
@@ -2234,10 +2245,10 @@ pub fn sweep(mut tx: store.Tx, t: RepoTables, now_ms: u64, _input: ()) -> Result
     if now_ms > DELIVERIES_KEPT_MS {
         let cut = now_ms - DELIVERIES_KEPT_MS
         let mut old: List[(u8, u64, String)] = list.new()
-        for state in [Routed, Dropped] {
+        for state in[Routed, Dropped] {
             let code = state_code(state)
-            let mut rows = store.range(tx, t.deliveries_by_state, Included((code, 0, string.new(
-                ))), Excluded((code, cut, string.new()))) ?=> Store
+            let mut rows = store.range(tx, t.deliveries_by_state, Included((code, 0, string.new())),
+                Excluded((code, cut, string.new()))) ?=> Store
             while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
                 list.push(mut old, clone(k))
             }
@@ -2252,8 +2263,8 @@ pub fn sweep(mut tx: store.Tx, t: RepoTables, now_ms: u64, _input: ()) -> Result
     {
         let mut rows = store.range(tx, t.email_rate, Unbounded, Unbounded) ?=> Store
         while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
-            let ours = match std.codec.decode_at((std.codec.of() : std.codec.Codec[
-                iface.RateKind]), k.0, 0) {
+            let ours = match std.codec.decode_at((std.codec.of() : std.codec.Codec[iface.RateKind]),
+                k.0, 0) {
                 Ok(Otp(_)) => false,
                 Ok(_) => true,
                 Error(_) => false,

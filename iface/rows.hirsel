@@ -73,8 +73,8 @@ pub type InviteItem: codec + send {
 /// `PurgeRepo` list the repositories still to call. `RevokeCollaborators` lists every
 /// repository it calls, in order; its `Running(step)` counts the ones that answered.
 pub type OpBody: codec + send = Invite(RepoId, List[InviteItem]) | RemoveCollaborator(RepoId, Email)
-    | DeleteAccount(Uid, Email, List[RepoId]) | PurgeRepo(RepoId) | RevokeCollaborators(
-    CollabMatch, List[RepoId])
+    | DeleteAccount(Uid, Email, List[RepoId]) | PurgeRepo(RepoId) | RevokeCollaborators(CollabMatch,
+    List[RepoId])
 
 pub type OpPhase: codec + send = Running(u32) | Succeeded | Failed(String)
 

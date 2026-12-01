@@ -104,9 +104,8 @@ fn av_runs(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], branch: Stri
         list.push(mut out, ActivityItem(branch: string.from(branch), at_ms: run.created_ms,
             id: av_run_id(key), row: iface.ActivityRow(kind: Run, area: Action,
             subject: string.from(run.action_name), path: string.from(run.action_name),
-            previous_path: None, actor: take actor, actor_image: take actor_image,
-            actor_id: Some(clone(run.triggered_by)), title: Some(take title), commit_sha: None,
-            origin: Cms)))
+            previous_path: None, actor: take actor, actor_image: take actor_image, actor_id: Some(
+            clone(run.triggered_by)), title: Some(take title), commit_sha: None, origin: Cms)))
     }
     Ok(take out)
 }
@@ -170,8 +169,8 @@ pub fn activity_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid
 /// who caused it, one `Uploaded` feed row for each media file whose blob the batch changed
 /// (§5.4). A batch applied twice finds the blob in place the second time and adds no row.
 pub fn apply_batch(mut tx: store.Tx, t: DraftTables, now: u64, batch: iface.MirrorBatch,
-    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String])
-    -> Result[Out[iface.RepoReply], Fault] {
+    extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) ->
+    Result[Out[iface.RepoReply], Fault] {
     let mut uploads: List[(String, String)] = list.new()
     let patching = match batch.mode {
         Patch => true,
@@ -191,8 +190,8 @@ pub fn apply_batch(mut tx: store.Tx, t: DraftTables, now: u64, batch: iface.Mirr
                 let Media(root) = area_of(cfg, node.path, node.kind) else {
                     continue
                 }
-                let same = match st(store.fetch(tx, t.deps.mirror.tree, (string.from(
-                    batch.branch), string.from(node.path))))? {
+                let same = match st(store.fetch(tx, t.deps.mirror.tree, (string.from(batch.branch),
+                    string.from(node.path))))? {
                     Some(old) => same_sha(old.sha, node.sha),
                     None => false,
                 }
@@ -210,10 +209,10 @@ pub fn apply_batch(mut tx: store.Tx, t: DraftTables, now: u64, batch: iface.Mirr
         }
         for upload in uploads {
             st(activity_add(mut tx, t.deps.access, batch.branch, now, iface.ActivityRow(
-                kind: Uploaded, area: Media, subject: string.from(upload.0),
-                path: string.from(upload.1), previous_path: None, actor: clone(actor),
-                actor_image: clone(actor_image), actor_id: Some(clone(by)), title: None,
-                commit_sha: Some(sha_of(batch.target)), origin: Cms)))?
+                kind: Uploaded, area: Media, subject: string.from(upload.0), path: string.from(
+                upload.1), previous_path: None, actor: clone(actor), actor_image: clone(
+                actor_image), actor_id: Some(clone(by)), title: None, commit_sha: Some(sha_of(
+                batch.target)), origin: Cms)))?
         }
     }
     Ok(take applied)

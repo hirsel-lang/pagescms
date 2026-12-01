@@ -110,17 +110,17 @@ fn member_repos(tx: store.Tx, t: RepoTables, uid: iface.Uid, email: Option[iface
     List[(iface.RepoId, RepoRow)], Fault] {
     let mut ids: List[u64] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.memberships_by_user, clone(uid), (
-            std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
+        let mut rows = store.range_prefix(tx, t.memberships_by_user, clone(uid),
+            (std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
         while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
-            list.push(mut ids, k.1.id)
+            list.push(mut ids, k.1 .id)
         }
     }
     if let Some(addr) = email {
-        let mut rows = store.range_prefix(tx, t.memberships_by_email, clone(addr), (
-            std.codec.key_of() : std.codec.Key[iface.Email])) ?=> Store
+        let mut rows = store.range_prefix(tx, t.memberships_by_email, clone(addr),
+            (std.codec.key_of() : std.codec.Key[iface.Email])) ?=> Store
         while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
-            list.push(mut ids, k.1.id)
+            list.push(mut ids, k.1 .id)
         }
     }
     list.sort_ordered(mut ids)
@@ -154,8 +154,8 @@ pub fn shared_projects(tx: store.Tx, t: RepoTables, image_max: u64, uid: iface.U
         if list.len(out) == room {
             break
         }
-        list.push(mut out, SharedProject(repo_id: pair.0, owner: clone(pair.1.owner),
-            name: clone(pair.1.name)))
+        list.push(mut out, SharedProject(repo_id: pair.0, owner: clone(pair.1 .owner), name: clone(
+            pair.1 .name)))
     }
     Ok(take out)
 }
@@ -176,7 +176,7 @@ pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> 
             selection: s.selection, installation_id: s.id, collaborator_only: false))
     }
     for pair in member_repos(tx, t, viewer.uid, viewer.email)? {
-        let lower = lowercase(pair.1.owner)
+        let lower = lowercase(pair.1 .owner)
         let mut known = false
         for k in keys {
             if k.0 == lower {
@@ -186,7 +186,7 @@ pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> 
         if known {
             continue
         }
-        let via: u64 = match pair.1.installation_id {
+        let via: u64 = match pair.1 .installation_id {
             Some(n) => n,
             None => 0,
         }
@@ -195,8 +195,8 @@ pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> 
             None => Person,
         }
         list.push(mut keys, (take lower, list.len(all)))
-        list.push(mut all, RepoAccount(login: clone(pair.1.owner), kind: kind,
-            selection: Selected, installation_id: via, collaborator_only: true))
+        list.push(mut all, RepoAccount(login: clone(pair.1 .owner), kind: kind, selection: Selected,
+            installation_id: via, collaborator_only: true))
     }
     list.sort_ordered(mut keys)
     let room = view_rows_max(image_max, ACCOUNT_ITEM_MAX)
@@ -240,8 +240,8 @@ pub type AdminRepos: codec + send {
 /// regard to case, last opened first, with the size of each one's membership index. A page
 /// has `ADMIN_PAGE_SIZE` rows, or fewer when the frame holds fewer; a purged repository is
 /// not listed. Reads every repository row: the instance admin is its only caller.
-pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, page: u64) -> Result[
-    AdminRepos, Fault] {
+pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, page: u64) ->
+    Result[AdminRepos, Fault] {
     let mut size: u64 = int.widen(ADMIN_PAGE_SIZE)
     let room = view_rows_max(image_max, ADMIN_REPO_ITEM_MAX)
     if room < size {
@@ -288,8 +288,8 @@ pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, 
             continue
         }
         let mut members: u64 = 0
-        let mut rows = store.range_prefix(tx, t.memberships, id, (std.codec.key_of() :
-            std.codec.Key[iface.RepoId])) ?=> Store
+        let mut rows = store.range_prefix(tx, t.memberships, id,
+            (std.codec.key_of() : std.codec.Key[iface.RepoId])) ?=> Store
         while let Some(_) = store.next_in(tx, mut rows) ?=> Store {
             members += 1
         }
@@ -409,11 +409,10 @@ pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Res
     let needle = lowercase(std.string.trim(input.query))
     let owner = lowercase(input.account.login)
     for pair in member_repos(tx, t, input.uid, input.email)? {
-        if lowercase(pair.1.owner) != owner {
+        if lowercase(pair.1 .owner) != owner {
             continue
         }
-        if string.byte_len(needle) > 0 && !std.string.contains(lowercase(pair.1.name),
-            needle) {
+        if string.byte_len(needle) > 0 && !std.string.contains(lowercase(pair.1 .name), needle) {
             continue
         }
         let full = lowercase("\(pair.1.owner)/\(pair.1.name)")
@@ -427,9 +426,9 @@ pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Res
             continue
         }
         list.push(mut names, take full)
-        list.push(mut keys, (U64_MAX, clone(pair.1.name), list.len(all)))
-        list.push(mut all, RepoSummary(id: pair.0, owner: clone(pair.1.owner),
-            name: clone(pair.1.name), private_repo: true, default_branch: None, updated_ms: None))
+        list.push(mut keys, (U64_MAX, clone(pair.1 .name), list.len(all)))
+        list.push(mut all, RepoSummary(id: pair.0, owner: clone(pair.1 .owner), name: clone(
+            pair.1 .name), private_repo: true, default_branch: None, updated_ms: None))
     }
     list.sort_ordered(mut keys)
     let room = view_rows_max(image_max, SUMMARY_ITEM_MAX)
@@ -473,6 +472,6 @@ pub fn from_template(input: FromTemplate) -> Result[Generate, Fault] {
     let Some(s) = seen_as(input.account, input.seen) else {
         return Error(Refused(Invalid("GitHub installation was not found")))
     }
-    Ok(Generate(owner: clone(s.account.login), name: clone(input.name),
-        template_owner: clone(input.template_owner), template_name: clone(input.template_name)))
+    Ok(Generate(owner: clone(s.account.login), name: clone(input.name), template_owner: clone(
+        input.template_owner), template_name: clone(input.template_name)))
 }

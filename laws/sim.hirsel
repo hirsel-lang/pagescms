@@ -804,8 +804,7 @@ fn note(mut w: World, n: DirNote) {
             let _ = list.set(mut w.browsers, r.browser, take b)
         },
         Opened(_, _, _, _) => if w.deaf {
-            breach(mut w.report.open,
-                "a repository opened on a question GitHub did not answer")
+            breach(mut w.report.open, "a repository opened on a question GitHub did not answer")
         },
         Refused(req, _) => {
             let Some(r) = request_of(w, req) else {
@@ -917,8 +916,8 @@ fn note_entry(mut w: World, at: u64, call: iface.RepoCall, reply: iface.RepoRepl
             if let Claimed(c) = reply {
                 if let Work(work) = c {
                     found = Some(encoded_item(work.item))
-                    list.push(mut w.leases, Leased(place: at, lease: work.lease,
-                        item: encoded_item(work.item)))
+                    list.push(mut w.leases, Leased(place: at, lease: work.lease, item: encoded_item(
+                        work.item)))
                 }
             }
             let Some(item) = take found else {
@@ -1051,8 +1050,8 @@ fn browse(mut w: World, mut dbs: List[store.Db], browser: u64, at: u64, work: bo
         },
     }
     if work {
-        list.push(mut w.authors, Authored(repo: ri, path: "\(folder)/.gitkeep",
-            account: b.account, lone: lone))
+        list.push(mut w.authors, Authored(repo: ri, path: "\(folder)/.gitkeep", account: b.account,
+            lone: lone))
     }
 }
 
@@ -1134,8 +1133,7 @@ fn arrive(mut w: World, mut g: Rng, mut dbs: List[store.Db], effect: iface.Direc
                     let mut p: Place = clone(w.places[at])
                     p.kept = None
                     let _ = list.set(mut w.places, at, take p)
-                    answer_home(mut w, mut g, k.effect, k.sent, Repo(Error(Unreachable(
-                        "closed"))))
+                    answer_home(mut w, mut g, k.effect, k.sent, Repo(Error(Unreachable("closed"))))
                 }
             }
             let _ = enter(mut w, mut g, mut dbs, at, effect, sent)
@@ -1419,9 +1417,8 @@ fn act(mut w: World, mut g: Rng, mut db: store.Db, mut dbs: List[store.Db], a: A
             let mut email = text_of("u", account)
             string.push(mut email, "@example.com")
             let ask = InviteAsk(sid: take sid, op: iface.DirOp(ulid: drawn_text(mut g, ULID_LETTERS,
-                26)), repo: iface.RepoId(id: repo_number(repo)), email: take email,
-                push: can_push(w.truth, owner, repo), app: gh_installation_of(w.gh, repo_number(
-                repo)))
+                26)), repo: iface.RepoId(id: repo_number(repo)), email: take email, push: can_push(
+                w.truth, owner, repo), app: gh_installation_of(w.gh, repo_number(repo)))
             let refused = dir_run(mut w, mut g, mut db, Invite(take ask))
             if let None = refused {
                 if !list.contains(w.truth.members[repo], account) {
@@ -1482,7 +1479,8 @@ fn draw_world(mut g: Rng, shape: Shape, mut gh: GitHub) -> Truth {
 /// A member of `repo`: invited twice early, in case the first invitation is refused; asking
 /// for a token before `when` and after it, calling around it, and asking and calling once
 /// more long after the schedule's losses stopped.
-fn draw_member(mut g: Rng, shape: Shape, mut script: List[Beat], repo: u64, account: u64, when: u64) {
+fn draw_member(mut g: Rng, shape: Shape, mut script: List[Beat], repo: u64, account: u64,
+    when: u64) {
     list.push(mut script, Beat(at_ms: 45 * SECOND + under(mut g, 15 * SECOND), act: Invite(repo,
         account)))
     list.push(mut script, Beat(at_ms: 100 * SECOND + under(mut g, 20 * SECOND), act: Invite(repo,
@@ -1576,8 +1574,8 @@ fn draw_script(mut g: Rng, shape: Shape, truth: Truth) -> List[Beat] {
             draw_member(mut g, shape, mut script, other, here[at], when)
         }
         if chance(mut g, 50) {
-            list.push(mut script, Beat(at_ms: when - under(mut g, MINUTE), act: Dark(ended,
-                7 * MINUTE)))
+            list.push(mut script, Beat(at_ms: when - under(mut g, MINUTE), act: Dark(ended, 7 *
+                MINUTE)))
         }
         list.push(mut script, Beat(at_ms: when, act: End(ended, under(mut g, 3))))
     }
@@ -1621,15 +1619,14 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
         config: DirConfig(issuer: "https://cms.example", origin: "https://cms.example",
         directory_store: string.into_bytes("directory"), genesis_key: list.new(),
         admin_emails: take admins), places: list.new(), children: shape.children,
-        pending: list.new(), runs: list.new(), next_run: 1, sends: 0, flights: list.new(), gh: take gh, truth: take truth,
-        browsers: take browsers, requests: list.new(), next_req: 1, deaf: false, hold: None,
-        polls: list.new(), queued: list.new(), leases: list.new(),
+        pending: list.new(), runs: list.new(), next_run: 1, sends: 0, flights: list.new(),
+        gh: take gh, truth: take truth, browsers: take browsers, requests: list.new(), next_req: 1,
+        deaf: false, hold: None, polls: list.new(), queued: list.new(), leases: list.new(),
         delivered: list.new(), ends: take ends, cleared: list.new(), authors: list.new(),
-        report: Report(unlanded: None, revocation: None, audience: None,
-        stranded: None, mints: 0, commits: 0, denied: 0, strayed: 0, after_revoke: 0,
-        before_revoke: 0, queued: 0, claimed: 0, completed: 0, open: None, unanswered: 0,
-        polled: None, rested: 0, roused: 0, members: None, member_after: 0, member_before: 0,
-        ousted: 0, kept: 0, authored: 0))
+        report: Report(unlanded: None, revocation: None, audience: None, stranded: None, mints: 0,
+        commits: 0, denied: 0, strayed: 0, after_revoke: 0, before_revoke: 0, queued: 0, claimed: 0,
+        completed: 0, open: None, unanswered: 0, polled: None, rested: 0, roused: 0, members: None,
+        member_after: 0, member_before: 0, ousted: 0, kept: 0, authored: 0))
     let config: DirConfig = clone(w.config)
     let _ = dir_run(mut w, mut g, mut db, Start(take config))
     let mut cursor: u64 = 0

@@ -137,8 +137,7 @@ fn distinct(take paths: List[String]) -> List[String] {
 
 fn encoded_len(event: iface.Event) -> u64 {
     let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Event]), mut raw,
-        event))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Event]), mut raw, event))
     list.len(raw)
 }
 
@@ -172,14 +171,13 @@ fn push_at(doc: std.json.Json) -> Option[iface.PushEvent] {
         mut modified, mut budget) && paths_at(doc, "removed", mut removed, mut budget)
     if !fits {
         return Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc,
-            "/before"), after: sha_at(doc, "/after"), head_ms: ms_at(doc,
-            "/head_commit/timestamp"), added: list.new(), modified: list.new(),
-            removed: list.new(), truncated: true))
+            "/before"), after: sha_at(doc, "/after"), head_ms: ms_at(doc, "/head_commit/timestamp"),
+            added: list.new(), modified: list.new(), removed: list.new(), truncated: true))
     }
     Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc, "/before"),
         after: sha_at(doc, "/after"), head_ms: ms_at(doc, "/head_commit/timestamp"),
-        added: distinct(take added),
-        modified: distinct(take modified), removed: distinct(take removed), truncated: false))
+        added: distinct(take added), modified: distinct(take modified), removed: distinct(
+        take removed), truncated: false))
 }
 
 fn run_at(doc: std.json.Json, received_ms: u64) -> Option[iface.WorkflowRunEvent] {
@@ -294,8 +292,8 @@ fn body_of(doc: std.json.Json, event: String, received_ms: u64) -> iface.EventBo
                 let added = repos_at(doc, "/repositories_added", account)
                 let removed = repos_at(doc, "/repositories_removed", account)
                 return InstallationRepos(iface.InstallationReposEvent(installation_id: id,
-                    account: take account, selection: selection_at(doc,
-                    "/repository_selection"), added: take added, removed: take removed))
+                    account: take account, selection: selection_at(doc, "/repository_selection"),
+                    added: take added, removed: take removed))
             }
         }
     } else if event == "installation_target" {
@@ -303,9 +301,8 @@ fn body_of(doc: std.json.Json, event: String, received_ms: u64) -> iface.EventBo
             if let Some(id) = num_at(doc, "/installation/id") {
                 if let Some(account) = account_at(doc, "/account") {
                     if let Some(previous) = text_at(doc, "/changes/login/from") {
-                        return InstallationTarget(iface.InstallationTargetEvent(
-                            installation_id: id, account: take account,
-                            previous_login: take previous))
+                        return InstallationTarget(iface.InstallationTargetEvent(installation_id: id,
+                            account: take account, previous_login: take previous))
                     }
                 }
             }
@@ -334,8 +331,7 @@ pub fn normalize(event: String, delivery: String, received_ms: u64, body: String
             let cut: Option[iface.PushEvent] = match out.body {
                 Push(e) => Some(iface.PushEvent(repo: clone(e.repo), branch: clone(e.branch),
                     before: clone(e.before), after: clone(e.after), head_ms: e.head_ms,
-                    added: list.new(),
-                    modified: list.new(), removed: list.new(), truncated: true)),
+                    added: list.new(), modified: list.new(), removed: list.new(), truncated: true)),
                 _ => None,
             }
             match cut {

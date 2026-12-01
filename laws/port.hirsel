@@ -47,8 +47,8 @@ pub type InviteAsk: send {
 /// `Invite` is `collab.invite` of one address (§3.7).
 pub type DirIn: send = Start(DirConfig) | SignIn(SignIn) | Open(u64, String, String, String)
     | Token(u64, String, iface.RepoId) | RevokeUser(u64, String, iface.Uid) | Hook(iface.Event,
-    iface.DirOp)
-    | Answer(iface.Ticket, iface.Answer) | Tick | JobDone(iface.RepoId) | Invite(InviteAsk)
+    iface.DirOp) | Answer(iface.Ticket, iface.Answer) | Tick | JobDone(iface.RepoId) | Invite(
+    InviteAsk)
 
 /// How a request ended. `Minted(req, uid, audience, expires_ms)` is the scoped token the shell
 /// mints (§2.6 step 2): its subject, its one audience and its expiry.
@@ -88,7 +88,6 @@ pub type RepoOut: send {
 
 /// `Unlanded` names an entry point no kernel has yet: the laws that need it are red.
 pub type PortError: send = Refused(iface.Refusal) | Store(store.Error) | Unlanded(String)
-
 
 /// `s` in Unicode lowercase (std writes case maps into a sink).
 fn lowercase(s: String) -> String {

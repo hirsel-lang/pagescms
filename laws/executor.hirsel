@@ -147,11 +147,11 @@ pub fn exec_begin(repo: iface.RepoId, work: iface.Work, take creds: ExecCreds) -
         None => Wrapped(clone(creds.own)),
     }
     let mut run = ExecRun(repo: repo, work: clone(work), creds: take creds, cred: take cred,
-        phase: Ending,
-        branch: string.new(), row: None, files: list.new(), texts: list.new(), data: list.new(),
-        part: 0, head: iface.Sha(hex: string.new()), tree: iface.Sha(hex: string.new()), at: 0,
-        blobs: list.new(), commit: iface.Sha(hex: string.new()), tries: 0, latest: None,
-        nodes: list.new(), seq: 0, want: list.new(), heads: list.new(), page: 1)
+        phase: Ending, branch: string.new(), row: None, files: list.new(), texts: list.new(),
+        data: list.new(), part: 0, head: iface.Sha(hex: string.new()), tree: iface.Sha(
+        hex: string.new()), at: 0, blobs: list.new(), commit: iface.Sha(hex: string.new()),
+        tries: 0, latest: None, nodes: list.new(), seq: 0, want: list.new(), heads: list.new(),
+        page: 1)
     let step = match work.item {
         GitHubOp(op) => exec_repo(mut run, OpRow, OutboxOp(op)),
         Sync(branch, _) => {

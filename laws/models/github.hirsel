@@ -745,7 +745,8 @@ fn gh_set_head(mut m: GitHub, now_ms: u64, ri: u64, branch: String, sha: String)
     }
     list.push(mut m.events, Push(iface.PushEvent(repo: gh_ref(m.repos[ri]), branch: string.from(
         branch), before: take before_sha, after: Some(iface.Sha(hex: string.from(sha))),
-        head_ms: head_ms, added: take added, modified: take modified, removed: take removed, truncated: false)))
+        head_ms: head_ms, added: take added, modified: take modified, removed: take removed,
+        truncated: false)))
 }
 
 fn gh_apply(mut repo: GhRepo, base: List[GhEntry], changes: List[GhChange]) -> List[GhEntry] {
@@ -1476,8 +1477,7 @@ fn gh_search(m: GitHub, req: iface.GitHubRequest, who: GhWho) -> iface.GitHubRes
     let mut seen: u64 = 0
     let mut items = string.from("[")
     for repo in m.repos {
-        if !gh_reads(m, who, repo) || !std.string.contains(lowercase(repo.name),
-            keyword) {
+        if !gh_reads(m, who, repo) || !std.string.contains(lowercase(repo.name), keyword) {
             continue
         }
         if string.byte_len(owner) > 0 && !std.string.eq_ignore_case(repo.owner, owner) {

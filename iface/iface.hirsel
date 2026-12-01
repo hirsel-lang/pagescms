@@ -156,9 +156,8 @@ pub type Role: codec + send {
 
 /// Upstream's collaborator: every content and media operation, and no action.
 pub fn collaborator() -> Role {
-    Role(entry: EntryOps(create: true, update: true, rename: true, delete: true),
-        media: MediaOps(write: true, replace: true, rename: true, delete: true),
-        actions: list.new())
+    Role(entry: EntryOps(create: true, update: true, rename: true, delete: true), media: MediaOps(
+        write: true, replace: true, rename: true, delete: true), actions: list.new())
 }
 
 /// What the Directory tells a Repo about one user at each token mint. It is also the value of

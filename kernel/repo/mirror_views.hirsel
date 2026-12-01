@@ -174,8 +174,8 @@ fn push_text(mut hay: String, v: iface.Value) {
 
 /// Whether an entry matches a search: `needle`, already lowercased, is in the file name, the
 /// path or the text of a search field, compared with ASCII letters lowercased.
-pub fn entry_matches(item: iface.ContentItem, path: String, row: iface.EntryRow, needle: String)
-    -> bool {
+pub fn entry_matches(item: iface.ContentItem, path: String, row: iface.EntryRow, needle: String) ->
+    bool {
     if string.byte_len(needle) == 0 {
         return true
     }
@@ -210,8 +210,8 @@ fn child_dirs(tx: store.Tx, t: MirrorTables, item: iface.ContentItem, branch: St
     if !item.subfolders {
         return Ok(take out)
     }
-    let mut rows = store.lookup_prefix(tx, t.by_parent, (string.from(branch), string.from(
-        parent)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
+    let mut rows = store.lookup_prefix(tx, t.by_parent, (string.from(branch), string.from(parent)),
+        (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
     while let Some((k, row)) = st(store.next_indexed(mut rows))? {
         let is_dir = match row.kind {
             Dir => true,
@@ -334,12 +334,12 @@ pub fn collection_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: Coll
     let mut file_to: u64 = 0
     if !indexed_sort {
         {
-            let mut rows = store.range_prefix(tx, t.entries, (string.from(args.branch),
-                string.from(args.name)), (std.codec.key_of() : std.codec.Key[(String,
-                String)])) ?=> |e| Store(take e)
+            let mut rows = store.range_prefix(tx, t.entries, (string.from(args.branch), string.from(
+                args.name)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(
+                take e)
             while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
-                if parent_of(k.2) != parent || !entry_matches(item, k.2, row, needle) ||
-                    !in_locale(item, k.2, tongue) {
+                if parent_of(k.2) != parent || !entry_matches(item, k.2, row, needle) || !in_locale(
+                    item, k.2, tongue) {
                     continue
                 }
                 let mut key = take k
@@ -477,9 +477,8 @@ pub fn references_page(tx: store.Tx, t: MirrorTables, image_max: u64, branch: St
     let to: u64 = from + to_u64(REFERENCES_SIZE)
     let mut items: List[CollectionItem] = list.new()
     let mut total: u64 = 0
-    let mut rows = store.range_prefix(tx, t.entries, (string.from(branch), string.from(
-        collection)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take
-        e)
+    let mut rows = store.range_prefix(tx, t.entries, (string.from(branch), string.from(collection)),
+        (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
     while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
         if !entry_matches(item, k.2, row, needle) {
             continue
@@ -516,9 +515,8 @@ pub fn references_lookup(tx: store.Tx, t: MirrorTables, image_max: u64, branch: 
     if list.len(values) == 0 {
         return Ok(CollectionPage(items: take items, total: total))
     }
-    let mut rows = store.range_prefix(tx, t.entries, (string.from(branch), string.from(
-        collection)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take
-        e)
+    let mut rows = store.range_prefix(tx, t.entries, (string.from(branch), string.from(collection)),
+        (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
     while let Some((take k, take row)) = st(store.next_in(tx, mut rows))? {
         let Some(found) = field_value(k.2, row.fields, field) else {
             continue
@@ -628,8 +626,8 @@ pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs
         if !shown_file(media, args.extensions, row.kind, k.1) {
             continue
         }
-        let entry = MediaItem(path: string.from(k.1), sha: iface.Sha(hex: string.from(
-            row.sha.hex)), size: row.size, kind: clone(row.kind))
+        let entry = MediaItem(path: string.from(k.1), sha: iface.Sha(hex: string.from(row.sha.hex)),
+            size: row.size, kind: clone(row.kind))
         match row.kind {
             Dir => list.push(mut dirs, take entry),
             File => list.push(mut files, take entry),
@@ -668,8 +666,8 @@ pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs
 }
 
 /// One page of the branch list, by name.
-pub fn branches_page(tx: store.Tx, t: MirrorTables, image_max: u64, page: u32, size: u32) ->
-    Result[BranchPage, Fault] {
+pub fn branches_page(tx: store.Tx, t: MirrorTables, image_max: u64, page: u32, size: u32) -> Result[
+    BranchPage, Fault] {
     check_size(image_max, BRANCH_ITEM_MAX, size)?
     let total = st(store.count(tx, t.branches, Unbounded, Unbounded))?
     let from: u64 = to_u64(page) * to_u64(size)
@@ -738,8 +736,8 @@ pub fn cache_status(tx: store.Tx, t: MirrorTables, image_max: u64, branch: Strin
     let mut total: u64 = 0
     let mut n_files: u64 = 0
     let mut n_dirs: u64 = 0
-    let mut rows = store.range_prefix(tx, t.tree, string.from(branch), std.codec.key_string())
-        ?=> |e| Store(take e)
+    let mut rows = store.range_prefix(tx, t.tree, string.from(branch),
+        std.codec.key_string()) ?=> |e| Store(take e)
     while let Some((k, row)) = st(store.next_in(tx, mut rows))? {
         if !is_file(row.kind) {
             n_dirs += 1

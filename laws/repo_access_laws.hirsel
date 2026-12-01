@@ -653,15 +653,15 @@ fn ra_role_agrees(mut db: store.Db, t: Tables, who: String, config: iface.Config
     } else {
         ""
     }
-    let same = p.manage == m_can(role, Manage) && p.push == m_can(role, Manage) && p.entry.create
-        == m_can(role, Entry(Create, "posts", "content/posts/b.md")) && p.entry.update == m_can(
-        role, Entry(Update, "posts", "content/posts/a.md")) && p.entry.rename == m_can(role,
-        EntryMove("posts", "content/posts/a.md", "content/posts/c.md")) && p.entry.delete == m_can(
-        role, Entry(Delete, "posts", "content/posts/a.md")) && p.media.write == m_can(role, Media(
-        Write, "images", "static/b.png")) && p.media.replace == m_can(role, Media(Replace, "images",
+    let same = p.manage == m_can(role, Manage) && p.push == m_can(role, Manage) && p.entry.create ==
+        m_can(role, Entry(Create, "posts", "content/posts/b.md")) && p.entry.update == m_can(role,
+        Entry(Update, "posts", "content/posts/a.md")) && p.entry.rename == m_can(role, EntryMove(
+        "posts", "content/posts/a.md", "content/posts/c.md")) && p.entry.delete == m_can(role,
+        Entry(Delete, "posts", "content/posts/a.md")) && p.media.write == m_can(role, Media(Write,
+        "images", "static/b.png")) && p.media.replace == m_can(role, Media(Replace, "images",
         "static/a.png")) && p.media.rename == m_can(role, MediaMove("images", "static/a.png",
-        "static/c.png")) && p.media.delete == m_can(role, Media(Delete, "images", "static/a.png"))
-        && ra_join(p.runnable, " ") == runnable
+        "static/c.png")) && p.media.delete == m_can(role, Media(Delete, "images",
+        "static/a.png")) && ra_join(p.runnable, " ") == runnable
     if !same {
         ra_role_fail("the shell's permissions differ from the decisions", at, 0)
     }

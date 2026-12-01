@@ -48,7 +48,8 @@ pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.
     let mut branches: List[String] = list.new()
     list.push(mut branches, string.from(facts.default_branch))
     let mut held: u64 = 0
-    let mut rows = store.range(tx, t.deps.mirror.branches, Unbounded, Unbounded) ?=> |e| Store(take e)
+    let mut rows = store.range(tx, t.deps.mirror.branches, Unbounded, Unbounded) ?=> |e| Store(
+        take e)
     while let Some((take name, _row)) = st(store.next_in(tx, mut rows))? {
         if name == facts.default_branch {
             continue
@@ -205,7 +206,8 @@ fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.U
     let mut text: List[Bytes] = list.new()
     let mut pending: Option[PendingOp] = None
     if path != "" {
-        let node = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(path))))?
+        let node = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(
+            path))))?
         if let Some(n) = view node {
             if is_file(n.kind) {
                 if n.parts > 0 {
@@ -286,8 +288,8 @@ fn vw_configuration_fits(image_max: u64, v: ConfigurationView) -> bool {
 /// `Manage`.
 pub fn configuration_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
     branch: String) -> Result[ConfigurationView, Fault] {
-    let EntryView(id: _, path: _, sha: take sha, text: take text, pending: _, draft: take draft) = vw_entry(
-        tx, t, image_max, now, uid, branch, Config, None)?
+    let EntryView(id: _, path: _, sha: take sha, text: take text, pending: _, draft: take draft) =
+        vw_entry(tx, t, image_max, now, uid, branch, Config, None)?
     let configured = st(store.fetch(tx, t.deps.mirror.configs, string.from(branch)))?
     let errors: List[iface.ConfigError] = match view configured {
         Some(r) => clone(r.errors),

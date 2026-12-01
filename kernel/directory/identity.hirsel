@@ -1242,9 +1242,8 @@ pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, input: AdminUse
                 Some(l) => lowercase(l),
                 None => string.new(),
             }
-            if string.byte_len(needle) == 0 || string.contains(lowercase(user.name),
-                needle) || string.contains(user.email.lower, needle) || string.contains(login,
-                needle) {
+            if string.byte_len(needle) == 0 || string.contains(lowercase(user.name), needle) ||
+                string.contains(user.email.lower, needle) || string.contains(login, needle) {
                 list.push(mut hits, (clone(uid), clone(user)))
             }
         }
@@ -1673,8 +1672,8 @@ fn callback_failed(mut tx: store.Tx, t: IdentityTables, req: u64, why: iface.Cal
     callback_end(mut tx, t, req, Denied(OAuthCallback(why)))
 }
 
-fn callback_end(mut tx: store.Tx, t: IdentityTables, req: u64, take outcome: SignIn) ->
-    Result[IdentityStep, IdentityFault] {
+fn callback_end(mut tx: store.Tx, t: IdentityTables, req: u64, take outcome: SignIn) -> Result[
+    IdentityStep, IdentityFault] {
     let _ = store.delete(mut tx, t.callbacks, req) ?=> Store
     Ok(IdentityStep(effects: list.new(), ended: Some(CallbackEnd(req: req, outcome: take outcome))))
 }
@@ -1886,7 +1885,6 @@ pub fn identity_sweep(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: (
     }
     Ok(list.new())
 }
-
 
 /// `s` in Unicode lowercase (std writes case maps into a sink).
 fn lowercase(s: String) -> String {

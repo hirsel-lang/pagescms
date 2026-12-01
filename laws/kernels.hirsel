@@ -172,11 +172,10 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             }
             let mut emails: List[String] = list.new()
             list.push(mut emails, clone(ask.email))
-            Ok(dir_effects(directory_kernel.invite(mut tx, t.repos, now_ms,
-                directory_kernel.Invite(op: clone(ask.op), manage: directory_kernel.Manage(
-                actor: take actor, push: push, app: Installed(installation, clone(login))),
-                repo_id: ask.repo, emails: take emails, people: list.new(), mail: true,
-                locale: "en")) ?=> dir_repos_fault))
+            Ok(dir_effects(directory_kernel.invite(mut tx, t.repos, now_ms, directory_kernel.Invite(
+                op: clone(ask.op), manage: directory_kernel.Manage(actor: take actor, push: push,
+                app: Installed(installation, clone(login))), repo_id: ask.repo, emails: take emails,
+                people: list.new(), mail: true, locale: "en")) ?=> dir_repos_fault))
         },
     }
 }

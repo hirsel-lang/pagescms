@@ -270,9 +270,8 @@ fn model_config(v: u64) -> Option[List[MColl]] {
     let mut out: List[MColl] = list.new()
     if v == 0 {
         list.push(mut out, MColl(name: "posts", path: "posts", ext: "json", subfolders: true,
-            exclude: strings("drafts", "", "", "", ""), kept: strings("title", "n", "draft",
-            "tags", "meta.k"), sort: "n", folders_first: true, search: strings("title", "", "",
-            "", "")))
+            exclude: strings("drafts", "", "", "", ""), kept: strings("title", "n", "draft", "tags",
+            "meta.k"), sort: "n", folders_first: true, search: strings("title", "", "", "", "")))
         list.push(mut out, MColl(name: "docs", path: "docs", ext: "md", subfolders: false,
             exclude: list.new(), kept: strings("title", "", "", "", ""), sort: "name",
             folders_first: false, search: list.new()))
@@ -299,8 +298,8 @@ fn model_config(v: u64) -> Option[List[MColl]] {
     None
 }
 
-fn listing_of(take fields: List[String], primary: Option[String], take sort: List[String], take
-    search: List[String], default_sort: Option[String], folders_first: Option[bool]) ->
+fn listing_of(take fields: List[String], primary: Option[String], take sort: List[String],
+    take search: List[String], default_sort: Option[String], folders_first: Option[bool]) ->
     iface.View {
     iface.View(layout: None, folders_first: folders_first, node: None, fields: take fields,
         primary: clone(primary), sort: take sort, search: take search, default_search: None,
@@ -317,12 +316,12 @@ fn field(name: String, take kind: iface.FieldKind) -> iface.Field {
         localized: false, fields: list.new(), blocks: list.new(), block_key: None)
 }
 
-fn collection(name: String, path: String, take format: iface.Format, ext: String,
-    subfolders: bool, take exclude: List[String], take listing: iface.View, take fields: List[
-    iface.Field]) -> iface.ContentItem {
+fn collection(name: String, path: String, take format: iface.Format, ext: String, subfolders: bool,
+    take exclude: List[String], take listing: iface.View, take fields: List[iface.Field]) ->
+    iface.ContentItem {
     iface.ContentItem(name: string.from(name), label: string.from(name), icon: None,
-        kind: Collection, path: string.from(path), format: take format, extension: string.from(
-        ext), delimiters: None, filename: None, filename_field: None, subfolders: subfolders,
+        kind: Collection, path: string.from(path), format: take format, extension: string.from(ext),
+        delimiters: None, filename: None, filename_field: None, subfolders: subfolders,
         exclude: take exclude, large: false, operations: iface.Operations(create: true,
         rename: true, delete: true), listing: take listing, fields: take fields, list: false,
         i18n: None, commit: no_commit(), actions: list.new())
@@ -334,43 +333,42 @@ fn typed_config(v: u64) -> Option[iface.Config] {
     let mut content: List[iface.ContentItem] = list.new()
     if v == 0 {
         list.push(mut content, collection("posts", "posts", Json, "json", true, strings("drafts",
-            "", "", "", ""), listing_of(strings("title", "n", "draft", "tags", "meta.k"), Some("title"),
-            strings("title", "n", "", "", ""), strings("title", "", "", "", ""), Some("n"), Some(
-            true)), list.new()))
+            "", "", "", ""), listing_of(strings("title", "n", "draft", "tags", "meta.k"), Some(
+            "title"), strings("title", "n", "", "", ""), strings("title", "", "", "", ""), Some(
+            "n"), Some(true)), list.new()))
         let mut fields: List[iface.Field] = list.new()
         list.push(mut fields, field("title", Str))
         list.push(mut fields, field("body", Object))
-        list.push(mut content, collection("docs", "docs", JsonFrontmatter, "md", false,
-            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+        list.push(mut content, collection("docs", "docs", JsonFrontmatter, "md", false, list.new(),
+            listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
         list.push(mut content, iface.ContentItem(name: "site", label: "site", icon: None,
             kind: File, path: "data/site.json", format: Json, extension: "json", delimiters: None,
             filename: None, filename_field: None, subfolders: false, exclude: list.new(),
             large: false, operations: iface.Operations(create: true, rename: true, delete: true),
             listing: listing_of(list.new(), None, list.new(), list.new(), None, None),
-            fields: list.new(), list: false, i18n: None, commit: no_commit(),
-            actions: list.new()))
+            fields: list.new(), list: false, i18n: None, commit: no_commit(), actions: list.new()))
     } else if v == 1 {
         list.push(mut content, collection("posts", "posts", Json, "json", false, list.new(),
-            listing_of(strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None,
-            None), list.new()))
+            listing_of(strings("title", "", "", "", ""), Some("title"), list.new(), list.new(),
+            None, None), list.new()))
         list.push(mut content, collection("all", "", Json, "json", true, list.new(), listing_of(
             strings("title", "", "", "", ""), Some("title"), list.new(), list.new(), None, None),
             list.new()))
     } else if v == 3 {
-        list.push(mut content, collection("posts", "posts", Json, "json", true, list.new(), listing_of(
-            strings("title", "n", "body", "", ""), Some("title"), strings("title", "n", "draft",
-            "", ""), strings("title", "", "", "", ""), Some("n"), Some(true)), list.new()))
+        list.push(mut content, collection("posts", "posts", Json, "json", true, list.new(),
+            listing_of(strings("title", "n", "body", "", ""), Some("title"), strings("title", "n",
+            "draft", "", ""), strings("title", "", "", "", ""), Some("n"), Some(true)), list.new()))
         let mut fields: List[iface.Field] = list.new()
         list.push(mut fields, field("title", Str))
-        list.push(mut content, collection("notes", "notes", JsonFrontmatter, "md", true,
-            list.new(), listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
+        list.push(mut content, collection("notes", "notes", JsonFrontmatter, "md", true, list.new(),
+            listing_of(list.new(), None, list.new(), list.new(), None, None), take fields))
     } else {
         return None
     }
     let mut media: List[iface.MediaRoot] = list.new()
-    list.push(mut media, iface.MediaRoot(name: "media", label: "media", icon: None,
-        input: "media", output: "/media", path: None, extensions: None, rename: Keep,
-        commit: no_commit(), actions: list.new()))
+    list.push(mut media, iface.MediaRoot(name: "media", label: "media", icon: None, input: "media",
+        output: "/media", path: None, extensions: None, rename: Keep, commit: no_commit(),
+        actions: list.new()))
     Some(iface.Config(content: take content, media: take media, actions: list.new(),
         settings: iface.Settings(config: true, cache: true, merge: None, commit: no_commit()),
         i18n: None, navigation: iface.Navigation(content: list.new(), media: list.new())))
@@ -519,8 +517,8 @@ fn show_value(mut out: String, v: iface.Value) {
     }
 }
 
-fn entry_line(branch: String, coll: String, path: String, sha: String, cells: List[
-    iface.FieldCell], failed: bool) -> String {
+fn entry_line(branch: String, coll: String, path: String, sha: String, cells: List[iface.FieldCell],
+    failed: bool) -> String {
     let mut out = string.from(branch)
     string.push(mut out, " | ")
     string.push(mut out, coll)
@@ -708,7 +706,8 @@ fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
     let mut out = empty_reply()
     match e.call {
         Apply(batch) => {
-            let mut done = repo_kernel.mirror_apply(mut tx, e.t.mirror, batch, repo_kernel.json_fields)?
+            let mut done = repo_kernel.mirror_apply(mut tx, e.t.mirror, batch,
+                repo_kernel.json_fields)?
             out.reply = replace(mut done.reply, Done)
             out.effects = replace(mut done.effects, list.new())
         },
@@ -725,7 +724,8 @@ fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
             out.effects = replace(mut done.effects, list.new())
         },
         Ingest(delivery, event) => {
-            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, e.now, delivery, event)?
+            let mut done = repo_kernel.ingest(mut tx, e.t.mirror, e.t.access, e.now, delivery,
+                event)?
             out.reply = replace(mut done.reply, Done)
             out.effects = replace(mut done.effects, list.new())
             out.run = match done.run {
@@ -747,8 +747,7 @@ fn transact(mut tx: store.Tx, e: Env) -> Result[Reply, repo_kernel.Fault] {
 fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] waits {
     w.now += 1000
     let env = Env(t: store.copy_env(w.t), now: w.now, call: take call)
-    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply,
-        repo_kernel.Fault] {
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[Reply, repo_kernel.Fault] {
         transact(mut tx, e)
     }) ?=> |_| string.from("harness: store.run failed")
     match take outcome {
@@ -766,8 +765,7 @@ fn act(mut db: store.Db, mut w: World, take call: Call) -> Result[(), String] wa
     }
 }
 
-fn must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result[(), String]
-    waits {
+fn must(mut db: store.Db, mut w: World, take call: Call, what: String) -> Result[(), String] waits {
     act(mut db, mut w, take call)?
     if w.refused {
         let mut m = string.from("the kernel refused ")
@@ -894,12 +892,11 @@ fn same_reply(a: iface.RepoReply, b: iface.RepoReply) -> bool {
 
 /// Sends one batch. One time in six the Directory did not hear the reply and sends it again:
 /// the second reply must be the first.
-fn send(mut db: store.Db, mut w: World, b: u64, target: iface.Sha, seq: u32, take
-    mode: iface.MirrorMode, take items: List[iface.MirrorItem]) -> Result[List[u32], String]
-    waits {
+fn send(mut db: store.Db, mut w: World, b: u64, target: iface.Sha, seq: u32,
+    take mode: iface.MirrorMode, take items: List[iface.MirrorItem]) -> Result[List[u32],
+    String] waits {
     let again: iface.MirrorBatch = iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
-        hex: string.from(target.hex)), seq: seq, mode: clone(mode), by: None, items: clone(
-        items))
+        hex: string.from(target.hex)), seq: seq, mode: clone(mode), by: None, items: clone(items))
     must(mut db, mut w, Apply(iface.MirrorBatch(branch: branch_name(b), target: iface.Sha(
         hex: string.from(target.hex)), seq: seq, mode: take mode, by: None, items: take items)),
         "a mirror batch")?
@@ -955,8 +952,8 @@ fn expected_tree(w: World) -> List[String] {
     take out
 }
 
-fn same_lines(law: String, what: String, take got: List[String], want: List[String]) -> Result[
-    (), String] {
+fn same_lines(law: String, what: String, take got: List[String], want: List[String]) -> Result[(),
+    String] {
     let mut mine = take got
     list.sort_ordered(mut mine)
     let mut i: u64 = 0
@@ -1005,16 +1002,15 @@ fn follow(mut db: store.Db, mut w: World, take effects: List[iface.RepoEffect]) 
                     }
                     let mut errors: List[iface.ConfigError] = list.new()
                     if variant_of(ver) == 2 {
-                        list.push(mut errors, iface.ConfigError(path: string.new(),
-                            message: "bad"))
+                        list.push(mut errors, iface.ConfigError(path: string.new(), message: "bad"))
                     }
                     for round in 0u64 .. 2 {
                         if round == 1 && std.rand.below(mut w.rng, 4) != 0 {
                             break
                         }
                         must(mut db, mut w, Config(iface.ConfigPut(branch: string.from(branch),
-                            sha: file_sha(ver), config: typed_config(variant_of(ver)), errors: clone(
-                            errors))), "a config put")?
+                            sha: file_sha(ver), config: typed_config(variant_of(ver)),
+                            errors: clone(errors))), "a config put")?
                         w.configs += 1
                         let next: List[iface.RepoEffect] = clone(w.last.effects)
                         follow(mut db, mut w, take next)?
@@ -1084,8 +1080,7 @@ fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, Str
             let p: iface.TextPart = clone(part)
             list.push(mut items, Text(take p))
             if list.len(items) == 3 {
-                let _ = send(mut db, mut w, b, target, seq, Stage, replace(mut items,
-                    list.new()))?
+                let _ = send(mut db, mut w, b, target, seq, Stage, replace(mut items, list.new()))?
                 seq += 1
             }
         }
@@ -1094,8 +1089,8 @@ fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, Str
             seq += 1
         }
     }
-    same_lines("entries_follow_mirror", "staged rows showed before the seal", clone(
-        w.last.entries), shown)?
+    same_lines("entries_follow_mirror", "staged rows showed before the seal", clone(w.last.entries),
+        shown)?
     if sent + 1 == stop_at {
         w.abandoned += 1
         return Ok(false)
@@ -1114,10 +1109,10 @@ fn sync(mut db: store.Db, mut w: World, b: u64, chaos: bool) -> Result[bool, Str
 const POOL: u64 = 16
 
 fn pool(i: u64) -> String {
-    let paths = ["posts/a.json", "posts/b.json", "posts/c.json", "posts/sub/d.json",
-        "posts/sub/deep/e.json", "posts/drafts/f.json", "posts/x.md", "posts/.gitkeep",
-        "docs/g.md", "docs/h.md", "docs/sub/i.md", "data/site.json", "media/p.png", "readme.txt",
-        "top.json", ".pages.yml"]
+    let paths =["posts/a.json", "posts/b.json", "posts/c.json", "posts/sub/d.json",
+        "posts/sub/deep/e.json", "posts/drafts/f.json", "posts/x.md", "posts/.gitkeep", "docs/g.md",
+        "docs/h.md", "docs/sub/i.md", "data/site.json", "media/p.png", "readme.txt", "top.json",
+        ".pages.yml"]
     string.from(paths[i])
 }
 
@@ -1300,7 +1295,8 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
                 return Error("ingest_duplicate_is_inert: the second delivery of \(id) had effects")
             }
             if list.compare_bytes(before, w.last.state) != Equal {
-                return Error("ingest_duplicate_is_inert: the second delivery of \(id) changed the mirror")
+                return Error(
+                    "ingest_duplicate_is_inert: the second delivery of \(id) changed the mirror")
             }
             continue
         }
@@ -1354,8 +1350,8 @@ fn ingest_schedule(c: Clock, r: Random, seed: u64, turns: u64) -> Result[World, 
         must(mut db, mut w, Look, "a look")?
         same_lines("ingest_duplicate_is_inert", "after a first delivery", clone(w.last.entries),
             expected_entries(w))?
-        same_lines("ingest_duplicate_is_inert (tree)", "after a first delivery", clone(
-            w.last.tree), expected_tree(w))?
+        same_lines("ingest_duplicate_is_inert (tree)", "after a first delivery", clone(w.last.tree),
+            expected_tree(w))?
     }
     Ok(take w)
 }
@@ -1534,8 +1530,8 @@ fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, 
     let mut rows: List[Listed] = list.new()
     for f in files {
         if member(c, f.path) && dir_of(f.path) == parent && model_matches(c, f, search) {
-            list.push(mut rows, Listed(path: string.from(f.path), ver: f.ver, value: listed_value(
-                c, f, by)))
+            list.push(mut rows, Listed(path: string.from(f.path), ver: f.ver, value: listed_value(c,
+                f, by)))
         }
     }
     list.sort(mut rows, fn(a: Listed, b: Listed) -> Order {
@@ -1548,8 +1544,8 @@ fn model_listing(c: MColl, files: List[GhFile], folder: String, search: String, 
     let mut dirs: List[String] = list.new()
     if c.subfolders {
         for d in dirs_of(files) {
-            if dir_of(d) == parent && (string.byte_len(search) == 0 || std.string.contains(
-                lowered(d), lowered(search))) {
+            if dir_of(d) == parent && (string.byte_len(search) == 0 || std.string.contains(lowered(
+                d), lowered(search))) {
                 if let Some(_) = below(c, d) {
                     list.push(mut dirs, string.from(d))
                 }
@@ -1621,15 +1617,15 @@ fn encoded_len[V: codec](v: V) -> u64 {
 
 /// Asks for one page and holds it against the model's slice and the frame bound.
 fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, folder: String,
-    search: String, sort: String, descending: bool, page: u32, size: u32) -> Result[(), String]
-    waits {
+    search: String, sort: String, descending: bool, page: u32, size: u32) -> Result[(),
+    String] waits {
     let args = repo_kernel.CollectionArgs(branch: branch_name(b), name: string.from(c.name),
-        folder: string.from(folder), locale: None, search: string.from(search), sort: string.from(sort),
-        dir: if descending {
-            Desc
-        } else {
-            Asc
-        }, page: page, size: size)
+        folder: string.from(folder), locale: None, search: string.from(search), sort: string.from(
+        sort), dir: if descending {
+        Desc
+    } else {
+        Asc
+    }, page: page, size: size)
     must(mut db, mut w, Page(take args, image_max), "a page")?
     let all = model_listing(c, w.snap[b], folder, search, sort, descending)
     let from: u64 = wide(page) * wide(size)
@@ -1639,7 +1635,8 @@ fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, 
         list.push(mut want, string.from(all[at]))
         at += 1
     }
-    let what = "\(c.name) folder [\(folder)] search [\(search)] sort [\(sort)] descending \(descending) page \(page) size \(size)"
+    let what =
+        "\(c.name) folder [\(folder)] search [\(search)] sort [\(sort)] descending \(descending) page \(page) size \(size)"
     let got = match w.last.page {
         Some(p) => p,
         None => {
@@ -1675,7 +1672,8 @@ fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, 
     }
     let taken = encoded_len(got)
     if taken > image_max {
-        return Error("page_is_stable: \(what): the page takes \(taken) bytes, a frame holds \(image_max)")
+        return Error(
+            "page_is_stable: \(what): the page takes \(taken) bytes, a frame holds \(image_max)")
     }
     Ok(())
 }
@@ -1760,13 +1758,13 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
             ["", "notes/Alpha"]
         }
         for folder in folders {
-            for sort in ["", "title", "n", "draft", "name", "nope"] {
-                for search in ["", "title 1", "E1", "zzz"] {
-                    for descending in [false, true] {
+            for sort in["", "title", "n", "draft", "name", "nope"] {
+                for search in["", "title 1", "E1", "zzz"] {
+                    for descending in[false, true] {
                         let all = list.len(model_listing(coll, w.snap[0], folder, search, sort,
                             descending))
                         let last: u32 = int.narrow(all / 7)
-                        for page in [0u32, 1u32, last, last + 1u32] {
+                        for page in[0u32, 1u32, last, last + 1u32] {
                             check_page(mut db, mut w, image_max, coll, 0, folder, search, sort,
                                 descending, page, 7)?
                             pages += 1
@@ -1781,8 +1779,8 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
             }
         }
     }
-    for sort in ["", "title", "name"] {
-        for descending in [false, true] {
+    for sort in["", "title", "name"] {
+        for descending in[false, true] {
             for page in 0u32 .. 3 {
                 check_page(mut db, mut w, image_max, colls[0], 1, "", "", sort, descending, page,
                     largest)?
@@ -1792,8 +1790,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     // One row more than fits is refused, not cut short.
     act(mut db, mut w, Page(repo_kernel.CollectionArgs(branch: branch_name(1), name: "posts",
         folder: string.new(), locale: None, search: string.new(), sort: string.new(), dir: Asc,
-        page: 0,
-        size: largest + 1), image_max))?
+        page: 0, size: largest + 1), image_max))?
     if !w.refused {
         return Error(string.from("page_is_stable: a page larger than a frame was not refused"))
     }

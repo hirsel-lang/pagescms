@@ -14,8 +14,8 @@ fn reached(n: u64, what: String) -> Result[(), String] {
 }
 
 fn sized(revokes: bool, hooks: bool, members: bool) -> Shape {
-    Shape(browsers: 4, repos: 3, revokes: revokes, hooks: hooks, members: members,
-        calm_ms: 1200000, end_ms: 2400000, children: 8)
+    Shape(browsers: 4, repos: 3, revokes: revokes, hooks: hooks, members: members, calm_ms: 1200000,
+        end_ms: 2400000, children: 8)
 }
 
 /// Bug: a revoked user keeps working. The Directory mints a token for a request made after

@@ -141,8 +141,8 @@ fn md_render(template: String, tk: CommitTokens) -> String {
 /// White space as the upstream pattern `\s` has it.
 fn md_space(c: char) -> bool {
     let u = char.to_u32(c)
-    u >= 9 && u <= 13 || u == 32 || u == 160 || u == 5760 || u >= 8192 && u <= 8202 || u == 8232
-        || u == 8233 || u == 8239 || u == 8287 || u == 12288 || u == 65279
+    u >= 9 && u <= 13 || u == 32 || u == 160 || u == 5760 || u >= 8192 && u <= 8202 || u == 8232 ||
+        u == 8233 || u == 8239 || u == 8287 || u == 12288 || u == 65279
 }
 
 /// Runs of white space become one space, the ends are trimmed, and the result is cut to
@@ -373,10 +373,10 @@ pub fn authorize_media(tx: store.Tx, t: DraftTables, now: u64, ask: iface.MediaA
         None => (string.new(), string.new()),
     }
     let message = commit_message(c.settings.commit, root.commit, CommitTokens(action: take doing,
-        owner: take owner, repo: take repo, branch: string.from(ask.branch),
-        name: string.from(root.name), user: string.from(who.email.lower),
-        user_name: string.from(who.name), user_email: string.from(who.email.lower),
-        path: string.from(path), old_path: string.new(), new_path: string.new()))
+        owner: take owner, repo: take repo, branch: string.from(ask.branch), name: string.from(
+        root.name), user: string.from(who.email.lower), user_name: string.from(who.name),
+        user_email: string.from(who.email.lower), path: string.from(path), old_path: string.new(),
+        new_path: string.new()))
     let author = commit_author(c.settings.commit, root.commit, who)
     Ok(iface.MediaGrant(path: take path, sha: take sha, source: who.source, message: take message,
         author: take author))

@@ -91,7 +91,8 @@ pub fn needs(ask: Ask) -> Option[Operation] {
 }
 
 /// Upstream's text for what only a manager may do.
-const MANAGER_ONLY: String = "Only GitHub users with repository write access can manage this repository"
+const MANAGER_ONLY: String =
+    "Only GitHub users with repository write access can manage this repository"
 
 /// Upstream's text for an operation the access policy withholds.
 const ROLE_DENIED: String = "Access denied"
@@ -383,8 +384,8 @@ fn localized(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nP
 }
 
 /// The canonical path a physical path would have if it carried `code`, when it has that shape.
-fn strip_locale(rule: iface.I18nPath, root: String, physical: String, code: String) -> Result[Option[
-    String], iface.Refusal] {
+fn strip_locale(rule: iface.I18nPath, root: String, physical: String, code: String) -> Result[
+    Option[String], iface.Refusal] {
     match rule {
         Filename(f) => {
             let name = file_name(physical)
@@ -519,7 +520,8 @@ fn entry_locale(item: iface.ContentItem, root: String, physical: String) -> Resu
 
 /// The canonical physical path of an entry of `item` and its locale under a separate-files
 /// rule (`None` without one), or the refusal for a path the item does not own.
-fn entry_path(item: iface.ContentItem, path: String) -> Result[(String, Option[String]), iface.Refusal] {
+fn entry_path(item: iface.ContentItem, path: String) -> Result[(String, Option[String]),
+    iface.Refusal] {
     let physical = canon_path(path)?
     let root = canon_path(item.path)?
     let locale = entry_locale(item, root, physical)?
@@ -623,7 +625,8 @@ pub fn file_creatable(config: Option[iface.Config], name: String) -> bool {
     }
 }
 
-fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Allowed, iface.Refusal] {
+fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Allowed,
+    iface.Refusal] {
     match verb {
         Create => if !item.operations.create {
             return Error(invalid(match item.kind {
@@ -640,7 +643,8 @@ fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Resul
     Ok(Allowed(path: take physical, dest: None))
 }
 
-fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Result[Allowed, iface.Refusal] {
+fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Result[Allowed,
+    iface.Refusal] {
     let (take source, source_locale) = entry_path(item, from)?
     let movable = match item.kind {
         Collection => item.operations.rename,
@@ -660,7 +664,8 @@ fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Resul
     Ok(Allowed(path: take source, dest: Some(take target)))
 }
 
-fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Result[Allowed, iface.Refusal] {
+fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Result[Allowed,
+    iface.Refusal] {
     if !item.operations.create {
         return Error(invalid("Creating entries is disabled for this collection"))
     }
@@ -730,7 +735,8 @@ fn decide_media(root: iface.MediaRoot, verb: iface.MediaVerb, path: String) -> R
     Ok(Allowed(path: take asked, dest: None))
 }
 
-fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[Allowed, iface.Refusal] {
+fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[Allowed,
+    iface.Refusal] {
     let base = canon_path(root.input)?
     let source = media_path(root, from)?
     if source == base || !extension_allowed(root, source) {
@@ -808,7 +814,6 @@ pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowe
         _ => Ok(Allowed(path: string.new(), dest: None)),
     }
 }
-
 
 /// `s` in Unicode lowercase (std writes case maps into a sink).
 fn lowercase(s: String) -> String {

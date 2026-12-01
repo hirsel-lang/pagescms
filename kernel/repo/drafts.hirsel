@@ -13,7 +13,6 @@
 // `DraftDeps` are the tables of lanes K3 and K4 this file reads and writes: the access tables of
 // `access.hirsel`, and the identity cell and the mirror's `tree` and `file_parts`, which the
 // caller declares and passes in.
-
 pub const LEASE_MAX_MS: u64 = 600000
 
 /// The row budget the shell gives one `purge` or `purge_step` commit.
@@ -130,8 +129,8 @@ pub type DraftTables: shareable + send {
     visits: store.Table[(iface.Uid, String, u64), iface.VisitRow]
 }
 
-fn ob_recent_of(k: (iface.Uid, String, EntryKey), r: iface.DraftRow) -> Result[List[(
-    iface.Uid, String, u64)], Capacity] {
+fn ob_recent_of(k: (iface.Uid, String, EntryKey), r: iface.DraftRow) -> Result[List[(iface.Uid,
+    String, u64)], Capacity] {
     let mut out: List[(iface.Uid, String, u64)] = list.new()
     list.push(mut out, (clone(k.0), string.from(k.1), r.updated_ms))
     Ok(take out)
@@ -142,8 +141,8 @@ fn ob_recent_of(k: (iface.Uid, String, EntryKey), r: iface.DraftRow) -> Result[L
 fn ob_draft_path_of(k: (iface.Uid, String, EntryKey), _r: iface.DraftRow) -> Result[List[(String,
     String)], Capacity] {
     let mut out: List[(String, String)] = list.new()
-    if k.2.kind == 0 {
-        list.push(mut out, (string.from(k.1), string.from(k.2.b)))
+    if k.2 .kind == 0 {
+        list.push(mut out, (string.from(k.1), string.from(k.2 .b)))
     }
     Ok(take out)
 }
@@ -215,8 +214,8 @@ fn ob_context_of(_k: String, r: iface.ActionRunRow) -> Result[List[(u8, String, 
 pub fn declare_repo(mut d: store.Declare) -> Result[DraftTables, store.Error] {
     let identity = store.declare_cell(mut d, "identity", (std.codec.of() : std.codec.Codec[
         iface.RepoIdentity]))?
-    let directory_keys = store.declare_cell(mut d, "directory_keys", (std.codec.of() :
-        std.codec.Codec[iface.KeySet]))?
+    let directory_keys = store.declare_cell(mut d, "directory_keys",
+        (std.codec.of() : std.codec.Codec[iface.KeySet]))?
     let access = declare_access(mut d)?
     let mirror = declare_mirror(mut d)?
     declare_drafts(mut d, DraftDeps(identity: take identity, directory_keys: take directory_keys,
@@ -225,36 +224,38 @@ pub fn declare_repo(mut d: store.Declare) -> Result[DraftTables, store.Error] {
 
 pub fn declare_drafts(mut d: store.Declare, take deps: DraftDeps) -> Result[DraftTables,
     store.Error] {
-    let mut drafts_decl = store.declare_table(mut d, "drafts", (std.codec.key_of() : std.codec.Key[
-        (iface.Uid, String, EntryKey)]), (std.codec.of() : std.codec.Codec[iface.DraftRow]))?
+    let mut drafts_decl = store.declare_table(mut d, "drafts", (std.codec.key_of() : std.codec.Key[(
+        iface.Uid, String, EntryKey)]), (std.codec.of() : std.codec.Codec[iface.DraftRow]))?
     let drafts_recent = store.index(mut d, mut drafts_decl, "by_user_recent", Many, code.describe(
         ob_recent_of), (std.codec.key_of() : std.codec.Key[(iface.Uid, String, u64)]))?
     let drafts_by_path = store.index(mut d, mut drafts_decl, "by_path", Many, code.describe(
         ob_draft_path_of), (std.codec.key_of() : std.codec.Key[(String, String)]))?
     let drafts = store.finish(mut d, take drafts_decl)?
-    let draft_parts_decl = store.declare_table(mut d, "draft_parts", (std.codec.key_of() :
-        std.codec.Key[(iface.Uid, String, EntryKey, u8, u32)]), (std.codec.of() : std.codec.Codec[Bytes]))?
+    let draft_parts_decl = store.declare_table(mut d, "draft_parts",
+        (std.codec.key_of() : std.codec.Key[(iface.Uid, String, EntryKey, u8, u32)]),
+        (std.codec.of() : std.codec.Codec[Bytes]))?
     let draft_parts = store.finish(mut d, take draft_parts_decl)?
-    let mut outbox_decl = store.declare_table(mut d, "outbox", std.codec.key_u64(), (
-        std.codec.of() : std.codec.Codec[iface.OutboxRow]))?
+    let mut outbox_decl = store.declare_table(mut d, "outbox", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[iface.OutboxRow]))?
     let outbox_by_state = store.index(mut d, mut outbox_decl, "by_state", Many, code.describe(
         ob_state_of), std.codec.key_u8())?
     let outbox = store.finish(mut d, take outbox_decl)?
-    let mut files_decl = store.declare_table(mut d, "outbox_files", (std.codec.key_of() :
-        std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[iface.OpFile]))?
+    let mut files_decl = store.declare_table(mut d, "outbox_files",
+        (std.codec.key_of() : std.codec.Key[(u64, u32)]), (std.codec.of() : std.codec.Codec[
+        iface.OpFile]))?
     let outbox_by_path = store.index(mut d, mut files_decl, "by_path", Many, code.describe(
         ob_paths_of), std.codec.key_string())?
     let files_table = store.finish(mut d, take files_decl)?
-    let parts_decl = store.declare_table(mut d, "outbox_parts", (std.codec.key_of() :
-        std.codec.Key[(u64, u32, u32)]), (std.codec.of() : std.codec.Codec[Bytes]))?
+    let parts_decl = store.declare_table(mut d, "outbox_parts", (std.codec.key_of() : std.codec.Key[
+        (u64, u32, u32)]), (std.codec.of() : std.codec.Codec[Bytes]))?
     let outbox_parts = store.finish(mut d, take parts_decl)?
-    let queue_decl = store.declare_table(mut d, "queue", std.codec.key_u64(), (std.codec.of() :
-        std.codec.Codec[QueueRow]))?
+    let queue_decl = store.declare_table(mut d, "queue", std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[QueueRow]))?
     let queue = store.finish(mut d, take queue_decl)?
     let counters = store.declare_cell(mut d, "outbox_counters", (std.codec.of() : std.codec.Codec[
         OutboxCounters]))?
-    let mut runs_decl = store.declare_table(mut d, "action_runs", std.codec.key_string(), (
-        std.codec.of() : std.codec.Codec[iface.ActionRunRow]))?
+    let mut runs_decl = store.declare_table(mut d, "action_runs", std.codec.key_string(),
+        (std.codec.of() : std.codec.Codec[iface.ActionRunRow]))?
     let runs_by_id = store.index(mut d, mut runs_decl, "by_run_id", Unique, code.describe(
         ob_run_id_of), std.codec.key_u64())?
     let runs_by_context = store.index(mut d, mut runs_decl, "by_context", Many, code.describe(
@@ -264,16 +265,14 @@ pub fn declare_drafts(mut d: store.Declare, take deps: DraftDeps) -> Result[Draf
         iface.Uid, String, u64)]), (std.codec.of() : std.codec.Codec[iface.VisitRow]))?
     let visits = store.finish(mut d, take visits_decl)?
     Ok(DraftTables(deps: take deps, drafts: take drafts, drafts_recent: take drafts_recent,
-        drafts_by_path: take drafts_by_path,
-        draft_parts: take draft_parts, outbox: take outbox, outbox_by_state: take outbox_by_state,
-        outbox_files: take files_table, outbox_by_path: take outbox_by_path,
-        outbox_parts: take outbox_parts, queue: take queue, counters: take counters,
-        action_runs: take action_runs, runs_by_id: take runs_by_id,
+        drafts_by_path: take drafts_by_path, draft_parts: take draft_parts, outbox: take outbox,
+        outbox_by_state: take outbox_by_state, outbox_files: take files_table,
+        outbox_by_path: take outbox_by_path, outbox_parts: take outbox_parts, queue: take queue,
+        counters: take counters, action_runs: take action_runs, runs_by_id: take runs_by_id,
         runs_by_context: take runs_by_context, visits: take visits))
 }
 
 // ---- Small helpers -----------------------------------------------------------------------------
-
 fn ob_wide(x: u32) -> u64 {
     int.widen(x)
 }
@@ -312,7 +311,8 @@ fn ob_key(r: DraftRef) -> (iface.Uid, String, EntryKey) {
     (clone(r.uid), string.from(r.branch), entry_key(r.entry))
 }
 
-fn ob_part_key(k: (iface.Uid, String, EntryKey), slot: iface.DraftSlot, n: u32) -> (iface.Uid, String, EntryKey, u8, u32) {
+fn ob_part_key(k: (iface.Uid, String, EntryKey), slot: iface.DraftSlot, n: u32) -> (iface.Uid,
+    String, EntryKey, u8, u32) {
     (clone(k.0), string.from(k.1), clone(k.2), ob_slot(slot), n)
 }
 
@@ -328,8 +328,7 @@ fn ob_live(tx: store.Tx, t: DraftTables) -> Result[(), Fault] {
 }
 
 /// The caller of a draft or outbox call, by the one check of `access.hirsel`.
-fn ob_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid, now: u64) -> Result[Who,
-    Fault] {
+fn ob_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid, now: u64) -> Result[Who, Fault] {
     match caller(tx, t.deps.access, uid, now) {
         Ok(take who) => Ok(take who),
         Error(take why) => Error(Refused(take why)),
@@ -339,8 +338,7 @@ fn ob_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid, now: u64) -> Result
 /// Whether an op's author still has access when the op is claimed. A token that ran out since
 /// the save is not a loss of access: the Directory says that with `revoke` or `collab_remove`,
 /// so the admission is read as of time 0.
-pub fn author_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result[bool,
-    Fault] {
+pub fn author_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result[bool, Fault] {
     match caller(tx, t.deps.access, uid, 0) {
         Ok(_) => Ok(true),
         Error(Unavailable(why)) => Error(Refused(Unavailable(string.from(why)))),
@@ -396,7 +394,6 @@ fn ob_next_grant(mut tx: store.Tx, t: DraftTables) -> Result[u64, Fault] {
 }
 
 // ---- Part rows ---------------------------------------------------------------------------------
-
 /// The parts of one draft slot, in order.
 pub fn draft_text(tx: store.Tx, t: DraftTables, k: (iface.Uid, String, EntryKey),
     slot: iface.DraftSlot, count: u32) -> Result[List[Bytes], Fault] {
@@ -431,8 +428,8 @@ fn ob_slot_set(mut tx: store.Tx, t: DraftTables, k: (iface.Uid, String, EntryKey
 /// Staged `Patch.Part` rows of an upload in progress live in `Local` at `STAGE + n`.
 const STAGE: u32 = 1073741824
 
-fn ob_staged_drop(mut tx: store.Tx, t: DraftTables, k: (iface.Uid, String, EntryKey)) ->
-    Result[(), Fault] {
+fn ob_staged_drop(mut tx: store.Tx, t: DraftTables, k: (iface.Uid, String, EntryKey)) -> Result[(),
+    Fault] {
     let mut n: u32 = 0
     while n < 64 {
         let _ = st(store.delete(mut tx, t.draft_parts, ob_part_key(k, Local, STAGE + n)))?
@@ -458,7 +455,8 @@ fn ob_drafts_at(tx: store.Tx, t: DraftTables, branch: String, path: String) -> R
     let mut out: List[((iface.Uid, String, EntryKey), iface.DraftRow)] = list.new()
     let lo: (String, String) = (string.from(branch), string.from(path))
     let hi: (String, String) = (string.from(branch), string.from(path))
-    let mut hits = store.lookup(tx, t.drafts_by_path, Included(take lo), Included(take hi)) ?=> |e| Store(take e)
+    let mut hits = store.lookup(tx, t.drafts_by_path, Included(take lo), Included(
+        take hi)) ?=> |e| Store(take e)
     while let Some((k, take d)) = st(store.next_indexed(mut hits))? {
         list.push(mut out, ((clone(k.0), string.from(k.1), clone(k.2)), take d))
     }
@@ -490,7 +488,7 @@ pub fn path_moved(mut tx: store.Tx, t: DraftTables, branch: String, old: String,
         let latest = draft_text(tx, t, k, Latest, d.latest_parts)?
         ob_draft_delete(mut tx, t, k, d)?
         let to: (iface.Uid, String, EntryKey) = (clone(k.0), string.from(k.1), EntryKey(kind: 0,
-            a: string.from(k.2.a), b: string.from(path)))
+            a: string.from(k.2 .a), b: string.from(path)))
         if let Some(other) = st(store.fetch(tx, t.drafts, clone(to)))? {
             ob_draft_delete(mut tx, t, to, other)?
         }
@@ -516,7 +514,8 @@ fn ob_mirror_text(tx: store.Tx, t: DraftTables, branch: String, path: String) ->
     let mut out: List[Bytes] = list.new()
     let mut n: u32 = 0
     while n < node.parts {
-        match st(store.fetch(tx, t.deps.mirror.file_parts, (string.from(branch), string.from(path), n)))? {
+        match st(store.fetch(tx, t.deps.mirror.file_parts, (string.from(branch), string.from(path),
+            n)))? {
             Some(take p) => list.push(mut out, take p),
             None => return refuse(Unavailable(string.from("A file part is missing."))),
         }
@@ -527,7 +526,8 @@ fn ob_mirror_text(tx: store.Tx, t: DraftTables, branch: String, path: String) ->
 
 /// Makes the mirror's text of `path` the committed text and derives its `entries` rows again.
 fn ob_mirror_put(mut tx: store.Tx, t: DraftTables, branch: String, path: String, sha: iface.Sha,
-    parts: List[Bytes], extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[(), Fault] {
+    parts: List[Bytes], extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[(), Fault] {
     let cfg = load_config(tx, t.deps.mirror, branch)?
     let k = (string.from(branch), string.from(path))
     let old: u32 = match st(store.fetch(tx, t.deps.mirror.tree, clone(k)))? {
@@ -574,7 +574,6 @@ fn ob_op_text(tx: store.Tx, t: DraftTables, op: u64, file_no: u32, count: u32) -
 }
 
 // ---- Drafts (§5.5) -----------------------------------------------------------------------------
-
 /// The canonical parts of a whole text, refused above `FILE_MAX`.
 fn ob_whole(data: Bytes) -> Result[List[Bytes], Fault] {
     if list.len(data) > iface.FILE_MAX {
@@ -632,8 +631,8 @@ pub fn draft_put(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, expect
         Part(n, of, data) => {
             let last = n + 1 == of
             let size = list.len(data)
-            if of == 0 || of > 16 || n >= of || size > iface.PART_MAX || (!last && size
-                != iface.PART_MAX) || (last && size == 0 && of > 1) {
+            if of == 0 || of > 16 || n >= of || size > iface.PART_MAX || (!last && size !=
+                iface.PART_MAX) || (last && size == 0 && of > 1) {
                 return refuse(Invalid(string.from("The text parts are malformed.")))
             }
             st(store.put(mut tx, t.draft_parts, ob_part_key(k, Local, STAGE + n), clone(data)))?
@@ -672,8 +671,7 @@ pub fn draft_put(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, expect
 }
 
 /// `draft.discard`: refused while a save is under way.
-pub fn draft_discard(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef) -> Result[(),
-    Fault] {
+pub fn draft_discard(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef) -> Result[(), Fault] {
     ob_live(tx, t)?
     let _ = ob_admitted(tx, t, r.uid, now)?
     let k = ob_key(r)
@@ -692,8 +690,7 @@ fn ob_op_live(s: iface.OpState) -> bool {
 }
 
 /// One live op per `(branch, path)`: a second writer waits for the first to end.
-fn ob_path_free(tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[(),
-    Fault] {
+fn ob_path_free(tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[(), Fault] {
     let mut ops: List[u64] = list.new()
     let mut hits = store.lookup(tx, t.outbox_by_path, Included(string.from(path)), Included(
         string.from(path))) ?=> |e| Store(take e)
@@ -811,10 +808,9 @@ pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, re
 }
 
 // ---- Structural ops and actions ----------------------------------------------------------------
-
 /// Enqueues one commit of several files: the structural content and media calls of §2.5.
-pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, ask: NewOp) -> Result[Out[
-    iface.OpId], Fault] {
+pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, ask: NewOp) -> Result[Out[iface.OpId],
+    Fault] {
     ob_live(tx, t)?
     let a = ob_admitted(tx, t, ask.uid, now)?
     if list.len(ask.files) == 0 {
@@ -874,14 +870,15 @@ pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, ac
         ref_name: string.from(ask.ref_name), workflow: string.from(ask.workflow),
         workflow_run_id: None, action_name: string.from(action_name), context: clone(ask.context),
         status: Dispatching, conclusion: None, html_url: None, triggered_by: clone(uid),
-        actor: ob_run_actor(a), inputs: clone(ask.inputs), failure: None, created_ms: now, updated_ms: now)))?
+        actor: ob_run_actor(a), inputs: clone(ask.inputs), failure: None, created_ms: now,
+        updated_ms: now)))?
     let op = ob_insert_op(mut tx, t, now, a, ActionRun(clone(ask)), ask.ref_name, "", 0)?
     Ok(Out(reply: iface.OpId(n: op), effects: ob_queue_op(op)))
 }
 
 /// `action.cancel`: enqueues the cancel of a run GitHub has given an id.
-pub fn action_cancel(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, run_key: String)
-    -> Result[Out[iface.OpId], Fault] {
+pub fn action_cancel(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, run_key: String) ->
+    Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
     let a = ob_admitted(tx, t, uid, now)?
     let Some(run) = st(store.fetch(tx, t.action_runs, string.from(run_key)))? else {
@@ -924,8 +921,8 @@ pub fn workflow_run(mut tx: store.Tx, t: DraftTables, _now: u64, ev: iface.Workf
                 None => true,
                 Some(_) => row.created_ms < oldest,
             }
-            if waiting && unbound && first && row.workflow == ev.workflow && row.ref_name
-                == ev.head_branch {
+            if waiting && unbound && first && row.workflow == ev.workflow && row.ref_name ==
+                ev.head_branch {
                 found = Some(string.from(k))
                 oldest = row.created_ms
             }
@@ -950,7 +947,6 @@ pub fn workflow_run(mut tx: store.Tx, t: DraftTables, _now: u64, ev: iface.Workf
 }
 
 // ---- The queue (§2.5 `claim`, `complete`, `release`) -------------------------------------------
-
 /// Adds an item to the queue: how the shell writes a `Queue` effect. A `GitHubOp` is already its
 /// `outbox` row.
 pub fn enqueue(mut tx: store.Tx, t: DraftTables, now: u64, item: iface.DirectoryItem) -> Result[(),
@@ -980,10 +976,11 @@ fn ob_claimable(row: iface.OutboxRow, now: u64) -> bool {
 }
 
 /// The draft an op carries, if it is still there.
-fn ob_draft_of(tx: store.Tx, t: DraftTables, op: u64, row: iface.OutboxRow) -> Result[Option[((iface.Uid, String, EntryKey), iface.DraftRow)], Fault] {
+fn ob_draft_of(tx: store.Tx, t: DraftTables, op: u64, row: iface.OutboxRow) -> Result[Option[((
+    iface.Uid, String, EntryKey), iface.DraftRow)], Fault] {
     let mut found: Option[((iface.Uid, String, EntryKey), iface.DraftRow)] = None
-    let mut rows = store.range_prefix(tx, t.drafts, (clone(row.uid), string.from(row.branch)), (
-        std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
+    let mut rows = store.range_prefix(tx, t.drafts, (clone(row.uid), string.from(row.branch)),
+        (std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
     while let Some((k, take d)) = st(store.next_in(tx, mut rows))? {
         let mine = match d.state {
             Saving(held, _) => held.n == op,
@@ -1072,7 +1069,8 @@ pub fn claim_hold(tx: store.Tx, t: DraftTables, now: u64) -> Result[Option[u64],
     }
     let mut next: Option[u64] = None
     {
-        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(1u8)) ?=> |e| Store(take e)
+        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(
+            1u8)) ?=> |e| Store(take e)
         while let Some((_, row)) = st(store.next_indexed(mut hits))? {
             let at = match row.state {
                 Leased(until, _) => until,
@@ -1110,7 +1108,8 @@ fn ob_claim(mut tx: store.Tx, t: DraftTables, now: u64, within_ms: u64) -> Resul
     }
     let mut ops: List[u64] = list.new()
     {
-        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(1u8)) ?=> |e| Store(take e)
+        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(
+            1u8)) ?=> |e| Store(take e)
         while let Some((k, row)) = st(store.next_indexed(mut hits))? {
             if ob_claimable(row, now) {
                 list.push(mut ops, k)
@@ -1241,16 +1240,16 @@ fn ob_activity(mut tx: store.Tx, t: DraftTables, now: u64, row: iface.OutboxRow,
     }
     st(activity_add(mut tx, t.deps.access, row.branch, now, iface.ActivityRow(kind: take kind,
         area: take area, subject: take subject, path: string.from(f.path),
-        previous_path: take previous, actor: take actor, actor_image: None,
-        actor_id: Some(clone(row.uid)), title: None, commit_sha: Some(clone(commit)),
-        origin: Cms)))
+        previous_path: take previous, actor: take actor, actor_image: None, actor_id: Some(clone(
+        row.uid)), title: None, commit_sha: Some(clone(commit)), origin: Cms)))
 }
 
 /// A committed op: the mirror takes the submitted text, and the draft the op carried is deleted
 /// when nothing was typed since the save, else rebased on the committed blob. A file the op
 /// removed takes every draft of it along, and a file it moved carries them to the new path.
 fn ob_committed(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.OutboxRow,
-    ended: iface.Committed, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[(), Fault] {
+    ended: iface.Committed, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[(), Fault] {
     let draft = ob_draft_of(tx, t, op, row)?
     let mut first_text: List[Bytes] = list.new()
     let mut first_sha: Option[iface.Sha] = None
@@ -1311,7 +1310,8 @@ fn ob_committed(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.
                 New(collection, _) => {
                     // The entry has a path now: the draft moves to the id every view names.
                     let landed: iface.EntryId = Entry(string.from(collection), take first_path)
-                    let to: (iface.Uid, String, EntryKey) = (clone(k.0), string.from(k.1), entry_key(landed))
+                    let to: (iface.Uid, String, EntryKey) = (clone(k.0), string.from(k.1),
+                        entry_key(landed))
                     let local = draft_text(tx, t, k, Local, next.local_parts)?
                     let base = draft_text(tx, t, k, Base, next.base_parts)?
                     ob_draft_delete(mut tx, t, k, next)?
@@ -1333,7 +1333,8 @@ fn ob_committed(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.
 /// `Base` are not touched. When the latest text is the op's own text the commit had landed
 /// before an earlier holder could say so, and the op ends as committed on that blob.
 fn ob_conflicted(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.OutboxRow,
-    path: String, latest: iface.Sha, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[(), Fault] {
+    path: String, latest: iface.Sha, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[
+    List[iface.FieldCell], String]) -> Result[(), Fault] {
     let Some((sha, text)) = ob_mirror_text(tx, t, row.branch, path)? else {
         return refuse(Invalid(string.from("The latest text is not mirrored.")))
     }
@@ -1346,10 +1347,9 @@ fn ob_conflicted(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface
                 let mine = ob_op_text(tx, t, op, 0, count)?
                 if f.path == path && ob_same(mine, text) {
                     let mut files: List[iface.FileSha] = list.new()
-                    list.push(mut files, iface.FileSha(path: string.from(path), sha: clone(
-                        latest)))
-                    return ob_committed(mut tx, t, now, op, row, iface.Committed(
-                        commit_sha: clone(latest), files: take files), extract)
+                    list.push(mut files, iface.FileSha(path: string.from(path), sha: clone(latest)))
+                    return ob_committed(mut tx, t, now, op, row, iface.Committed(commit_sha: clone(
+                        latest), files: take files), extract)
                 }
             }
         }
@@ -1380,7 +1380,8 @@ fn ob_same(a: List[Bytes], b: List[Bytes]) -> bool {
 fn ob_trim(mut tx: store.Tx, t: DraftTables, now: u64) -> Result[(), Fault] {
     let mut old: List[u64] = list.new()
     {
-        let mut hits = store.lookup(tx, t.outbox_by_state, Included(2u8), Included(3u8)) ?=> |e| Store(take e)
+        let mut hits = store.lookup(tx, t.outbox_by_state, Included(2u8), Included(
+            3u8)) ?=> |e| Store(take e)
         while let Some((k, row)) = st(store.next_indexed(mut hits))? {
             if list.len(old) < 8 && row.created_ms + OUTBOX_KEEP_MS < now {
                 list.push(mut old, k)
@@ -1396,7 +1397,8 @@ fn ob_trim(mut tx: store.Tx, t: DraftTables, now: u64) -> Result[(), Fault] {
 /// `complete`: ends a claimed item. An item that already ended answers `Done` and changes
 /// nothing; a lease that was claimed again since is `Stale`.
 pub fn complete(mut tx: store.Tx, t: DraftTables, now: u64, lease: iface.Lease,
-    result: iface.ItemResult, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[(), Fault] {
+    result: iface.ItemResult, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[(), Fault] {
     ob_live(tx, t)?
     match st(store.fetch(tx, t.outbox, lease.item))? {
         Some(take row) => {
@@ -1463,16 +1465,16 @@ pub fn complete(mut tx: store.Tx, t: DraftTables, now: u64, lease: iface.Lease,
 
 /// `release`: the item goes back to the queue and is due again at `not_before_ms`. A draft
 /// being saved stays `Saving`.
-pub fn release(mut tx: store.Tx, t: DraftTables, now: u64, lease: iface.Lease, not_before_ms: u64)
-    -> Result[List[iface.RepoEffect], Fault] {
+pub fn release(mut tx: store.Tx, t: DraftTables, now: u64, lease: iface.Lease,
+    not_before_ms: u64) -> Result[List[iface.RepoEffect], Fault] {
     ob_release(mut tx, t, now, lease, not_before_ms)?
     let mut fx: List[iface.RepoEffect] = list.new()
     list.push(mut fx, Wake(not_before_ms))
     Ok(take fx)
 }
 
-fn ob_release(mut tx: store.Tx, t: DraftTables, _now: u64, lease: iface.Lease, not_before_ms: u64)
-    -> Result[(), Fault] {
+fn ob_release(mut tx: store.Tx, t: DraftTables, _now: u64, lease: iface.Lease,
+    not_before_ms: u64) -> Result[(), Fault] {
     ob_live(tx, t)?
     match st(store.fetch(tx, t.outbox, lease.item))? {
         Some(take row) => {
@@ -1527,7 +1529,8 @@ pub fn wake(mut tx: store.Tx, t: DraftTables, now: u64, budget: u64) -> Result[L
     }
     let mut next: Option[u64] = None
     {
-        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(1u8)) ?=> |e| Store(take e)
+        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(
+            1u8)) ?=> |e| Store(take e)
         while let Some((k, row)) = st(store.next_indexed(mut hits))? {
             let at = match row.state {
                 Leased(until, _) => until,
@@ -1586,7 +1589,6 @@ pub fn ingest_event(mut tx: store.Tx, t: DraftTables, now: u64, delivery: String
 }
 
 // ---- Reads of a leased op ----------------------------------------------------------------------
-
 fn ob_leased(tx: store.Tx, t: DraftTables, op: iface.OpId) -> Result[iface.OutboxRow, Fault] {
     ob_live(tx, t)?
     let Some(take row) = st(store.fetch(tx, t.outbox, op.n))? else {
@@ -1598,8 +1600,7 @@ fn ob_leased(tx: store.Tx, t: DraftTables, op: iface.OpId) -> Result[iface.Outbo
     }
 }
 
-pub fn outbox_op(tx: store.Tx, t: DraftTables, op: iface.OpId) -> Result[iface.OutboxRow,
-    Fault] {
+pub fn outbox_op(tx: store.Tx, t: DraftTables, op: iface.OpId) -> Result[iface.OutboxRow, Fault] {
     ob_leased(tx, t, op)
 }
 
@@ -1629,7 +1630,6 @@ pub fn outbox_part(tx: store.Tx, t: DraftTables, op: iface.OpId, file_no: u32, n
 }
 
 // ---- Forget and purge --------------------------------------------------------------------------
-
 /// Visits kept per user and branch.
 pub const VISITS_KEPT: u64 = 50
 
@@ -1643,8 +1643,8 @@ pub fn visit_put(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, bra
         entry: clone(entry), title: clip(title, OVERVIEW_TITLE_MAX))))?
     let mut held: List[u64] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.visits, (clone(uid), string.from(branch)), (
-            std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
+        let mut rows = store.range_prefix(tx, t.visits, (clone(uid), string.from(branch)),
+            (std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
         while let Some((k, _)) = st(store.next_in(tx, mut rows))? {
             list.push(mut held, k.2)
         }
@@ -1679,13 +1679,14 @@ pub type Overview: codec + send {
 /// The title of a draft: its entry's title field, read from `Local` (so a `New` entry has
 /// one before it has a path).
 fn ob_draft_title(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], k: (iface.Uid, String,
-    EntryKey), parts: u32, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[Option[String], Fault] {
-    if k.2.kind == 3 {
+    EntryKey), parts: u32, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[Option[String], Fault] {
+    if k.2 .kind == 3 {
         return Ok(None)
     }
     if let Some(c) = cfg {
         for item in c.content {
-            if item.name == k.2.a {
+            if item.name == k.2 .a {
                 let mut text: Bytes = list.new()
                 for part in draft_text(tx, t, k, Local, parts)? {
                     list.append(mut text, part)
@@ -1704,7 +1705,8 @@ fn ob_draft_title(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], k: (i
 /// their visits. One page of at most `page_rows_max(image_max, OVERVIEW_ITEM_MAX)` rows:
 /// the visits take at most half of it, the drafts the rest.
 pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
-    branch: String, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[iface.FieldCell], String]) -> Result[Overview, Fault] {
+    branch: String, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[Overview, Fault] {
     ob_live(tx, t)?
     let _ = ob_admitted(tx, t, uid, now)?
     let rows = ob_wide(page_rows_max(image_max, OVERVIEW_ITEM_MAX))
@@ -1714,8 +1716,8 @@ pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: ifa
     let mut visits: List[OverviewItem] = list.new()
     {
         let mut all: List[OverviewItem] = list.new()
-        let mut held = store.range_prefix(tx, t.visits, (clone(uid), string.from(branch)), (
-            std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
+        let mut held = store.range_prefix(tx, t.visits, (clone(uid), string.from(branch)),
+            (std.codec.key_of() : std.codec.Key[(iface.Uid, String)])) ?=> |e| Store(take e)
         while let Some((k, v)) = st(store.next_in(tx, mut held))? {
             list.push(mut all, OverviewItem(entry_id: clone(v.entry), title: Some(clip(v.title,
                 OVERVIEW_TITLE_MAX)), updated_ms: k.2))
@@ -1731,7 +1733,8 @@ pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: ifa
     {
         let lo: (iface.Uid, String, u64) = (clone(uid), string.from(branch), 0)
         let hi: (iface.Uid, String, u64) = (clone(uid), string.from(branch), 18446744073709551615)
-        let mut hits = store.lookup(tx, t.drafts_recent, Included(take lo), Included(take hi)) ?=> |e| Store(take e)
+        let mut hits = store.lookup(tx, t.drafts_recent, Included(take lo), Included(
+            take hi)) ?=> |e| Store(take e)
         while let Some((k, d)) = st(store.next_indexed(mut hits))? {
             list.push(mut recent, (clone(k.2), d.updated_ms, d.local_parts))
         }
@@ -1753,8 +1756,8 @@ pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: ifa
 /// the user. Running it twice changes nothing more. It queues nothing: the Directory sent it
 /// and drops its own rows of the user, and a queued membership note would keep the user's id
 /// and email in a row.
-pub fn forget_user(mut tx: store.Tx, t: DraftTables, uid: iface.Uid, email: iface.Email) ->
-    Result[(iface.RepoReply, List[iface.RepoEffect]), Fault] {
+pub fn forget_user(mut tx: store.Tx, t: DraftTables, uid: iface.Uid, email: iface.Email) -> Result[(
+    iface.RepoReply, List[iface.RepoEffect]), Fault] {
     ob_live(tx, t)?
     let mut out = st(forget(mut tx, t.deps.access, uid, email))?
     forget_drafts(mut tx, t, uid)?
@@ -1767,8 +1770,8 @@ pub fn forget_user(mut tx: store.Tx, t: DraftTables, uid: iface.Uid, email: ifac
 pub fn forget_drafts(mut tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result[(), Fault] {
     let mut seen_at: List[(String, u64)] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.visits, clone(uid), (std.codec.key_of() :
-            std.codec.Key[iface.Uid])) ?=> |e| Store(take e)
+        let mut rows = store.range_prefix(tx, t.visits, clone(uid),
+            (std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> |e| Store(take e)
         while let Some((k, _)) = st(store.next_in(tx, mut rows))? {
             list.push(mut seen_at, (string.from(k.1), k.2))
         }
@@ -1778,8 +1781,8 @@ pub fn forget_drafts(mut tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result
     }
     let mut mine: List[((iface.Uid, String, EntryKey), iface.DraftRow)] = list.new()
     {
-        let mut rows = store.range_prefix(tx, t.drafts, clone(uid), (std.codec.key_of() :
-            std.codec.Key[iface.Uid])) ?=> |e| Store(take e)
+        let mut rows = store.range_prefix(tx, t.drafts, clone(uid),
+            (std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> |e| Store(take e)
         while let Some((k, take d)) = st(store.next_in(tx, mut rows))? {
             list.push(mut mine, ((clone(k.0), string.from(k.1), clone(k.2)), take d))
         }
@@ -1804,8 +1807,7 @@ pub fn forget_drafts(mut tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result
 }
 
 /// Deletes up to `budget` rows from the front of a table and answers what is left of the budget.
-pub fn drain[K, V](mut tx: store.Tx, table: store.Table[K, V], budget: u64) -> Result[u64,
-    Fault] {
+pub fn drain[K, V](mut tx: store.Tx, table: store.Table[K, V], budget: u64) -> Result[u64, Fault] {
     let mut left = budget
     while left > 0 {
         match st(store.pop_first(mut tx, table))? {
@@ -1820,8 +1822,7 @@ pub fn drain[K, V](mut tx: store.Tx, table: store.Table[K, V], budget: u64) -> R
 
 /// One pass of at most `budget` deleted rows over every table of this file and of `DraftDeps`. Answers whether rows may
 /// remain.
-pub fn purge_step(mut tx: store.Tx, t: DraftTables, _now: u64, budget: u64) -> Result[bool,
-    Fault] {
+pub fn purge_step(mut tx: store.Tx, t: DraftTables, _now: u64, budget: u64) -> Result[bool, Fault] {
     let mut left = budget
     left = drain(mut tx, t.draft_parts, left)?
     left = drain(mut tx, t.drafts, left)?

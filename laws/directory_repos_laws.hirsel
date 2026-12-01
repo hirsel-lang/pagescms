@@ -73,8 +73,9 @@ fn open_store() -> store.Db {
 fn declare_repos(mut db: store.Db) -> directory_kernel.RepoTables waits {
     let mut d = result.unwrap(store.declare(db, Migrate))
     // `email_rate` is lane K1's table; the laws declare it as §2.4 gives it.
-    let rate_decl = result.unwrap(store.declare_table(mut d, "email_rate", (std.codec.key_of() :
-        std.codec.Key[(Bytes, u64)]), (std.codec.of() : std.codec.Codec[u32])))
+    let rate_decl = result.unwrap(store.declare_table(mut d, "email_rate",
+        (std.codec.key_of() : std.codec.Key[(Bytes, u64)]), (std.codec.of() : std.codec.Codec[
+        u32])))
     let rate = result.unwrap(store.finish(mut d, take rate_decl))
     let t = result.unwrap(directory_kernel.repos_schema(mut d, rate))
     let _ = result.unwrap(store.seal(mut db, take d))
@@ -107,8 +108,8 @@ fn call_tx(mut tx: store.Tx, e: Env) -> Result[Out, directory_kernel.Fault] {
 }
 
 /// One kernel transition in its own transaction: what it returned, or why it refused.
-fn transition(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64, take what: Call) -> Result[
-    Out, iface.Refusal] waits {
+fn transition(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64, take what: Call) ->
+    Result[Out, iface.Refusal] waits {
     let env = Env(t: clone(t), now_ms: now_ms, call: take what)
     match result.unwrap(store.run(mut db, None, env, call_tx)) {
         Committed(take done) => {
@@ -169,8 +170,8 @@ fn look_delivery(mut tx: store.Tx, e: Look) -> Result[Option[directory_kernel.De
     directory_kernel.delivery_get(tx, e.t, e.a)
 }
 
-fn look_installation(mut tx: store.Tx, e: Look) -> Result[Option[
-    directory_kernel.InstallationRow], store.Error] {
+fn look_installation(mut tx: store.Tx, e: Look) -> Result[Option[directory_kernel.InstallationRow],
+    store.Error] {
     directory_kernel.installation_get(tx, e.t, e.n)
 }
 
@@ -214,8 +215,8 @@ fn look_members(mut tx: store.Tx, e: Look) -> Result[List[String], store.Error] 
     let mut out: List[String] = list.new()
     let mut rows = store.range(tx, e.t.memberships, Unbounded, Unbounded)?
     while let Some((k, _)) = store.next_in(tx, mut rows)? {
-        if k.0.id == e.n {
-            list.push(mut out, clone(k.1.lower))
+        if k.0 .id == e.n {
+            list.push(mut out, clone(k.1 .lower))
         }
     }
     Ok(take out)
@@ -338,8 +339,8 @@ fn model_ensure(mut w: World, seed: iface.Seed) -> Result[iface.Ensured, iface.E
         return Ok(Exists(reach_of(id)))
     }
     list.push(mut w.places, Place(id: id, purged: false, name: string.new(), facts_version: 0,
-        members: list.new(), stamps: list.new(), put_ops: list.new(), put_replies: list.new(), ingested: list.new(),
-        queue: list.new(), leased_until: 0, grant: 0, item_no: 0, version: 0))
+        members: list.new(), stamps: list.new(), put_ops: list.new(), put_replies: list.new(),
+        ingested: list.new(), queue: list.new(), leased_until: 0, grant: 0, item_no: 0, version: 0))
     Ok(Created(reach_of(id)))
 }
 
@@ -349,8 +350,8 @@ fn model_drop(mut w: World, at: u64, email: String) {
     let mut stamps: List[Stamp] = list.new()
     for stamp in w.places[at].stamps {
         if stamp.email != email {
-            list.push(mut stamps, Stamp(email: clone(stamp.email),
-                installation: stamp.installation, owner: stamp.owner))
+            list.push(mut stamps, Stamp(email: clone(stamp.email), installation: stamp.installation,
+                owner: stamp.owner))
         }
     }
     w.places[at].stamps = take stamps
@@ -397,9 +398,8 @@ fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoR
                         installation: item.installation_id, owner: item.owner_id))
                     w.places[at].version += 1
                     let version = w.places[at].version
-                    list.push(mut w.places[at].queue, Membership(iface.MembershipNote(
-                        email: clone(item.email), uid: clone(item.uid), present: true,
-                        version: version)))
+                    list.push(mut w.places[at].queue, Membership(iface.MembershipNote(email: clone(
+                        item.email), uid: clone(item.uid), present: true, version: version)))
                     list.push(mut w.added_by, (clone(email), clone(op.ulid)))
                     list.push(mut results, iface.CollabResult(email: clone(item.email),
                         outcome: Added))
@@ -414,8 +414,8 @@ fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoR
                 model_drop(mut w, at, email.lower)
                 w.places[at].version += 1
                 let version = w.places[at].version
-                list.push(mut w.places[at].queue, Membership(iface.MembershipNote(
-                    email: clone(email), uid: None, present: false, version: version)))
+                list.push(mut w.places[at].queue, Membership(iface.MembershipNote(email: clone(
+                    email), uid: None, present: false, version: version)))
             }
             Ok(Done)
         },
@@ -460,8 +460,8 @@ fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoR
                 grant: w.places[at].grant), until_ms: now + 120000, item: take item))))
         },
         Complete(lease, _) => {
-            if lease.grant != w.places[at].grant || lease.item != w.places[at].item_no
-                || list.len(w.places[at].queue) == 0 {
+            if lease.grant != w.places[at].grant || lease.item != w.places[at].item_no || list.len(
+                w.places[at].queue) == 0 {
                 return Error(Refused(Stale(w.places[at].grant)))
             }
             let rest = rest_of(w.places[at].queue)
@@ -610,7 +610,8 @@ fn round(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, step_ms
     }
 }
 
-fn rounds(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, n: u64, step_ms: u64) waits {
+fn rounds(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, n: u64,
+    step_ms: u64) waits {
     for _ in 0u64 .. n {
         round(mut db, t, mut w, step_ms)
     }
@@ -619,8 +620,8 @@ fn rounds(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, n: u64
 // ---- People and repositories -----------------------------------------------------------------
 fn actor(n: u64) -> directory_kernel.Actor {
     directory_kernel.Actor(uid: iface.Uid(ulid: "u\(n)"), name: "User \(n)", image: string.new(),
-        email: iface.Email(lower: "user\(n)@example.com"), email_verified: true,
-        github_login: Some("user\(n)"))
+        email: iface.Email(lower: "user\(n)@example.com"), email_verified: true, github_login: Some(
+        "user\(n)"))
 }
 
 fn seed_base() -> directory_kernel.SeedBase {
@@ -628,7 +629,8 @@ fn seed_base() -> directory_kernel.SeedBase {
         genesis_key: list.new(), origin: "https://cms.example")
 }
 
-fn opening(id: u64, owner: String, name: String, push: directory_kernel.Push) -> directory_kernel.Open {
+fn opening(id: u64, owner: String, name: String, push: directory_kernel.Push) ->
+    directory_kernel.Open {
     directory_kernel.Open(actor: actor(1), owner: clone(owner), name: clone(name), seen: Some(
         directory_kernel.RepoSeen(id: iface.RepoId(id: id), owner_id: 500, owner: clone(owner),
         name: clone(name), default_branch: "main", installation_id: Some(9))), push: push,
@@ -636,8 +638,8 @@ fn opening(id: u64, owner: String, name: String, push: directory_kernel.Push) ->
 }
 
 /// An admitted user opens the repository until its Place is ready.
-fn open_repo(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, id: u64,
-    owner: String, name: String) -> Result[(), String] waits {
+fn open_repo(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, id: u64, owner: String,
+    name: String) -> Result[(), String] waits {
     for _ in 0u64 .. 6 {
         match feed(mut db, t, mut w, DoOpen(opening(id, owner, name, Granted))) {
             Ok(Opening(Ready(_, _, _), _)) => return Ok(()),
@@ -696,14 +698,15 @@ fn installation_target_json() -> String {
 }
 
 /// One verified delivery: normalized, then accepted.
-fn hook(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, event: String,
-    id: String, body: String) -> Result[(), String] waits {
+fn hook(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, event: String, id: String,
+    body: String) -> Result[(), String] waits {
     let normal = match directory_kernel.normalize(event, id, w.now, body) {
         Ok(take e) => take e,
         Error(_) => return Error("a well-formed \(event) payload was refused"),
     }
     let op = iface.DirOp(ulid: ulid(mut w.g))
-    match feed(mut db, t, mut w, DoAccept(directory_kernel.Accept(event: take normal, op: take op))) {
+    match feed(mut db, t, mut w, DoAccept(directory_kernel.Accept(event: take normal,
+        op: take op))) {
         Ok(_) => Ok(()),
         Error(_) => Error("delivery \(id) was not accepted"),
     }
@@ -746,8 +749,8 @@ fn ensure_effects(effects: List[iface.DirectoryEffect]) -> List[iface.Ticket] {
 }
 
 /// Opens repository 11 and expects the one `EnsureRepo` effect of a repository with no reach.
-fn ask_ensure(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64) -> Result[
-    iface.Ticket, String] waits {
+fn ask_ensure(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64) -> Result[iface.Ticket,
+    String] waits {
     match transition(mut db, t, now_ms, DoOpen(opening(11, "acme", "site", Granted))) {
         Ok(Opening(Provisioning(_), effects)) => {
             let asks = ensure_effects(effects)
@@ -879,8 +882,8 @@ fn webhook_never_creates_place() -> Result[(), String] waits {
         round(mut db, t, mut w, 5000)
         hook(mut db, t, mut w, "delete", "g-delete", delete_json(41, "acme", "ghost", 1))?
         hook(mut db, t, mut w, "workflow_run", "g-run", run_json(41, "acme", "ghost", 1))?
-        hook(mut db, t, mut w, "installation_repositories", "g-inst-repos",
-            installation_repos_json(41, "ghost"))?
+        hook(mut db, t, mut w, "installation_repositories", "g-inst-repos", installation_repos_json(
+            41, "ghost"))?
         round(mut db, t, mut w, 5000)
         hook(mut db, t, mut w, "repository", "g-renamed", repository_json("renamed", 41, "acme",
             "ghost", "phantom"))?
@@ -986,8 +989,8 @@ fn delivery_routed_once() -> Result[(), String] waits {
                 }
                 let body = repository_json("renamed", 11, "acme", to, site)
                 hook(mut db, t, mut w, "repository", "rename-\(k)", body)?
-                list.push(mut history, Sent(event: "repository", id: "rename-\(k)",
-                    body: clone(body)))
+                list.push(mut history, Sent(event: "repository", id: "rename-\(k)", body: clone(
+                    body)))
                 site = take to
             } else if k == 30 {
                 // GitHub redelivers the first rename, byte for byte.
@@ -1021,8 +1024,8 @@ fn delivery_routed_once() -> Result[(), String] waits {
                     }
                     hook(mut db, t, mut w, event, "d-\(k)", body)?
                     list.push(mut expected[r], "d-\(k)")
-                    list.push(mut history, Sent(event: clone(event), id: "d-\(k)",
-                        body: clone(body)))
+                    list.push(mut history, Sent(event: clone(event), id: "d-\(k)", body: clone(
+                        body)))
                 } else if pick == 6 {
                     hook(mut db, t, mut w, "push", "x-\(k)", push_json(99, "acme", "nowhere", k))?
                     list.push(mut unknown, "x-\(k)")
@@ -1217,17 +1220,18 @@ fn invite_both(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, m
     }
     m.next_op += 1
     let op: String = "op-\(m.next_op)"
-    let got: String = match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(
-        op: iface.DirOp(ulid: clone(op)), manage: directory_kernel.Manage(actor: actor(sender),
-        push: Granted, app: Installed(9, "acme")), repo_id: iface.RepoId(id: repo),
-        emails: clone(emails), people: clone(people), mail: true, locale: "en"))) {
+    let got: String = match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(
+        ulid: clone(op)), manage: directory_kernel.Manage(actor: actor(sender), push: Granted,
+        app: Installed(9, "acme")), repo_id: iface.RepoId(id: repo), emails: clone(emails),
+        people: clone(people), mail: true, locale: "en"))) {
         Ok(_) => string.new(),
         Error(Invalid(text)) => clone(text),
         Error(RateLimited(_, text)) => clone(text),
         Error(_) => "another refusal",
     }
     if got != want {
-        return Error("at \(w.now) sender \(sender) inviting \(n) to \(repo): the kernel said '\(got)', the limits say '\(want)'")
+        return Error(
+            "at \(w.now) sender \(sender) inviting \(n) to \(repo): the kernel said '\(got)', the limits say '\(want)'")
     }
     if string.byte_len(want) == 0 {
         m.accepted += 1
@@ -1393,9 +1397,9 @@ fn invite_mail_failure_removes_member() -> Result[(), String] waits {
         let mut people: List[directory_kernel.Person] = list.new()
         list.push(mut people, directory_kernel.Person(email: iface.Email(
             lower: "known@example.com"), uid: iface.Uid(ulid: "u9"), language: None))
-        match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(
-            ulid: "op-a"), manage: directory_kernel.Manage(actor: actor(1), push: Granted,
-            app: Installed(9, "acme")), repo_id: iface.RepoId(id: 31), emails: words(
+        match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(ulid: "op-a"),
+            manage: directory_kernel.Manage(actor: actor(1), push: Granted, app: Installed(9,
+            "acme")), repo_id: iface.RepoId(id: 31), emails: words(
             "good@example.com, Bounce@Example.com ,slow@example.com,known@example.com"),
             people: take people, mail: true, locale: "en"))) {
             Ok(_) => {},
@@ -1440,10 +1444,10 @@ fn invite_mail_failure_removes_member() -> Result[(), String] waits {
 
 fn invite_some(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, op: String,
     repo: u64, app_owner: String, emails: String) -> Result[(), String] waits {
-    match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(
-        ulid: clone(op)), manage: directory_kernel.Manage(actor: actor(1), push: Granted,
-        app: Installed(9, clone(app_owner))), repo_id: iface.RepoId(id: repo),
-        emails: words(emails), people: list.new(), mail: true, locale: "en"))) {
+    match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(ulid: clone(op)),
+        manage: directory_kernel.Manage(actor: actor(1), push: Granted, app: Installed(9, clone(
+        app_owner))), repo_id: iface.RepoId(id: repo), emails: words(emails), people: list.new(),
+        mail: true, locale: "en"))) {
         Ok(_) => Ok(()),
         Error(_) => Error("invitation \(op) was refused"),
     }
@@ -1483,8 +1487,8 @@ fn installation_end_revokes_members() -> Result[(), String] waits {
             hook(mut db, t, mut w, "installation", "d-\(seed)", installation_deleted_json())?
             (string.new(), string.new())
         } else if kind == 1 {
-            hook(mut db, t, mut w, "installation_repositories", "d-\(seed)", repos_removed_json(
-                41, "site"))?
+            hook(mut db, t, mut w, "installation_repositories", "d-\(seed)", repos_removed_json(41,
+                "site"))?
             (string.new(), "c@example.com")
         } else {
             hook(mut db, t, mut w, "repository", "d-\(seed)", transferred_json(41, "site"))?
@@ -1514,9 +1518,10 @@ fn installation_end_revokes_members() -> Result[(), String] waits {
             return Error(seeded(seed,
                 "case \(kind): repository 42 holds \(list.len(w.places[blog].members)) collaborators, want '\(want_blog)'"))
         }
-        if !same(look(mut db, looking(t, 41, 0, "", ""), look_members), wanted(want_site))
-            || !same(look(mut db, looking(t, 42, 0, "", ""), look_members), wanted(want_blog)) {
-            return Error(seeded(seed, "case \(kind): the membership index does not match the Repos"))
+        if !same(look(mut db, looking(t, 41, 0, "", ""), look_members), wanted(want_site)) || !same(
+            look(mut db, looking(t, 42, 0, "", ""), look_members), wanted(want_blog)) {
+            return Error(seeded(seed,
+                "case \(kind): the membership index does not match the Repos"))
         }
     }
     Ok(())
