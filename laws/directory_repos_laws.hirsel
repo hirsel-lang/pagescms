@@ -655,7 +655,7 @@ fn repo_json(id: u64, owner: String, name: String) -> String {
 }
 
 fn push_json(id: u64, owner: String, name: String, n: u64) -> String {
-    "{\"ref\":\"refs/heads/main\",\"before\":\"1111111111111111111111111111111111111111\",\"after\":\"2222222222222222222222222222222222222222\",\"repository\":\(repo_json(id, owner, name)),\"commits\":[{\"id\":\"2222222222222222222222222222222222222222\",\"added\":[\"posts/\(n).md\"],\"removed\":[],\"modified\":[\".pages.yml\"]}]}"
+    "{\"ref\":\"refs/heads/main\",\"before\":\"1111111111111111111111111111111111111111\",\"after\":\"2222222222222222222222222222222222222222\",\"repository\":\(repo_json(id, owner, name)),\"head_commit\":{\"id\":\"2222222222222222222222222222222222222222\",\"timestamp\":\"2026-01-01T00:10:00+02:00\"},\"commits\":[{\"id\":\"2222222222222222222222222222222222222222\",\"added\":[\"posts/\(n).md\"],\"removed\":[],\"modified\":[\".pages.yml\"]}]}"
 }
 
 fn delete_json(id: u64, owner: String, name: String, n: u64) -> String {
@@ -1053,9 +1053,19 @@ fn delivery_routed_once() -> Result[(), String] waits {
                     "repository \(11 + i) ingested \(list.len(w.places[at].ingested)) deliveries, out of order or not the \(list.len(expected[i])) it was sent"))
             }
             for id in expected[i] {
-                let got = state_name(look(mut db, looking(t, 0, 0, id, ""), look_delivery))
+                let row = look(mut db, looking(t, 0, 0, id, ""), look_delivery)
+                let got = state_name(row)
                 if got != "Routed" {
                     return Error(seeded(seed, "delivery \(id) ended \(got)"))
+                }
+                // `push_json` dates its head commit 2025-12-31T22:10:00Z.
+                if let Some(d) = row {
+                    if let Push(p) = d.event.body {
+                        if p.head_ms != Some(1767219000000) {
+                            return Error(seeded(seed,
+                                "a push was normalized without its head commit's time"))
+                        }
+                    }
                 }
             }
         }

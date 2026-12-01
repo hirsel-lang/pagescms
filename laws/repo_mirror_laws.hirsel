@@ -1253,7 +1253,7 @@ fn random_event(mut w: World) -> iface.RepoEvent {
             w.commits[b]
         }
         return Push(iface.PushEvent(repo: repo_ref(), branch: branch_name(b), before: None,
-            after: Some(commit_sha(after)), added: list.new(), modified: list.new(),
+            after: Some(commit_sha(after)), head_ms: None, added: list.new(), modified: list.new(),
             removed: list.new(), truncated: false))
     }
     if kind < 7 {

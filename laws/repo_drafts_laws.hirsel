@@ -1986,10 +1986,10 @@ fn rf_run_event(run: u64, workflow: String, take status: iface.RunStatus, conclu
         conclusion: clone(conclusion), html_url: "https://github.example/run", updated_ms: at))
 }
 
-fn rf_push(n: u64, take changed: List[String]) -> iface.RepoEvent {
+fn rf_push(n: u64, head_ms: u64, take changed: List[String]) -> iface.RepoEvent {
     Push(iface.PushEvent(repo: iface.RepoRef(id: iface.RepoId(id: 42), owner_id: 9, owner: "acme",
         name: "site"), branch: rd_branch(), before: Some(rd_sha_n(n)), after: Some(rd_sha_n(n + 1)),
-        added: list.new(), modified: take changed, removed: list.new(), truncated: false))
+        head_ms: Some(head_ms), added: list.new(), modified: take changed, removed: list.new(), truncated: false))
 }
 
 /// What one feed row is, as the cases compare it: 1 the upload, 2 the `rebuild` run, 3 the
@@ -2124,17 +2124,18 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault
     if !rf_run_is(tx, t, "r1", Some(900), 2, "success")? {
         return Ok("a run is not at its newest event: completed, with its conclusion")
     }
-    // A push that names an entry dates it.
+    // A push that names an entry dates it with its head commit, made before the delivery came.
     let mut changed: List[String] = list.new()
     list.push(mut changed, "posts/hello.json")
-    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 90, "d4", rf_push(50, take changed))?
+    let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 90, "d4", rf_push(50, RF_T + 40,
+        take changed))?
     let dated = match rd_sto(store.fetch(tx, t.k.deps.mirror.entries, (rd_branch(), string.from(
         "posts"), string.from("posts/hello.json"))))? {
-        Some(row) => row.commit_ms == Some(RF_T + 90),
+        Some(row) => row.commit_ms == Some(RF_T + 40),
         None => false,
     }
     if !dated {
-        return Ok("an entry a push changed does not carry the push's time as commit_ms")
+        return Ok("an entry a push changed does not carry the head commit's time as commit_ms")
     }
     Ok(string.new())
 }

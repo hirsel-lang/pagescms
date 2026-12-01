@@ -142,6 +142,17 @@ fn encoded_len(event: iface.Event) -> u64 {
     list.len(raw)
 }
 
+/// The RFC 3339 time at pointer `p` in Unix milliseconds.
+fn ms_at(doc: std.json.Json, p: String) -> Option[u64] {
+    let Some(at) = text_at(doc, p) else {
+        return None
+    }
+    match std.time.parse_rfc3339(at) {
+        Ok((t, _)) => int.try_narrow(std.time.unix_ms(t)),
+        Error(_) => None,
+    }
+}
+
 fn push_at(doc: std.json.Json) -> Option[iface.PushEvent] {
     let Some(repo) = repo_at(doc) else {
         return None
@@ -161,11 +172,13 @@ fn push_at(doc: std.json.Json) -> Option[iface.PushEvent] {
         mut modified, mut budget) && paths_at(doc, "removed", mut removed, mut budget)
     if !fits {
         return Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc,
-            "/before"), after: sha_at(doc, "/after"), added: list.new(), modified: list.new(),
+            "/before"), after: sha_at(doc, "/after"), head_ms: ms_at(doc,
+            "/head_commit/timestamp"), added: list.new(), modified: list.new(),
             removed: list.new(), truncated: true))
     }
     Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc, "/before"),
-        after: sha_at(doc, "/after"), added: distinct(take added),
+        after: sha_at(doc, "/after"), head_ms: ms_at(doc, "/head_commit/timestamp"),
+        added: distinct(take added),
         modified: distinct(take modified), removed: distinct(take removed), truncated: false))
 }
 
@@ -191,18 +204,8 @@ fn run_at(doc: std.json.Json, received_ms: u64) -> Option[iface.WorkflowRunEvent
         },
         None => Completed,
     }
-    let updated_ms: u64 = match text_at(doc, "/workflow_run/updated_at") {
-        Some(at) => match std.time.parse_rfc3339(at) {
-            Ok((t, _)) => {
-                let ms = std.time.unix_ms(t)
-                let exact: Option[u64] = int.try_narrow(ms)
-                match exact {
-                    Some(n) => n,
-                    None => received_ms,
-                }
-            },
-            Error(_) => received_ms,
-        },
+    let updated_ms: u64 = match ms_at(doc, "/workflow_run/updated_at") {
+        Some(n) => n,
         None => received_ms,
     }
     Some(iface.WorkflowRunEvent(repo: take repo, run_id: run_id, workflow: match text_at(doc,
@@ -330,7 +333,8 @@ pub fn normalize(event: String, delivery: String, received_ms: u64, body: String
             // Only a push can be this large: its paths go, and the Repo syncs the tree.
             let cut: Option[iface.PushEvent] = match out.body {
                 Push(e) => Some(iface.PushEvent(repo: clone(e.repo), branch: clone(e.branch),
-                    before: clone(e.before), after: clone(e.after), added: list.new(),
+                    before: clone(e.before), after: clone(e.after), head_ms: e.head_ms,
+                    added: list.new(),
                     modified: list.new(), removed: list.new(), truncated: true)),
                 _ => None,
             }

@@ -58,8 +58,8 @@ pub type StageNode: codec + send {
 /// collection, parent_path, sort_key, path)` for the collection's default sort. It is a table
 /// the kernel keeps, not a Store index, because an index extractor sees one row and the sort
 /// field is named by the config. `dir_meta` is keyed `(branch, area_key, parent_path)`.
-/// `commit_times[(branch, path)]` is when a push delivery last named the path as added or
-/// modified: the `commit_ms` of its `entries` rows, kept apart from them because the delivery
+/// `commit_times[(branch, path)]` is the head commit time of the push delivery that last named
+/// the path as added or modified: the `commit_ms` of its `entries` rows, kept apart from them because the delivery
 /// arrives before the sync that writes the rows.
 pub type MirrorTables: shareable + send {
     branches: store.Table[String, iface.BranchRow],
@@ -622,20 +622,20 @@ pub fn remove_path(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config],
     drop_entries(mut tx, t, cfg, branch, path)
 }
 
-/// Records that a push delivery received at `now_ms` named `path` as added or modified, on the
-/// path's `entries` rows too when the mirror already has them.
+/// Records that a push whose head commit was made at `commit_ms` named `path` as added or
+/// modified, on the path's `entries` rows too when the mirror already has them.
 fn stamp_commit(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
-    path: String, now_ms: u64) -> Result[(), Fault] {
+    path: String, commit_ms: u64) -> Result[(), Fault] {
     if string.byte_len(path) == 0 || string.byte_len(path) > PATH_MAX {
         return Ok(())
     }
-    st(store.put(mut tx, t.commit_times, (string.from(branch), string.from(path)), now_ms))?
+    st(store.put(mut tx, t.commit_times, (string.from(branch), string.from(path)), commit_ms))?
     if let Some(c) = cfg {
         for item in c.content {
             let key = (string.from(branch), string.from(item.name), string.from(path))
             if let Some(take held) = st(store.fetch(tx, t.entries, key))? {
                 let mut row = take held
-                row.commit_ms = Some(now_ms)
+                row.commit_ms = Some(commit_ms)
                 st(store.put(mut tx, t.entries, key, take row))?
             }
         }
@@ -1226,9 +1226,8 @@ pub type Ingested {
 
 /// `Ingest` (§2.8). A delivery id is applied once: a second one changes nothing and has no
 /// effects. A push whose head the mirror does not have queues a sync; a branch delete removes
-/// the branch's rows. The paths a push added or modified take `now_ms` as their commit time
-/// (a delivery carries no commit date, and the Directory applies it as it arrives); a path it
-/// removed loses its own.
+/// the branch's rows. The paths a push added or modified take the head commit's time as their
+/// commit time, or `now_ms` when the payload gave none; a path it removed loses its own.
 pub fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, now_ms: u64,
     delivery: String, event: iface.RepoEvent) -> Result[Ingested, Fault] {
     if let Some(take reply) = st(seen_get(tx, access, Delivery, delivery))? {
@@ -1243,11 +1242,15 @@ pub fn ingest(mut tx: store.Tx, t: MirrorTables, access: AccessTables, now_ms: u
                 let _ = st(store.delete(mut tx, t.commit_times, (string.from(push.branch),
                     string.from(path))))?
             }
+            let commit_ms = match push.head_ms {
+                Some(ms) => ms,
+                None => now_ms,
+            }
             for path in push.added {
-                stamp_commit(mut tx, t, cfg, push.branch, path, now_ms)?
+                stamp_commit(mut tx, t, cfg, push.branch, path, commit_ms)?
             }
             for path in push.modified {
-                stamp_commit(mut tx, t, cfg, push.branch, path, now_ms)?
+                stamp_commit(mut tx, t, cfg, push.branch, path, commit_ms)?
             }
             if let Some(after) = push.after {
                 let known = match st(store.fetch(tx, t.branches, string.from(push.branch)))? {

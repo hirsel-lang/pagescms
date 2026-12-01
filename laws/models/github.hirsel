@@ -642,9 +642,14 @@ fn gh_set_head(mut m: GitHub, now_ms: u64, ri: u64, branch: String, sha: String)
         Some(take head) => Some(iface.Sha(hex: take head)),
         None => None,
     }
+    // `head_commit.timestamp` of the push payload is the head commit's date.
+    let head_ms: Option[u64] = match gh_commit_index(m.repos[ri], sha) {
+        Some(ci) => Some(m.repos[ri].commits[ci].at_ms),
+        None => None,
+    }
     list.push(mut m.events, Push(iface.PushEvent(repo: gh_ref(m.repos[ri]), branch: string.from(
         branch), before: take before_sha, after: Some(iface.Sha(hex: string.from(sha))),
-        added: take added, modified: take modified, removed: take removed, truncated: false)))
+        head_ms: head_ms, added: take added, modified: take modified, removed: take removed, truncated: false)))
 }
 
 fn gh_apply(mut repo: GhRepo, base: List[GhEntry], changes: List[GhChange]) -> List[GhEntry] {
