@@ -1,0 +1,348 @@
+// Lane K2 (docs/DESIGN.md §2.8): normalization of one verified GitHub delivery. It keeps what
+// the kernels use and nothing else; the result is `iface.Event`. A delivery nothing uses, or
+// one that lacks a field its event needs, is `Other` and is stored `Dropped`.
+/// Paths of one push the event names; above it the lists are empty and `truncated` is set.
+pub const PUSH_PATHS_MAX: u64 = 3000
+
+/// Encoded bytes of one normalized event.
+pub const EVENT_BYTES_MAX: u64 = 65536
+
+fn text_at(doc: std.json.Json, p: String) -> Option[String] {
+    let Some(v) = std.json.pointer(doc, p) else {
+        return None
+    }
+    match std.json.as_text(v) {
+        Some(s) => Some("\(s)"),
+        None => None,
+    }
+}
+
+fn num_at(doc: std.json.Json, p: String) -> Option[u64] {
+    let Some(v) = std.json.pointer(doc, p) else {
+        return None
+    }
+    std.json.as_u64(v)
+}
+
+/// The account object at pointer `p`: `id`, `login` and `type`.
+fn account_at(doc: std.json.Json, p: String) -> Option[iface.Account] {
+    let Some(id) = num_at(doc, "\(p)/id") else {
+        return None
+    }
+    let Some(login) = text_at(doc, "\(p)/login") else {
+        return None
+    }
+    let kind: iface.AccountKind = match text_at(doc, "\(p)/type") {
+        Some(t) => if t == "Organization" {
+            Organization
+        } else {
+            Person
+        },
+        None => Person,
+    }
+    Some(iface.Account(id: id, login: take login, kind: kind))
+}
+
+/// `repository` of a delivery that carries the full object.
+fn repo_at(doc: std.json.Json) -> Option[iface.RepoRef] {
+    let Some(id) = num_at(doc, "/repository/id") else {
+        return None
+    }
+    let Some(owner_id) = num_at(doc, "/repository/owner/id") else {
+        return None
+    }
+    let Some(owner) = text_at(doc, "/repository/owner/login") else {
+        return None
+    }
+    let Some(name) = text_at(doc, "/repository/name") else {
+        return None
+    }
+    Some(iface.RepoRef(id: iface.RepoId(id: id), owner_id: owner_id, owner: take owner,
+        name: take name))
+}
+
+/// The short repository list of an installation delivery: each is `{id, name}` and belongs to
+/// the installation's account.
+fn repos_at(doc: std.json.Json, p: String, account: iface.Account) -> List[iface.RepoRef] {
+    let mut out: List[iface.RepoRef] = list.new()
+    let mut i: u64 = 0
+    while let Some(id) = num_at(doc, "\(p)/\(i)/id") {
+        if let Some(name) = text_at(doc, "\(p)/\(i)/name") {
+            list.push(mut out, iface.RepoRef(id: iface.RepoId(id: id), owner_id: account.id,
+                owner: clone(account.login), name: take name))
+        }
+        i += 1
+    }
+    take out
+}
+
+fn selection_at(doc: std.json.Json, p: String) -> iface.Selection {
+    match text_at(doc, p) {
+        Some(s) => if s == "selected" {
+            Selected
+        } else {
+            All
+        },
+        None => All,
+    }
+}
+
+fn sha_at(doc: std.json.Json, p: String) -> Option[iface.Sha] {
+    let Some(hex) = text_at(doc, p) else {
+        return None
+    }
+    let b = string.as_bytes(hex)
+    let mut zero = true
+    for x in b {
+        if x != 0x30 {
+            zero = false
+        }
+    }
+    if zero {
+        return None
+    }
+    Some(iface.Sha(hex: clone(hex)))
+}
+
+/// Adds the paths of `/commits/*/<field>` to `out`. Answers false once `budget` runs out.
+fn paths_at(doc: std.json.Json, field: String, mut out: List[String], mut budget: u64) -> bool {
+    let mut c: u64 = 0
+    while let Some(_) = std.json.pointer(doc, "/commits/\(c)") {
+        let mut i: u64 = 0
+        while let Some(path) = text_at(doc, "/commits/\(c)/\(field)/\(i)") {
+            if budget == 0 {
+                return false
+            }
+            budget -= 1
+            list.push(mut out, take path)
+            i += 1
+        }
+        c += 1
+    }
+    true
+}
+
+fn distinct(take paths: List[String]) -> List[String] {
+    let mut sorted: List[String] = take paths
+    list.sort_ordered(mut sorted)
+    let mut out: List[String] = list.new()
+    for p in sorted {
+        let n = list.len(out)
+        if n == 0 || out[n - 1] != p {
+            list.push(mut out, clone(p))
+        }
+    }
+    take out
+}
+
+fn encoded_len(event: iface.Event) -> u64 {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Event]), event,
+        mut raw))
+    list.len(raw)
+}
+
+fn push_at(doc: std.json.Json) -> Option[iface.PushEvent] {
+    let Some(repo) = repo_at(doc) else {
+        return None
+    }
+    let Some(full) = text_at(doc, "/ref") else {
+        return None
+    }
+    let branch: String = match std.string.strip_prefix(full, "refs/heads/") {
+        Some(b) => "\(b)",
+        None => return None,
+    }
+    let mut added: List[String] = list.new()
+    let mut modified: List[String] = list.new()
+    let mut removed: List[String] = list.new()
+    let mut budget = PUSH_PATHS_MAX
+    let fits = paths_at(doc, "added", mut added, mut budget) && paths_at(doc, "modified",
+        mut modified, mut budget) && paths_at(doc, "removed", mut removed, mut budget)
+    if !fits {
+        return Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc,
+            "/before"), after: sha_at(doc, "/after"), added: list.new(), modified: list.new(),
+            removed: list.new(), truncated: true))
+    }
+    Some(iface.PushEvent(repo: take repo, branch: take branch, before: sha_at(doc, "/before"),
+        after: sha_at(doc, "/after"), added: distinct(take added),
+        modified: distinct(take modified), removed: distinct(take removed), truncated: false))
+}
+
+fn run_at(doc: std.json.Json, received_ms: u64) -> Option[iface.WorkflowRunEvent] {
+    let Some(repo) = repo_at(doc) else {
+        return None
+    }
+    let Some(run_id) = num_at(doc, "/workflow_run/id") else {
+        return None
+    }
+    let Some(head_sha) = text_at(doc, "/workflow_run/head_sha") else {
+        return None
+    }
+    let status: iface.RunStatus = match text_at(doc, "/workflow_run/status") {
+        Some(s) => if s == "requested" {
+            Requested
+        } else if s == "queued" || s == "waiting" || s == "pending" {
+            Queued
+        } else if s == "in_progress" {
+            InProgress
+        } else {
+            Completed
+        },
+        None => Completed,
+    }
+    let updated_ms: u64 = match text_at(doc, "/workflow_run/updated_at") {
+        Some(at) => match std.time.parse_rfc3339(at) {
+            Ok((t, _)) => {
+                let ms = std.time.unix_ms(t)
+                let exact: Option[u64] = int.try_narrow(ms)
+                match exact {
+                    Some(n) => n,
+                    None => received_ms,
+                }
+            },
+            Error(_) => received_ms,
+        },
+        None => received_ms,
+    }
+    Some(iface.WorkflowRunEvent(repo: take repo, run_id: run_id, workflow: match text_at(doc,
+        "/workflow_run/path") {
+        Some(p) => take p,
+        None => string.new(),
+    }, head_branch: match text_at(doc, "/workflow_run/head_branch") {
+        Some(b) => take b,
+        None => string.new(),
+    }, head_sha: iface.Sha(hex: take head_sha), status: status, conclusion: text_at(doc,
+        "/workflow_run/conclusion"), html_url: match text_at(doc, "/workflow_run/html_url") {
+        Some(u) => take u,
+        None => string.new(),
+    }, updated_ms: updated_ms))
+}
+
+fn body_of(doc: std.json.Json, event: String, received_ms: u64) -> iface.EventBody {
+    let action: String = match text_at(doc, "/action") {
+        Some(a) => take a,
+        None => string.new(),
+    }
+    if event == "push" {
+        if let Some(e) = push_at(doc) {
+            return Push(take e)
+        }
+    } else if event == "delete" {
+        if text_at(doc, "/ref_type") == Some("branch") {
+            if let Some(repo) = repo_at(doc) {
+                if let Some(branch) = text_at(doc, "/ref") {
+                    return BranchDelete(iface.BranchDeleteEvent(repo: take repo,
+                        branch: take branch))
+                }
+            }
+        }
+    } else if event == "workflow_run" {
+        if let Some(e) = run_at(doc, received_ms) {
+            return WorkflowRun(take e)
+        }
+    } else if event == "repository" {
+        let kind: Option[iface.RepositoryAction] = if action == "renamed" {
+            Some(Renamed)
+        } else if action == "transferred" {
+            Some(Transferred)
+        } else if action == "edited" {
+            Some(Edited)
+        } else if action == "deleted" {
+            Some(Deleted)
+        } else {
+            None
+        }
+        if let Some(a) = kind {
+            if let Some(repo) = repo_at(doc) {
+                if let Some(branch) = text_at(doc, "/repository/default_branch") {
+                    return Repository(iface.RepositoryEvent(action: a, repo: take repo,
+                        default_branch: take branch))
+                }
+            }
+        }
+    } else if event == "installation" {
+        let kind: Option[iface.InstallationAction] = if action == "created" {
+            Some(Created)
+        } else if action == "deleted" {
+            Some(Deleted)
+        } else if action == "suspend" {
+            Some(Suspended)
+        } else if action == "unsuspend" {
+            Some(Unsuspended)
+        } else if action == "new_permissions_accepted" {
+            Some(PermissionsAccepted)
+        } else {
+            None
+        }
+        if let Some(a) = kind {
+            if let Some(id) = num_at(doc, "/installation/id") {
+                if let Some(account) = account_at(doc, "/installation/account") {
+                    let repos = repos_at(doc, "/repositories", account)
+                    return Installation(iface.InstallationEvent(action: a, installation_id: id,
+                        account: take account, selection: selection_at(doc,
+                        "/installation/repository_selection"), repos: take repos))
+                }
+            }
+        }
+    } else if event == "installation_repositories" {
+        if let Some(id) = num_at(doc, "/installation/id") {
+            if let Some(account) = account_at(doc, "/installation/account") {
+                let added = repos_at(doc, "/repositories_added", account)
+                let removed = repos_at(doc, "/repositories_removed", account)
+                return InstallationRepos(iface.InstallationReposEvent(installation_id: id,
+                    account: take account, selection: selection_at(doc,
+                    "/repository_selection"), added: take added, removed: take removed))
+            }
+        }
+    } else if event == "installation_target" {
+        if action == "renamed" {
+            if let Some(id) = num_at(doc, "/installation/id") {
+                if let Some(account) = account_at(doc, "/account") {
+                    if let Some(previous) = text_at(doc, "/changes/login/from") {
+                        return InstallationTarget(iface.InstallationTargetEvent(
+                            installation_id: id, account: take account,
+                            previous_login: take previous))
+                    }
+                }
+            }
+        }
+    }
+    Other(clone(event))
+}
+
+/// Normalizes one verified delivery: `event` is `X-GitHub-Event`, `delivery`
+/// `X-GitHub-Delivery`, `body` the raw payload. Refuses a body that is not a JSON object.
+pub fn normalize(event: String, delivery: String, received_ms: u64, body: String) -> Result[
+    iface.Event, iface.Refusal] {
+    region r {
+        let doc = match std.json.parse(r, body) {
+            Ok(d) => d,
+            Error(_) => return Error(Invalid("Invalid GitHub webhook payload")),
+        }
+        match doc {
+            Obj(_) => {},
+            _ => return Error(Invalid("Invalid GitHub webhook payload")),
+        }
+        let mut out = iface.Event(delivery: clone(delivery), received_ms: received_ms,
+            body: body_of(doc, event, received_ms))
+        if encoded_len(out) > EVENT_BYTES_MAX {
+            // Only a push can be this large: its paths go, and the Repo syncs the tree.
+            let cut: Option[iface.PushEvent] = match out.body {
+                Push(e) => Some(iface.PushEvent(repo: clone(e.repo), branch: clone(e.branch),
+                    before: clone(e.before), after: clone(e.after), added: list.new(),
+                    modified: list.new(), removed: list.new(), truncated: true)),
+                _ => None,
+            }
+            match cut {
+                Some(take e) => {
+                    out.body = Push(take e)
+                },
+                None => {
+                    out.body = Other(clone(event))
+                },
+            }
+        }
+        Ok(take out)
+    }
+}

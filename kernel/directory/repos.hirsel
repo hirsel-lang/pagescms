@@ -1,0 +1,2093 @@
+// Lane K2 of the Directory kernel (docs/DESIGN.md §2.4, §2.6-2.9, §3.7): the repository
+// catalog and admission, installations, the membership index, live admissions, webhook
+// deliveries and their fan-out, the invite, remove and purge operations, the mail outbox and
+// the per-repository work agenda.
+//
+// Every transition is `fn(mut tx, t: RepoTables, now_ms, input)`. It takes no grant, reads no
+// clock and draws no randomness: ids arrive in the input, and so does what GitHub said (push
+// access, the repository's facts, the App installation), because `github/` builds and decodes
+// those requests and the shell runs them. Outside work the kernel itself orders is an
+// `iface.DirectoryEffect`; the shell reports the result with `answer`. Every effect is derived
+// from a row, so after a crash `tick` returns the pending work from the Store alone.
+pub const DAY_MS: u64 = 86400000
+
+/// Invitations in one request, per sender and per repository in one UTC day (§3.7, §3.9).
+pub const INVITE_BATCH: u64 = 50
+
+pub const INVITE_SENDER_DAILY: u32 = 100
+
+pub const INVITE_REPO_DAILY: u32 = 200
+
+/// How long one `claim` waits in a Repo for work (§2.4 Workers).
+pub const CLAIM_MS: u64 = 25000
+
+/// A Repo that answered `Idle` is claimed once more after this long before it goes cold: an
+/// item whose `claim` reply was lost is free again by then.
+pub const COLD_MS: u64 = 900000
+
+/// An effect that got no answer is ordered again after this long.
+pub const RESEND_MS: u64 = 30000
+
+/// A mail the provider asked to retry waits this long, doubled per attempt up to an hour.
+pub const MAIL_RETRY_MS: u64 = 60000
+
+pub const MAIL_RETRY_MAX_MS: u64 = 3600000
+
+/// A mail still not accepted after this many attempts has failed permanently.
+pub const MAIL_ATTEMPTS: u32 = 8
+
+/// A delivery that is not `Pending` is deleted after 7 days (§2.4 `sweep`).
+pub const DELIVERIES_KEPT_MS: u64 = 604800000
+
+/// Bytes of a delivery id the kernel accepts: GitHub's is a 36-byte GUID, and a ticket that
+/// names it is at most 64 bytes.
+pub const DELIVERY_ID_MAX: u64 = 48
+
+/// `next_ms` of a mail that waits for its operation and is in no index.
+const PARKED: u64 = 18446744073709551615
+
+// ---- Rows ----------------------------------------------------------------------------------
+pub type RepoLife: codec + send = Live | Purging | Purged
+
+/// `MaybeWork`: the Repo's queue may hold an item. `PollAt(ms)`: ask again at that time.
+pub type RepoWork: codec + send = Idle | MaybeWork | PollAt(u64)
+
+/// `repos[repo_id]`. `seq` is the version counter of admissions and of `identify`;
+/// `facts_seq` is its value when owner, name or default branch last changed, and `told_seq`
+/// the highest `facts_seq` the Repo has acknowledged. `quiet` is set once a claim has answered
+/// `Idle` with no one admitted; a second such answer, `COLD_MS` later, lets the Repo go cold.
+/// `claims` counts the claims sent, and `claim_open` says the last one has no answer yet: an
+/// answer to any other claim is a repeat or came too late, and changes nothing.
+pub type RepoRow: codec + send {
+    owner_id: u64,
+    owner: String,
+    name: String,
+    default_branch: String,
+    installation_id: Option[u64],
+    epoch: u32,
+    reach: Option[iface.Reach],
+    state: RepoLife,
+    last_opened_ms: u64,
+    work: RepoWork,
+    seq: u64,
+    facts_seq: u64,
+    told_seq: u64,
+    quiet: bool,
+    claims: u64,
+    claim_open: bool
+}
+
+/// `installations[installation_id]`.
+pub type InstallationRow: codec + send {
+    account_id: u64,
+    account_login: String,
+    account_kind: iface.AccountKind,
+    selection: iface.Selection,
+    suspended: bool,
+    token_wrapped: Option[Bytes],
+    token_expires_ms: Option[u64]
+}
+
+pub type DeliveryState: codec + send = Pending | Routed | Dropped
+
+/// `deliveries[delivery id]`. `next_ms` is when a `Pending` delivery is next sent.
+pub type DeliveryRow: codec + send {
+    event: iface.Event,
+    repo_id: Option[iface.RepoId],
+    state: DeliveryState,
+    next_ms: u64
+}
+
+/// The last `Full(Class | Tenant)` answer of `ensure`, for the admin page (§2.9).
+pub type CapacityNote: codec + send {
+    at_ms: u64,
+    limit: iface.Limit
+}
+
+pub type RepoTables: shareable + send {
+    repos: store.Table[iface.RepoId, RepoRow],
+    repos_by_address: store.Table[(String, String), iface.RepoId],
+    repos_by_work: store.Table[(u64, iface.RepoId), u8],
+    installations: store.Table[u64, InstallationRow],
+    installations_by_account: store.Table[(u64, u64), u8],
+    memberships: store.Table[(iface.RepoId, iface.Email), iface.MembershipRow],
+    memberships_by_user: store.Table[(iface.Uid, iface.RepoId, iface.Email), u8],
+    memberships_by_email: store.Table[(iface.Email, iface.RepoId), u8],
+    memberships_removed: store.Table[(iface.RepoId, iface.Email), u64],
+    live_admissions: store.Table[(iface.Uid, iface.RepoId), iface.LiveAdmissionRow],
+    live_by_repo: store.Table[(iface.RepoId, iface.Uid), u8],
+    deliveries: store.Table[String, DeliveryRow],
+    deliveries_by_state: store.Table[(u8, u64, String), u8],
+    ops: store.Table[iface.DirOp, iface.OpRow],
+    ops_by_state: store.Table[iface.DirOp, u64],
+    mail_outbox: store.Table[String, iface.MailRow],
+    mail_by_next: store.Table[(u64, String), u8],
+    email_rate: store.Table[(Bytes, u64), u32],
+    capacity: store.Cell[CapacityNote]
+}
+
+/// Declares the tables of this lane. `email_rate` is declared by its owner (lane K1) and
+/// shared: this lane keeps the `InviteUser` and `InviteRepo` windows in it. Its key is
+/// `(rate_key(kind), window_start_ms)`, because a sum type has no ordered key codec.
+pub fn repos_schema(mut d: store.Declare, email_rate: store.Table[(Bytes, u64), u32]) -> Result[RepoTables, store.Error] {
+    let repos_decl = store.declare_table(mut d, "repos", (std.codec.key_of() : std.codec.Key[
+        iface.RepoId]), (std.codec.of() : std.codec.Codec[RepoRow]))?
+    let repos = store.finish(mut d, take repos_decl)?
+    let by_address_decl = store.declare_table(mut d, "repos.by_address", (std.codec.key_of() :
+        std.codec.Key[(String, String)]), (std.codec.of() : std.codec.Codec[iface.RepoId]))?
+    let repos_by_address = store.finish(mut d, take by_address_decl)?
+    let by_work_decl = store.declare_table(mut d, "repos.by_work", (std.codec.key_of() :
+        std.codec.Key[(u64, iface.RepoId)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let repos_by_work = store.finish(mut d, take by_work_decl)?
+    let installations_decl = store.declare_table(mut d, "installations", std.codec.key_u64(), (
+        std.codec.of() : std.codec.Codec[InstallationRow]))?
+    let installations = store.finish(mut d, take installations_decl)?
+    let by_account_decl = store.declare_table(mut d, "installations.by_account", (
+        std.codec.key_of() : std.codec.Key[(u64, u64)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let installations_by_account = store.finish(mut d, take by_account_decl)?
+    let memberships_decl = store.declare_table(mut d, "memberships", (std.codec.key_of() :
+        std.codec.Key[(iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[
+        iface.MembershipRow]))?
+    let memberships = store.finish(mut d, take memberships_decl)?
+    let by_user_decl = store.declare_table(mut d, "memberships.by_user", (std.codec.key_of() :
+        std.codec.Key[(iface.Uid, iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[
+        u8]))?
+    let memberships_by_user = store.finish(mut d, take by_user_decl)?
+    let by_email_decl = store.declare_table(mut d, "memberships.by_email", (std.codec.key_of() :
+        std.codec.Key[(iface.Email, iface.RepoId)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let memberships_by_email = store.finish(mut d, take by_email_decl)?
+    let removed_decl = store.declare_table(mut d, "memberships.removed", (std.codec.key_of() :
+        std.codec.Key[(iface.RepoId, iface.Email)]), (std.codec.of() : std.codec.Codec[u64]))?
+    let memberships_removed = store.finish(mut d, take removed_decl)?
+    let live_decl = store.declare_table(mut d, "live_admissions", (std.codec.key_of() :
+        std.codec.Key[(iface.Uid, iface.RepoId)]), (std.codec.of() : std.codec.Codec[
+        iface.LiveAdmissionRow]))?
+    let live_admissions = store.finish(mut d, take live_decl)?
+    let live_by_repo_decl = store.declare_table(mut d, "live_admissions.by_repo", (
+        std.codec.key_of() : std.codec.Key[(iface.RepoId, iface.Uid)]), (std.codec.of() :
+        std.codec.Codec[u8]))?
+    let live_by_repo = store.finish(mut d, take live_by_repo_decl)?
+    let deliveries_decl = store.declare_table(mut d, "deliveries", std.codec.key_string(), (
+        std.codec.of() : std.codec.Codec[DeliveryRow]))?
+    let deliveries = store.finish(mut d, take deliveries_decl)?
+    let by_state_decl = store.declare_table(mut d, "deliveries.by_state", (std.codec.key_of() :
+        std.codec.Key[(u8, u64, String)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let deliveries_by_state = store.finish(mut d, take by_state_decl)?
+    let ops_decl = store.declare_table(mut d, "ops", (std.codec.key_of() : std.codec.Key[
+        iface.DirOp]), (std.codec.of() : std.codec.Codec[iface.OpRow]))?
+    let ops = store.finish(mut d, take ops_decl)?
+    let ops_by_state_decl = store.declare_table(mut d, "ops.by_state", (std.codec.key_of() :
+        std.codec.Key[iface.DirOp]), (std.codec.of() : std.codec.Codec[u64]))?
+    let ops_by_state = store.finish(mut d, take ops_by_state_decl)?
+    let mail_decl = store.declare_table(mut d, "mail_outbox", std.codec.key_string(), (
+        std.codec.of() : std.codec.Codec[iface.MailRow]))?
+    let mail_outbox = store.finish(mut d, take mail_decl)?
+    let by_next_decl = store.declare_table(mut d, "mail_outbox.by_next", (std.codec.key_of() :
+        std.codec.Key[(u64, String)]), (std.codec.of() : std.codec.Codec[u8]))?
+    let mail_by_next = store.finish(mut d, take by_next_decl)?
+    let capacity = store.declare_cell(mut d, "repos.capacity", (std.codec.of() : std.codec.Codec[
+        CapacityNote]))?
+    Ok(RepoTables(repos: take repos, repos_by_address: take repos_by_address,
+        repos_by_work: take repos_by_work, installations: take installations,
+        installations_by_account: take installations_by_account, memberships: take memberships,
+        memberships_by_user: take memberships_by_user,
+        memberships_by_email: take memberships_by_email,
+        memberships_removed: take memberships_removed, live_admissions: take live_admissions,
+        live_by_repo: take live_by_repo, deliveries: take deliveries,
+        deliveries_by_state: take deliveries_by_state, ops: take ops,
+        ops_by_state: take ops_by_state, mail_outbox: take mail_outbox,
+        mail_by_next: take mail_by_next, email_rate: clone(email_rate), capacity: take capacity))
+}
+
+// ---- Faults, turns, tickets ----------------------------------------------------------------
+/// Why a transition did not commit: the Store failed, or the kernel refused the input.
+pub type Fault = Store(store.Error) | Refused(iface.Refusal)
+
+/// One claimed queue item the executor must run (§2.7): a GitHub op, a sync, the branch list
+/// or a config parse. It completes or releases the lease itself, then calls `job_done`.
+pub type Job: codec + send {
+    repo_id: iface.RepoId,
+    work: iface.Work
+}
+
+/// What an `answer` leaves besides its rows. `refusal` is for the caller that waits on the
+/// answered effect: the `repos.open` behind an `EnsureRepo`.
+pub type Turn: send {
+    effects: List[iface.DirectoryEffect],
+    refusal: Option[iface.Refusal],
+    job: Option[Job]
+}
+
+/// What a ticket of this lane names. `OpStep(op, 0)` is the op's own Repo call, and
+/// `OpStep(op, 1 + i)` the `collab_remove` that undoes item `i` of an invite.
+type Tag: codec = Ensure(iface.RepoId) | Told(iface.RepoId, u64) | Deliver(String) | Claim(
+    iface.RepoId, u64) | OpStep(iface.DirOp, u32) | MailOut(String) | Fire
+
+/// The first byte of every ticket of this lane.
+const TICKET_K2: u8 = 0x32
+
+fn ticket(tag: Tag) -> iface.Ticket {
+    let mut raw: Bytes = list.new()
+    list.push(mut raw, TICKET_K2)
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[Tag]), tag, mut raw))
+    iface.Ticket(raw: take raw)
+}
+
+/// Whether `answer` of this lane takes the ticket.
+pub fn owns(t: iface.Ticket) -> bool {
+    list.len(t.raw) > 0 && t.raw[0] == TICKET_K2
+}
+
+fn tag_of(t: iface.Ticket) -> Option[Tag] {
+    if !owns(t) {
+        return None
+    }
+    match std.codec.decode_at((std.codec.of() : std.codec.Codec[Tag]), t.raw, 1) {
+        Ok(take tag) => Some(take tag),
+        Error(_) => None,
+    }
+}
+
+fn quiet(take effects: List[iface.DirectoryEffect]) -> Turn {
+    Turn(effects: take effects, refusal: None, job: None)
+}
+
+fn day_start(ms: u64) -> u64 {
+    ms / DAY_MS * DAY_MS
+}
+
+fn address(owner: String, name: String) -> (String, String) {
+    (std.string.to_lower(owner), std.string.to_lower(name))
+}
+
+fn full_name(owner: String, name: String) -> String {
+    "\(owner)/\(name)"
+}
+
+// ---- Repository rows -----------------------------------------------------------------------
+fn repo_row(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[RepoRow, Fault] {
+    match store.fetch(tx, t.repos, id) ?=> Store {
+        Some(take row) => Ok(take row),
+        None => Error(Refused(NotFound("Not found"))),
+    }
+}
+
+fn work_due(w: RepoWork) -> Option[u64] {
+    match w {
+        Idle => None,
+        MaybeWork => Some(0),
+        PollAt(ms) => Some(ms),
+    }
+}
+
+/// Writes the row and moves its `by_work` entry from `was` to the row's `work`.
+fn save_repo(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, was: RepoWork, row: RepoRow) -> Result[
+    (), Fault] {
+    if let Some(old) = work_due(was) {
+        let _ = store.delete(mut tx, t.repos_by_work, (old, id)) ?=> Store
+    }
+    if let Some(due) = work_due(row.work) {
+        store.put(mut tx, t.repos_by_work, (due, id), 0) ?=> Store
+    }
+    Ok(store.put(mut tx, t.repos, id, row) ?=> Store)
+}
+
+fn facts_of(row: RepoRow) -> iface.RepoFacts {
+    iface.RepoFacts(owner_id: row.owner_id, owner: clone(row.owner), name: clone(row.name),
+        default_branch: clone(row.default_branch), version: row.facts_seq)
+}
+
+fn identify(id: iface.RepoId, row: RepoRow) -> iface.DirectoryEffect {
+    CallRepo(ticket(Told(id, row.facts_seq)), id, Identify(facts_of(row)))
+}
+
+/// Gives the repository new facts: a new address, a new `seq`, and work so that `tick` tells
+/// the Repo. Nothing changes when the facts are the row's.
+fn refact(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, owner_id: u64, owner: String,
+    name: String, default_branch: String) -> Result[(), Fault] {
+    let mut row = repo_row(tx, t, id)?
+    if row.owner_id == owner_id && row.owner == owner && row.name == name
+        && row.default_branch == default_branch {
+        return Ok(())
+    }
+    let old = address(row.owner, row.name)
+    if let Some(at) = store.fetch(tx, t.repos_by_address, clone(old)) ?=> Store {
+        if at == id {
+            let _ = store.delete(mut tx, t.repos_by_address, take old) ?=> Store
+        }
+    }
+    let was = row.work
+    row.owner_id = owner_id
+    row.owner = clone(owner)
+    row.name = clone(name)
+    row.default_branch = clone(default_branch)
+    row.seq += 1
+    row.facts_seq = row.seq
+    if let Live = row.state {
+        store.put(mut tx, t.repos_by_address, address(owner, name), id) ?=> Store
+        if let Some(_) = row.reach {
+            row.work = MaybeWork
+            row.quiet = false
+        }
+    }
+    save_repo(mut tx, t, id, was, row)
+}
+
+/// The repository at an address, if the Directory has opened it before (§2.6 step a).
+pub fn find(tx: store.Tx, t: RepoTables, owner: String, name: String) -> Result[Option[(
+    iface.RepoId, RepoRow)], store.Error] {
+    let Some(id) = store.fetch(tx, t.repos_by_address, address(owner, name))? else {
+        return Ok(None)
+    }
+    match store.fetch(tx, t.repos, id)? {
+        Some(take row) => Ok(Some((id, take row))),
+        None => Ok(None),
+    }
+}
+
+pub fn repo_get(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[Option[RepoRow],
+    store.Error] {
+    store.fetch(tx, t.repos, id)
+}
+
+pub fn capacity_note(tx: store.Tx, t: RepoTables) -> Result[Option[CapacityNote], store.Error] {
+    store.cell_fetch(tx, t.capacity)
+}
+
+// ---- Admission (§2.6) ----------------------------------------------------------------------
+/// The signed-in user, read from `users` by the caller in the same transaction.
+pub type Actor: codec + send {
+    uid: iface.Uid,
+    name: String,
+    image: String,
+    email: iface.Email,
+    email_verified: bool,
+    github_login: Option[String]
+}
+
+/// What GitHub said of the user's own token for the repository: `permissions.push`, or that
+/// the user has no token.
+pub type Push: codec + send = Granted | Denied | NoToken
+
+/// The repository as GitHub named it when the address was resolved.
+pub type RepoSeen: codec + send {
+    id: iface.RepoId,
+    owner_id: u64,
+    owner: String,
+    name: String,
+    default_branch: String,
+    installation_id: Option[u64]
+}
+
+/// The parts of `iface.Seed` that are the deployment's and never change.
+pub type SeedBase: codec + send {
+    issuer: String,
+    directory_store: Bytes,
+    genesis_key: Bytes,
+    origin: String
+}
+
+/// `repos.open(owner, name)`. `seen` is `None` when `find` answered and the caller did not ask
+/// GitHub again.
+pub type Open: codec + send {
+    actor: Actor,
+    owner: String,
+    name: String,
+    seen: Option[RepoSeen],
+    push: Push,
+    seed: SeedBase
+}
+
+/// `Provisioning`: the `EnsureRepo` effect is out; the caller answers it and opens again.
+pub type Opened: codec + send = Ready(iface.RepoId, iface.PlaceKey, iface.Source) | Provisioning(
+    iface.RepoId)
+
+fn denied(owner: String, name: String) -> Fault {
+    Refused(PermissionDenied("You do not have permission to access \"\(owner)/\(name)\""))
+}
+
+fn source_of(tx: store.Tx, t: RepoTables, id: iface.RepoId, actor: Actor, push: Push) -> Result[
+    Option[iface.Source], Fault] {
+    if let Granted = push {
+        return Ok(Some(User))
+    }
+    if actor.email_verified {
+        if let Some(_) = store.fetch(tx, t.memberships, (id, clone(actor.email))) ?=> Store {
+            return Ok(Some(Installation))
+        }
+    }
+    Ok(None)
+}
+
+fn seed_of(id: iface.RepoId, epoch: u32, base: SeedBase) -> iface.Seed {
+    iface.Seed(repo_id: id, epoch: epoch, issuer: clone(base.issuer),
+        directory_store: clone(base.directory_store), genesis_key: clone(base.genesis_key),
+        origin: clone(base.origin))
+}
+
+/// Admits the user to the repository and provisions its Place on the first open. A
+/// repository row is written only here, and only for an admitted user.
+pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result[(Opened, List[
+    iface.DirectoryEffect]), Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    let id = match input.seen {
+        Some(seen) => seen.id,
+        None => match store.fetch(tx, t.repos_by_address, address(input.owner, input.name)) ?=> Store {
+            Some(at) => at,
+            None => return Error(Refused(NotFound("Not found"))),
+        },
+    }
+    let known = store.fetch(tx, t.repos, id) ?=> Store
+    if let Some(row) = known {
+        match row.state {
+            Live => {},
+            _ => return Error(Refused(Purged)),
+        }
+    }
+    let Some(source) = source_of(tx, t, id, input.actor, input.push)? else {
+        return Error(denied(input.owner, input.name))
+    }
+    match known {
+        Some(_) => {
+            if let Some(seen) = input.seen {
+                refact(mut tx, t, id, seen.owner_id, seen.owner, seen.name, seen.default_branch)?
+                if let Some(inst) = seen.installation_id {
+                    let mut again = repo_row(tx, t, id)?
+                    let was = again.work
+                    again.installation_id = Some(inst)
+                    save_repo(mut tx, t, id, was, again)?
+                }
+            }
+        },
+        None => match input.seen {
+            None => return Error(Refused(NotFound("Not found"))),
+            Some(seen) => {
+                let fresh = RepoRow(owner_id: seen.owner_id, owner: clone(seen.owner),
+                    name: clone(seen.name), default_branch: clone(seen.default_branch),
+                    installation_id: seen.installation_id, epoch: 0, reach: None, state: Live,
+                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, quiet: false, claims: 0, claim_open: false)
+                store.put(mut tx, t.repos_by_address, address(seen.owner, seen.name), id) ?=> Store
+                save_repo(mut tx, t, id, Idle, fresh)?
+            },
+        },
+    }
+    let row = repo_row(tx, t, id)?
+    match row.reach {
+        Some(reach) => Ok((Ready(id, clone(reach.place), source), take effects)),
+        None => {
+            list.push(mut effects, EnsureRepo(ticket(Ensure(id)), seed_of(id, row.epoch,
+                input.seed)))
+            Ok((Provisioning(id), take effects))
+        },
+    }
+}
+
+/// `GET /api/token?aud=<PlaceKey>`. `until_ms` is the session's expiry.
+pub type Mint: codec + send {
+    actor: Actor,
+    repo_id: iface.RepoId,
+    push: Push,
+    until_ms: u64
+}
+
+pub type Minted: codec + send {
+    admission: iface.Admission,
+    reach: iface.Reach
+}
+
+/// Repeats the admission decision, raises `repos.seq`, records the live admission and marks
+/// the Repo as having work, in one transaction. The effect is the `admit` the Repo must see
+/// before the token is used.
+pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result[(Minted, List[
+    iface.DirectoryEffect]), Fault] {
+    let mut row = repo_row(tx, t, input.repo_id)?
+    match row.state {
+        Live => {},
+        _ => return Error(Refused(Purged)),
+    }
+    let placed: Option[iface.Reach] = clone(row.reach)
+    let Some(reach) = placed else {
+        return Error(Refused(Unavailable("This repository is not open yet")))
+    }
+    let id = input.repo_id
+    let Some(source) = source_of(tx, t, id, input.actor, input.push)? else {
+        return Error(denied(row.owner, row.name))
+    }
+    let was = row.work
+    row.seq += 1
+    row.work = MaybeWork
+    row.quiet = false
+    let version = row.seq
+    let good_until = if now_ms + iface.ADMISSION_MS < input.until_ms {
+        now_ms + iface.ADMISSION_MS
+    } else {
+        input.until_ms
+    }
+    save_repo(mut tx, t, id, was, row)?
+    let uid: iface.Uid = clone(input.actor.uid)
+    store.put(mut tx, t.live_admissions, (clone(uid), id), iface.LiveAdmissionRow(
+        good_until_ms: good_until, version: version)) ?=> Store
+    store.put(mut tx, t.live_by_repo, (id, clone(uid)), 0) ?=> Store
+    let admission = iface.Admission(uid: take uid, name: clone(input.actor.name),
+        image: clone(input.actor.image), email: clone(input.actor.email),
+        email_verified: input.actor.email_verified,
+        github_login: clone(input.actor.github_login), source: source, version: version,
+        good_until_ms: good_until)
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    list.push(mut effects, CallRepo(ticket(Fire), id, Admit(clone(admission))))
+    Ok((Minted(admission: take admission, reach: take reach), take effects))
+}
+
+/// Sign-out, admin revoke or session expiry: ends the user's admission in every repository
+/// that holds one (§2.6 Revocation).
+pub fn revoke(mut tx: store.Tx, t: RepoTables, _now_ms: u64, uid: iface.Uid) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    let mut held: List[iface.RepoId] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.live_admissions, clone(uid), (
+            std.codec.key_of() : std.codec.Key[iface.Uid])) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut held, k.1)
+        }
+    }
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    for id in held {
+        let _ = store.delete(mut tx, t.live_admissions, (clone(uid), id)) ?=> Store
+        let _ = store.delete(mut tx, t.live_by_repo, (id, clone(uid))) ?=> Store
+        let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+            continue
+        }
+        let mut row: RepoRow = take found
+        let was = row.work
+        row.seq += 1
+        let version = row.seq
+        save_repo(mut tx, t, id, was, row)?
+        list.push(mut effects, CallRepo(ticket(Fire), id, Revoke(clone(uid), version)))
+    }
+    Ok(take effects)
+}
+
+// ---- Membership index (D4) -----------------------------------------------------------------
+fn drop_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, email: iface.Email) -> Result[
+    (), Fault] {
+    let Some(row) = store.fetch(tx, t.memberships, (id, clone(email))) ?=> Store else {
+        return Ok(())
+    }
+    if let Some(uid) = row.uid {
+        let _ = store.delete(mut tx, t.memberships_by_user, (clone(uid), id, clone(email))) ?=> Store
+    }
+    let _ = store.delete(mut tx, t.memberships_by_email, (clone(email), id)) ?=> Store
+    let _ = store.delete(mut tx, t.memberships, (id, clone(email))) ?=> Store
+    Ok(())
+}
+
+/// Applies a Repo's `Membership` notice. A notice changes a row only when it is newer than
+/// the row and newer than the last removal of that member.
+fn note_membership(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, note: iface.MembershipNote) -> Result[
+    (), Fault] {
+    let key: (iface.RepoId, iface.Email) = (id, clone(note.email))
+    if let Some(row) = store.fetch(tx, t.memberships, clone(key)) ?=> Store {
+        if note.version <= row.version {
+            return Ok(())
+        }
+    }
+    if let Some(gone) = store.fetch(tx, t.memberships_removed, clone(key)) ?=> Store {
+        if note.version <= gone {
+            return Ok(())
+        }
+    }
+    drop_membership(mut tx, t, id, note.email)?
+    if !note.present {
+        return Ok(store.put(mut tx, t.memberships_removed, take key, note.version) ?=> Store)
+    }
+    if let Some(uid) = note.uid {
+        store.put(mut tx, t.memberships_by_user, (clone(uid), id, clone(note.email)), 0) ?=> Store
+    }
+    store.put(mut tx, t.memberships_by_email, (clone(note.email), id), 0) ?=> Store
+    Ok(store.put(mut tx, t.memberships, take key, iface.MembershipRow(uid: clone(note.uid),
+        version: note.version)) ?=> Store)
+}
+
+fn members_of(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[List[iface.Email], Fault] {
+    let mut out: List[iface.Email] = list.new()
+    let mut rows = store.range_prefix(tx, t.memberships, id, (std.codec.key_of() : std.codec.Key[
+        iface.RepoId])) ?=> Store
+    while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+        list.push(mut out, clone(k.1))
+    }
+    Ok(take out)
+}
+
+fn live_of(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[List[iface.Uid], Fault] {
+    let mut out: List[iface.Uid] = list.new()
+    let mut rows = store.range_prefix(tx, t.live_by_repo, id, (std.codec.key_of() : std.codec.Key[
+        iface.RepoId])) ?=> Store
+    while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+        list.push(mut out, clone(k.1))
+    }
+    Ok(take out)
+}
+
+fn drop_live(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, uid: iface.Uid) -> Result[(),
+    Fault] {
+    let _ = store.delete(mut tx, t.live_admissions, (clone(uid), id)) ?=> Store
+    let _ = store.delete(mut tx, t.live_by_repo, (id, clone(uid))) ?=> Store
+    Ok(())
+}
+
+/// Marks a live Repo as possibly having queue items: the Directory just made it queue some.
+fn poke(mut tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: RepoRow = take found
+    let placed = match row.reach {
+        Some(_) => true,
+        None => false,
+    }
+    let alive = match row.state {
+        Live => true,
+        _ => false,
+    }
+    if !placed || !alive {
+        return Ok(())
+    }
+    let was = row.work
+    row.work = MaybeWork
+    row.quiet = false
+    save_repo(mut tx, t, id, was, row)
+}
+
+/// Whether a user's admission to the repository is still good at `now_ms`.
+fn has_live(tx: store.Tx, t: RepoTables, id: iface.RepoId, now_ms: u64) -> Result[bool, Fault] {
+    for uid in live_of(tx, t, id)? {
+        if let Some(row) = store.fetch(tx, t.live_admissions, (clone(uid), id)) ?=> Store {
+            if row.good_until_ms > now_ms {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+// ---- Installations (§3.8) ------------------------------------------------------------------
+pub fn installation_get(tx: store.Tx, t: RepoTables, id: u64) -> Result[Option[InstallationRow],
+    store.Error] {
+    store.fetch(tx, t.installations, id)
+}
+
+/// The stored installation token while it is good for another minute (§3.8).
+pub fn installation_token(tx: store.Tx, t: RepoTables, now_ms: u64, id: u64) -> Result[Option[
+    Bytes], store.Error] {
+    let Some(row) = store.fetch(tx, t.installations, id)? else {
+        return Ok(None)
+    }
+    if row.suspended {
+        return Ok(None)
+    }
+    if let Some(wrapped) = row.token_wrapped {
+        if let Some(expires) = row.token_expires_ms {
+            if expires > now_ms + 60000 {
+                return Ok(Some(clone(wrapped)))
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub type TokenPut: codec + send {
+    installation_id: u64,
+    grant: iface.TokenGrant
+}
+
+/// Stores the wrapped token of an `Installation` token effect.
+pub fn installation_token_put(mut tx: store.Tx, t: RepoTables, _now_ms: u64, input: TokenPut) -> Result[
+    (), Fault] {
+    let Some(take found) = store.fetch(tx, t.installations, input.installation_id) ?=> Store else {
+        return Error(Refused(NotFound("Not found")))
+    }
+    let mut row: InstallationRow = take found
+    row.token_wrapped = Some(clone(input.grant.wrapped))
+    row.token_expires_ms = input.grant.expires_ms
+    Ok(store.put(mut tx, t.installations, input.installation_id, row) ?=> Store)
+}
+
+fn put_installation(mut tx: store.Tx, t: RepoTables, id: u64, account: iface.Account,
+    selection: Option[iface.Selection], suspended: Option[bool]) -> Result[(), Fault] {
+    let mut row = match store.fetch(tx, t.installations, id) ?=> Store {
+        Some(take old) => take old,
+        None => InstallationRow(account_id: account.id, account_login: clone(account.login),
+            account_kind: account.kind, selection: All, suspended: false, token_wrapped: None,
+            token_expires_ms: None),
+    }
+    let _ = store.delete(mut tx, t.installations_by_account, (row.account_id, id)) ?=> Store
+    row.account_id = account.id
+    row.account_login = clone(account.login)
+    row.account_kind = account.kind
+    if let Some(s) = selection {
+        row.selection = s
+    }
+    if let Some(flag) = suspended {
+        row.suspended = flag
+    }
+    store.put(mut tx, t.installations_by_account, (row.account_id, id), 0) ?=> Store
+    Ok(store.put(mut tx, t.installations, id, row) ?=> Store)
+}
+
+fn set_installation(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, to: Option[u64],
+    only_if: Option[u64]) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: RepoRow = take found
+    if let Some(want) = only_if {
+        if row.installation_id != Some(want) {
+            return Ok(())
+        }
+    }
+    let was = row.work
+    row.installation_id = to
+    save_repo(mut tx, t, id, was, row)
+}
+
+// ---- Rate windows (§3.7) -------------------------------------------------------------------
+/// The first component of an `email_rate` key: the kind in its value encoding.
+pub fn rate_key(kind: iface.RateKind) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.RateKind]), kind,
+        mut raw))
+    take raw
+}
+
+fn rate_get(tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64) -> Result[u32, Fault] {
+    match store.fetch(tx, t.email_rate, (rate_key(kind), day)) ?=> Store {
+        Some(n) => Ok(n),
+        None => Ok(0),
+    }
+}
+
+fn rate_add(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[
+    (), Fault] {
+    let have = rate_get(tx, t, kind, day)?
+    Ok(store.put(mut tx, t.email_rate, (rate_key(kind), day), have + n) ?=> Store)
+}
+
+fn rate_sub(mut tx: store.Tx, t: RepoTables, kind: iface.RateKind, day: u64, n: u32) -> Result[
+    (), Fault] {
+    let have = rate_get(tx, t, kind, day)?
+    if have <= n {
+        let _ = store.delete(mut tx, t.email_rate, (rate_key(kind), day)) ?=> Store
+        return Ok(())
+    }
+    Ok(store.put(mut tx, t.email_rate, (rate_key(kind), day), have - n) ?=> Store)
+}
+
+/// Returns `n` invitations of an op to the two budgets of the day the op reserved them in.
+fn release(mut tx: store.Tx, t: RepoTables, of: iface.OpRow, id: iface.RepoId, n: u32) -> Result[
+    (), Fault] {
+    if n == 0 {
+        return Ok(())
+    }
+    let day = day_start(of.created_ms)
+    if let Some(starter) = of.starter {
+        rate_sub(mut tx, t, InviteUser(clone(starter)), day, n)?
+    }
+    rate_sub(mut tx, t, InviteRepo(id), day, n)
+}
+
+// ---- Mail outbox ---------------------------------------------------------------------------
+fn mail_arm(mut tx: store.Tx, t: RepoTables, id: String, was_ms: u64, row: iface.MailRow) -> Result[
+    (), Fault] {
+    if was_ms != PARKED {
+        let _ = store.delete(mut tx, t.mail_by_next, (was_ms, clone(id))) ?=> Store
+    }
+    if row.next_ms != PARKED {
+        store.put(mut tx, t.mail_by_next, (row.next_ms, clone(id)), 0) ?=> Store
+    }
+    Ok(store.put(mut tx, t.mail_outbox, clone(id), row) ?=> Store)
+}
+
+fn mail_drop(mut tx: store.Tx, t: RepoTables, id: String) -> Result[(), Fault] {
+    if let Some(row) = store.fetch(tx, t.mail_outbox, clone(id)) ?=> Store {
+        if row.next_ms != PARKED {
+            let _ = store.delete(mut tx, t.mail_by_next, (row.next_ms, clone(id))) ?=> Store
+        }
+        let _ = store.delete(mut tx, t.mail_outbox, clone(id)) ?=> Store
+    }
+    Ok(())
+}
+
+pub type MailPut: codec + send {
+    id: String,
+    mail: iface.Mail
+}
+
+/// Queues a mail that belongs to no operation: the sign-in code (§3.5). `id` is a ULID.
+pub fn mail_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: MailPut) -> Result[(),
+    Fault] {
+    mail_arm(mut tx, t, input.id, PARKED, iface.MailRow(mail: clone(input.mail), attempts: 0,
+        next_ms: now_ms, op: None))
+}
+
+fn mail_id(of: iface.DirOp, item: u64) -> String {
+    "\(of.ulid).\(item)"
+}
+
+// ---- Operations (§3.7, D12) ----------------------------------------------------------------
+/// What GitHub said of the App installation that covers the repository.
+pub type AppSeen: codec + send = NoCredentials | Installed(u64, String)
+
+/// The evidence for the five conditions of managing collaborators (§3.7 "Who manages").
+pub type Manage: codec + send {
+    actor: Actor,
+    push: Push,
+    app: AppSeen
+}
+
+/// The five conditions, in upstream's order and words. Answers the installation id.
+fn manager(row: RepoRow, m: Manage) -> Result[u64, Fault] {
+    if let None = m.actor.github_login {
+        return Error(Refused(PermissionDenied("Only GitHub users can manage collaborators")))
+    }
+    match m.push {
+        NoToken => return Error(Refused(PermissionDenied(
+            "A GitHub user token is required to manage collaborators"))),
+        Denied => return Error(Refused(Invalid(
+            "You do not have write access to \"\(row.owner)/\(row.name)\""))),
+        Granted => {},
+    }
+    match m.app {
+        NoCredentials => Error(Refused(Unavailable(
+            "GitHub App credentials are required to manage collaborators"))),
+        Installed(id, login) => {
+            if std.string.to_lower(login) != std.string.to_lower(row.owner) {
+                return Error(Refused(Invalid("Repository installation owner does not match")))
+            }
+            Ok(id)
+        },
+    }
+}
+
+fn is_space(b: u8) -> bool {
+    b == 0x20 || (b >= 0x09 && b <= 0x0d)
+}
+
+/// An invitee's address, trimmed and lowercased, when it has the shape upstream accepts:
+/// one `@`, no white space, and a dot inside the part after the `@`.
+pub fn invite_email(text: String) -> Option[iface.Email] {
+    let lower = std.string.to_lower(std.string.trim(text))
+    let b = string.as_bytes(lower)
+    let n = list.len(b)
+    let mut at: Option[u64] = None
+    let mut i: u64 = 0
+    while i < n {
+        if is_space(b[i]) {
+            return None
+        }
+        if b[i] == 0x40 {
+            if let Some(_) = at {
+                return None
+            }
+            at = Some(i)
+        }
+        i += 1
+    }
+    let Some(split) = at else {
+        return None
+    }
+    if split == 0 {
+        return None
+    }
+    let mut dot = false
+    let mut j = split + 2
+    while j + 1 < n {
+        if b[j] == 0x2e {
+            dot = true
+        }
+        j += 1
+    }
+    if !dot {
+        return None
+    }
+    Some(iface.Email(lower: clone(lower)))
+}
+
+/// A verified user who already has one of the invited addresses, read from `users`.
+pub type Person: codec + send {
+    email: iface.Email,
+    uid: iface.Uid,
+    language: Option[String]
+}
+
+/// `collab.invite(repo_id, emails)`. `op` is a new ULID. `people` holds the verified users
+/// among the addresses. `mail` says whether the deployment has a mail provider.
+pub type Invite: codec + send {
+    op: iface.DirOp,
+    manage: Manage,
+    repo_id: iface.RepoId,
+    emails: List[String],
+    people: List[Person],
+    mail: bool,
+    locale: String
+}
+
+fn person_of(people: List[Person], email: iface.Email) -> Option[Person] {
+    for p in people {
+        if p.email == email {
+            return Some(clone(p))
+        }
+    }
+    None
+}
+
+fn until_midnight_s(now_ms: u64) -> u32 {
+    int.truncate((day_start(now_ms) + DAY_MS - now_ms + 999) / 1000)
+}
+
+fn op_arm(mut tx: store.Tx, t: RepoTables, of: iface.DirOp, due_ms: u64) -> Result[(), Fault] {
+    Ok(store.put(mut tx, t.ops_by_state, clone(of), due_ms) ?=> Store)
+}
+
+/// Starts an `Invite` op: checks the manager and the batch, reserves both daily budgets and
+/// orders the Repo's `collab_put`. Mail follows the Repo's answer.
+pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    if let Some(_) = store.fetch(tx, t.ops, clone(input.op)) ?=> Store {
+        return Ok(list.new())
+    }
+    let id = input.repo_id
+    let mut row = repo_row(tx, t, id)?
+    match row.state {
+        Live => {},
+        _ => return Error(Refused(Purged)),
+    }
+    let inst = manager(row, input.manage)?
+    let mut emails: List[iface.Email] = list.new()
+    for text in input.emails {
+        let Some(email) = invite_email(text) else {
+            return Error(Refused(Invalid("Invalid email address: \(text)")))
+        }
+        if !list.contains(emails, email) {
+            list.push(mut emails, take email)
+        }
+    }
+    if list.len(emails) == 0 {
+        return Error(Refused(Invalid("At least one email address is required")))
+    }
+    if list.len(emails) > INVITE_BATCH {
+        return Error(Refused(Invalid("The invitation batch limit is \(INVITE_BATCH).")))
+    }
+    for email in emails {
+        if let Some(_) = store.fetch(tx, t.memberships, (id, clone(email))) ?=> Store {
+            return Error(Refused(Conflict("\(email.lower) is already a collaborator")))
+        }
+        if !input.mail {
+            if let None = person_of(input.people, email) {
+                return Error(Refused(Unavailable(
+                    "An email provider is required to invite new users")))
+            }
+        }
+    }
+    let n: u32 = int.truncate(list.len(emails))
+    let day = day_start(now_ms)
+    let sender: iface.RateKind = InviteUser(clone(input.manage.actor.uid))
+    let over_sender = rate_get(tx, t, sender, day)? + n > INVITE_SENDER_DAILY
+    let over_repo = rate_get(tx, t, InviteRepo(id), day)? + n > INVITE_REPO_DAILY
+    if over_sender || over_repo {
+        let wait = until_midnight_s(now_ms)
+        if over_sender && over_repo {
+            return Error(Refused(RateLimited(wait,
+                "These invitations would exceed both daily limits (\(INVITE_SENDER_DAILY) per sender and \(INVITE_REPO_DAILY) per repository). They reset at 00:00 UTC.")))
+        }
+        if over_sender {
+            return Error(Refused(RateLimited(wait,
+                "These invitations would exceed your daily limit of \(INVITE_SENDER_DAILY). It resets at 00:00 UTC.")))
+        }
+        return Error(Refused(RateLimited(wait,
+            "These invitations would exceed this repository’s daily limit of \(INVITE_REPO_DAILY). It resets at 00:00 UTC.")))
+    }
+    rate_add(mut tx, t, sender, day, n)?
+    rate_add(mut tx, t, InviteRepo(id), day, n)?
+    let repo_name = full_name(row.owner, row.name)
+    let inviter: String = if string.byte_len(input.manage.actor.name) > 0 {
+        clone(input.manage.actor.name)
+    } else {
+        clone(input.manage.actor.email.lower)
+    }
+    let inviter_url = match input.manage.actor.github_login {
+        Some(login) => "https://github.com/\(login)",
+        None => string.new(),
+    }
+    let mut items: List[iface.InviteItem] = list.new()
+    let mut i: u64 = 0
+    for email in emails {
+        let person = person_of(input.people, email)
+        // The mail waits, in no index, until the Repo says the member was added.
+        let planned: Option[iface.Mail] = match person {
+            Some(p) => if input.mail {
+                Some(iface.Mail(to: clone(email), template: Added(clone(repo_name), clone(
+                    inviter), clone(inviter_url)), locale: match p.language {
+                    Some(l) => clone(l),
+                    None => clone(input.locale),
+                }))
+            } else {
+                None
+            },
+            None => Some(iface.Mail(to: clone(email), template: Invite(clone(repo_name), clone(
+                inviter), clone(inviter_url)), locale: clone(input.locale))),
+        }
+        if let Some(mail) = planned {
+            mail_arm(mut tx, t, mail_id(input.op, i), PARKED, iface.MailRow(mail: clone(mail),
+                attempts: 0, next_ms: PARKED, op: Some(clone(input.op))))?
+        }
+        list.push(mut items, iface.InviteItem(email: clone(email), uid: match person {
+            Some(p) => Some(clone(p.uid)),
+            None => None,
+        }, progress: Reserved))
+        i += 1
+    }
+    let was = row.work
+    row.installation_id = Some(inst)
+    save_repo(mut tx, t, id, was, row)?
+    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)), body: Invite(id,
+        take items), phase: Running(0), created_ms: now_ms, updated_ms: now_ms)
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    op_effects(mut tx, t, now_ms, input.op, op_row, mut effects)?
+    store.put(mut tx, t.ops, clone(input.op), op_row) ?=> Store
+    Ok(take effects)
+}
+
+/// `collab.remove(repo_id, email)`. `op` is a new ULID.
+pub type Remove: codec + send {
+    op: iface.DirOp,
+    manage: Manage,
+    repo_id: iface.RepoId,
+    email: iface.Email
+}
+
+pub fn remove(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Remove) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    if let Some(_) = store.fetch(tx, t.ops, clone(input.op)) ?=> Store {
+        return Ok(list.new())
+    }
+    let row = repo_row(tx, t, input.repo_id)?
+    match row.state {
+        Live => {},
+        _ => return Error(Refused(Purged)),
+    }
+    let _ = manager(row, input.manage)?
+    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)),
+        body: RemoveCollaborator(input.repo_id, clone(input.email)), phase: Running(0),
+        created_ms: now_ms, updated_ms: now_ms)
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    op_effects(mut tx, t, now_ms, input.op, op_row, mut effects)?
+    store.put(mut tx, t.ops, clone(input.op), op_row) ?=> Store
+    Ok(take effects)
+}
+
+pub fn op_get(tx: store.Tx, t: RepoTables, id: iface.DirOp) -> Result[Option[iface.OpRow],
+    store.Error] {
+    store.fetch(tx, t.ops, id)
+}
+
+/// The Repo call an invite still has to make for its items: the `collab_put` while any item
+/// is `Reserved`, then a `collab_remove` for each item whose invite mail failed and whose
+/// mail row still marks the removal as unanswered.
+fn invite_effects(tx: store.Tx, t: RepoTables, id: iface.DirOp, op_row: iface.OpRow,
+    repo_id: iface.RepoId, items: List[iface.InviteItem], mut effects: List[
+    iface.DirectoryEffect]) -> Result[bool, Fault] {
+    let Some(row) = store.fetch(tx, t.repos, repo_id) ?=> Store else {
+        return Ok(false)
+    }
+    let mut put: List[iface.CollabItem] = list.new()
+    let mut waiting = false
+    let mut i: u64 = 0
+    for item in items {
+        match item.progress {
+            Reserved => {
+                let by: iface.Uid = match op_row.starter {
+                    Some(who) => clone(who),
+                    None => fail("an invite has no starter"),
+                }
+                let inst = match row.installation_id {
+                    Some(n) => n,
+                    None => 0,
+                }
+                list.push(mut put, iface.CollabItem(email: clone(item.email),
+                    uid: clone(item.uid), name: None, invited_by: take by,
+                    installation_id: inst, owner_id: row.owner_id))
+            },
+            Failed(_) => {
+                if let Some(_) = store.fetch(tx, t.mail_outbox, mail_id(id, i)) ?=> Store {
+                    waiting = true
+                    list.push(mut effects, CallRepo(ticket(OpStep(clone(id), int.truncate(i
+                        + 1))), repo_id, CollabRemove(clone(id), clone(item.email))))
+                }
+            },
+            Put => {
+                if let Some(_) = store.fetch(tx, t.mail_outbox, mail_id(id, i)) ?=> Store {
+                    waiting = true
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    if list.len(put) > 0 {
+        waiting = true
+        list.push(mut effects, CallRepo(ticket(OpStep(clone(id), 0)), repo_id, CollabPut(clone(
+            id), take put)))
+    }
+    Ok(waiting)
+}
+
+/// Orders the outside work a running op still waits on and arms its next repeat. Answers
+/// whether anything is left: an op with nothing left has ended.
+fn op_effects(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, op_row: iface.OpRow,
+    mut effects: List[iface.DirectoryEffect]) -> Result[bool, Fault] {
+    let waiting = match op_row.body {
+        Invite(repo_id, items) => invite_effects(tx, t, id, op_row, repo_id, items, mut effects)?,
+        RemoveCollaborator(repo_id, email) => {
+            list.push(mut effects, CallRepo(ticket(OpStep(clone(id), 0)), repo_id, CollabRemove(
+                clone(id), clone(email))))
+            true
+        },
+        PurgeRepo(repo_id) => {
+            list.push(mut effects, CallRepo(ticket(OpStep(clone(id), 0)), repo_id, Purge(clone(
+                id))))
+            true
+        },
+        DeleteAccount(_, _, _) => false,
+    }
+    if waiting {
+        op_arm(mut tx, t, id, now_ms + RESEND_MS)?
+    }
+    Ok(waiting)
+}
+
+fn op_end(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
+    phase: iface.OpPhase) -> Result[(), Fault] {
+    let mut done: iface.OpRow = take op_row
+    done.phase = clone(phase)
+    done.updated_ms = now_ms
+    let _ = store.delete(mut tx, t.ops_by_state, clone(id)) ?=> Store
+    Ok(store.put(mut tx, t.ops, clone(id), done) ?=> Store)
+}
+
+/// The repository and items of an invite, copied out of its row.
+fn invite_parts(op_row: iface.OpRow) -> Option[(iface.RepoId, List[iface.InviteItem])] {
+    match op_row.body {
+        Invite(repo_id, items) => Some((repo_id, clone(items))),
+        _ => None,
+    }
+}
+
+/// Ends an invite once no item waits on the Repo or on mail: `Succeeded` when every address
+/// was added, else `Failed` with the first failure in the batch's order.
+fn invite_settle(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
+    mut effects: List[iface.DirectoryEffect]) -> Result[(), Fault] {
+    let Some((_, items)) = invite_parts(op_row) else {
+        return Ok(())
+    }
+    if op_effects(mut tx, t, now_ms, id, op_row, mut effects)? {
+        return Ok(store.put(mut tx, t.ops, clone(id), op_row) ?=> Store)
+    }
+    let mut phase: iface.OpPhase = Succeeded
+    for item in items {
+        match item.progress {
+            Duplicate => {
+                phase = Failed("\(item.email.lower) is already a collaborator")
+                break
+            },
+            Failed(reason) => {
+                phase = Failed(clone(reason))
+                break
+            },
+            _ => {},
+        }
+    }
+    op_end(mut tx, t, now_ms, id, take op_row, phase)
+}
+
+fn outcome_of(results: List[iface.CollabResult], email: iface.Email) -> Option[
+    iface.CollabOutcome] {
+    for r in results {
+        if r.email == email {
+            return Some(r.outcome)
+        }
+    }
+    None
+}
+
+/// The Repo answered an invite's `collab_put`: an added member's mail is released, and a
+/// duplicate returns its reservation.
+fn invite_put(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
+    results: List[iface.CollabResult], mut effects: List[iface.DirectoryEffect]) -> Result[(),
+    Fault] {
+    let Some((repo_id, old)) = invite_parts(op_row) else {
+        return Ok(())
+    }
+    let mut items: List[iface.InviteItem] = list.new()
+    let mut returned: u32 = 0
+    let mut i: u64 = 0
+    for item in old {
+        let mut next: iface.InviteItem = clone(item)
+        if let Reserved = item.progress {
+            match outcome_of(results, item.email) {
+                Some(Added) => {
+                    next.progress = Put
+                    let mid = mail_id(id, i)
+                    if let Some(take found) = store.fetch(tx, t.mail_outbox, clone(mid)) ?=> Store {
+                        let mut mail: iface.MailRow = take found
+                        let was = mail.next_ms
+                        mail.next_ms = now_ms
+                        mail_arm(mut tx, t, mid, was, mail)?
+                    }
+                },
+                Some(Duplicate) => {
+                    next.progress = Duplicate
+                    mail_drop(mut tx, t, mail_id(id, i))?
+                    returned += 1
+                },
+                None => {},
+            }
+        }
+        list.push(mut items, take next)
+        i += 1
+    }
+    release(mut tx, t, op_row, repo_id, returned)?
+    poke(mut tx, t, repo_id)?
+    let mut after: iface.OpRow = take op_row
+    after.body = Invite(repo_id, take items)
+    after.updated_ms = now_ms
+    invite_settle(mut tx, t, now_ms, id, take after, mut effects)
+}
+
+/// A Repo refused an op for good: every reservation not yet used is returned.
+fn op_refused(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
+    reason: String) -> Result[(), Fault] {
+    if let Invite(repo_id, items) = op_row.body {
+        let mut returned: u32 = 0
+        let mut i: u64 = 0
+        for item in items {
+            if let Reserved = item.progress {
+                returned += 1
+                mail_drop(mut tx, t, mail_id(id, i))?
+            }
+            i += 1
+        }
+        release(mut tx, t, op_row, repo_id, returned)?
+    }
+    op_end(mut tx, t, now_ms, id, take op_row, Failed(clone(reason)))
+}
+
+fn refusal_text(r: iface.Refusal) -> String {
+    match r {
+        PermissionDenied(m) => clone(m),
+        NotFound(m) => clone(m),
+        Invalid(m) => clone(m),
+        Conflict(m) => clone(m),
+        Busy(m) => clone(m),
+        RateLimited(_, m) => clone(m),
+        Unavailable(m) => clone(m),
+        Unauthenticated => "Unauthenticated",
+        Stale(_) => "Stale",
+        TooLarge(_) => "Too large",
+        Capacity => "This server is at capacity",
+        Retired => "Retired",
+        Purged => "Purged",
+    }
+}
+
+/// Whether a Repo's refusal can change on a retry.
+fn is_passing(r: iface.Refusal) -> bool {
+    match r {
+        Busy(_) => true,
+        Unavailable(_) => true,
+        RateLimited(_, _) => true,
+        Capacity => true,
+        _ => false,
+    }
+}
+
+/// Ends a purge: the repository leaves its address and every index that routes to it.
+fn purged(mut tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: RepoRow = take found
+    let at = address(row.owner, row.name)
+    if let Some(held) = store.fetch(tx, t.repos_by_address, clone(at)) ?=> Store {
+        if held == id {
+            let _ = store.delete(mut tx, t.repos_by_address, take at) ?=> Store
+        }
+    }
+    let was = row.work
+    row.state = Purged
+    row.work = Idle
+    row.reach = None
+    save_repo(mut tx, t, id, was, row)
+}
+
+/// Starts a `PurgeRepo` op for a repository GitHub deleted (§2.8): no one is admitted from
+/// this commit on, and the routing rows go now.
+fn purge(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, op_id: iface.DirOp,
+    mut effects: List[iface.DirectoryEffect]) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: RepoRow = take found
+    match row.state {
+        Live => {},
+        _ => return Ok(()),
+    }
+    for email in members_of(tx, t, id)? {
+        drop_membership(mut tx, t, id, email)?
+    }
+    for uid in live_of(tx, t, id)? {
+        drop_live(mut tx, t, id, uid)?
+    }
+    let has_place = match row.reach {
+        Some(_) => true,
+        None => false,
+    }
+    let was = row.work
+    row.state = Purging
+    row.work = Idle
+    save_repo(mut tx, t, id, was, row)?
+    let op_row = iface.OpRow(starter: None, body: PurgeRepo(id), phase: Running(0),
+        created_ms: now_ms, updated_ms: now_ms)
+    if !has_place {
+        purged(mut tx, t, id)?
+        return op_end(mut tx, t, now_ms, op_id, take op_row, Succeeded)
+    }
+    op_effects(mut tx, t, now_ms, op_id, op_row, mut effects)?
+    Ok(store.put(mut tx, t.ops, clone(op_id), op_row) ?=> Store)
+}
+
+/// An op's body, reduced to what its answer needs.
+type OpKind = Inviting | Removing(iface.RepoId, iface.Email) | Purging(iface.RepoId) | Foreign
+
+fn op_kind(op_row: iface.OpRow) -> OpKind {
+    match op_row.body {
+        Invite(_, _) => Inviting,
+        RemoveCollaborator(repo_id, email) => Removing(repo_id, clone(email)),
+        PurgeRepo(repo_id) => Purging(repo_id),
+        DeleteAccount(_, _, _) => Foreign,
+    }
+}
+
+/// The answer to an op's Repo call.
+fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step: u32,
+    reply: Result[iface.RepoReply, iface.RepoFault], mut effects: List[iface.DirectoryEffect]) -> Result[
+    (), Fault] {
+    let Some(take found) = store.fetch(tx, t.ops, clone(id)) ?=> Store else {
+        return Ok(())
+    }
+    let op_row: iface.OpRow = take found
+    match op_row.phase {
+        Running(_) => {},
+        _ => return Ok(()),
+    }
+    let refused: Option[iface.Refusal] = match reply {
+        Ok(_) => None,
+        // No reply was read: the op's entry in `ops.by_state` orders the call again.
+        Error(Unreachable(_)) => return Ok(()),
+        Error(Refused(r)) => if is_passing(r) {
+            return Ok(())
+        } else {
+            Some(clone(r))
+        },
+    }
+    match op_kind(op_row) {
+        Inviting => {
+            if step > 0 {
+                // The member whose invite mail failed is gone, or was never there.
+                mail_drop(mut tx, t, mail_id(id, int.widen(step - 1)))?
+                if let Some((repo_id, _)) = invite_parts(op_row) {
+                    poke(mut tx, t, repo_id)?
+                }
+                return invite_settle(mut tx, t, now_ms, id, take op_row, mut effects)
+            }
+            if let Some(r) = refused {
+                return op_refused(mut tx, t, now_ms, id, take op_row, refusal_text(r))
+            }
+            match reply {
+                Ok(Collab(results)) => invite_put(mut tx, t, now_ms, id, take op_row, results,
+                    mut effects),
+                _ => op_refused(mut tx, t, now_ms, id, take op_row,
+                    "The repository gave no answer for the invitation"),
+            }
+        },
+        Removing(repo_id, email) => {
+            if let Some(r) = refused {
+                return op_end(mut tx, t, now_ms, id, take op_row, Failed(refusal_text(r)))
+            }
+            if let Some(member) = store.fetch(tx, t.memberships, (repo_id, clone(email))) ?=> Store {
+                if let Some(uid) = member.uid {
+                    drop_live(mut tx, t, repo_id, uid)?
+                }
+            }
+            drop_membership(mut tx, t, repo_id, email)?
+            poke(mut tx, t, repo_id)?
+            op_end(mut tx, t, now_ms, id, take op_row, Succeeded)
+        },
+        Purging(repo_id) => {
+            // A Repo that answers `Purged` or `Retired` holds nothing any more.
+            purged(mut tx, t, repo_id)?
+            op_end(mut tx, t, now_ms, id, take op_row, Succeeded)
+        },
+        Foreign => Ok(()),
+    }
+}
+
+/// The provider's word on a mail. An invite mail that fails for good undoes its membership
+/// and returns its reservation; a failed "added" mail changes nothing (§3.7 Mail).
+fn mail_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: String, outcome: iface.MailOutcome,
+    mut effects: List[iface.DirectoryEffect]) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.mail_outbox, clone(id)) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: iface.MailRow = take found
+    if row.next_ms == PARKED {
+        return Ok(())
+    }
+    let failure: Option[String] = match outcome {
+        Sent => None,
+        Permanent(reason) => Some(clone(reason)),
+        Retry(reason) => {
+            if row.attempts + 1 < MAIL_ATTEMPTS {
+                let was = row.next_ms
+                let mut gap = MAIL_RETRY_MS
+                let mut k: u32 = 0
+                while k < row.attempts && gap < MAIL_RETRY_MAX_MS {
+                    gap = gap * 2
+                    k += 1
+                }
+                if gap > MAIL_RETRY_MAX_MS {
+                    gap = MAIL_RETRY_MAX_MS
+                }
+                row.attempts += 1
+                row.next_ms = now_ms + gap
+                return mail_arm(mut tx, t, id, was, row)
+            }
+            Some(clone(reason))
+        },
+    }
+    let owner: Option[iface.DirOp] = clone(row.op)
+    let Some(op_id) = owner else {
+        return mail_drop(mut tx, t, id)
+    }
+    let Some(take op_found) = store.fetch(tx, t.ops, clone(op_id)) ?=> Store else {
+        return mail_drop(mut tx, t, id)
+    }
+    let op_row: iface.OpRow = take op_found
+    let Some((repo_id, old)) = invite_parts(op_row) else {
+        return mail_drop(mut tx, t, id)
+    }
+    let failed = match failure {
+        Some(_) => true,
+        None => false,
+    }
+    let reason: String = match failure {
+        Some(why) => clone(why),
+        None => string.new(),
+    }
+    let invite_mail = match row.mail.template {
+        Invite(_, _, _) => true,
+        _ => false,
+    }
+    let mut items: List[iface.InviteItem] = list.new()
+    let mut returned: u32 = 0
+    let mut i: u64 = 0
+    for item in old {
+        let mut next: iface.InviteItem = clone(item)
+        if mail_id(op_id, i) == id {
+            if !failed {
+                next.progress = Mailed
+                mail_drop(mut tx, t, id)?
+            } else if invite_mail {
+                // The row stays, in no index, until the Repo confirms the removal.
+                next.progress = Failed(clone(reason))
+                returned += 1
+                let was = row.next_ms
+                row.next_ms = PARKED
+                mail_arm(mut tx, t, id, was, row)?
+            } else {
+                mail_drop(mut tx, t, id)?
+            }
+        }
+        list.push(mut items, take next)
+        i += 1
+    }
+    release(mut tx, t, op_row, repo_id, returned)?
+    let mut after: iface.OpRow = take op_row
+    after.body = Invite(repo_id, take items)
+    after.updated_ms = now_ms
+    invite_settle(mut tx, t, now_ms, op_id, take after, mut effects)
+}
+
+// ---- Deliveries (§2.8) ---------------------------------------------------------------------
+fn state_code(s: DeliveryState) -> u8 {
+    match s {
+        Pending => 0,
+        Routed => 1,
+        Dropped => 2,
+    }
+}
+
+fn delivery_put(mut tx: store.Tx, t: RepoTables, id: String, was: Option[DeliveryState],
+    row: DeliveryRow) -> Result[(), Fault] {
+    if let Some(old) = was {
+        let _ = store.delete(mut tx, t.deliveries_by_state, (state_code(old),
+            row.event.received_ms, clone(id))) ?=> Store
+    }
+    store.put(mut tx, t.deliveries_by_state, (state_code(row.state), row.event.received_ms,
+        clone(id)), 0) ?=> Store
+    Ok(store.put(mut tx, t.deliveries, clone(id), row) ?=> Store)
+}
+
+fn repo_event(body: iface.EventBody) -> Option[(iface.RepoId, iface.RepoEvent)] {
+    match body {
+        Push(e) => Some((e.repo.id, Push(clone(e)))),
+        BranchDelete(e) => Some((e.repo.id, BranchDelete(clone(e)))),
+        WorkflowRun(e) => Some((e.repo.id, WorkflowRun(clone(e)))),
+        _ => None,
+    }
+}
+
+/// Whether the Directory has a live Repo Place for the repository.
+fn routable(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[bool, Fault] {
+    let Some(row) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(false)
+    }
+    match row.state {
+        Live => match row.reach {
+            Some(_) => Ok(true),
+            None => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// One verified webhook delivery. `op` is a new ULID, used when the delivery starts a purge.
+pub type Accept: codec + send {
+    event: iface.Event,
+    op: iface.DirOp
+}
+
+/// Stores the delivery and applies its Directory-level changes in one transaction. A
+/// delivery id seen before changes nothing. An event never creates a repository row or a
+/// Place: one for a repository the Directory has not opened is stored `Dropped`.
+pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    let id: String = clone(input.event.delivery)
+    if string.byte_len(id) == 0 || string.byte_len(id) > DELIVERY_ID_MAX {
+        return Error(Refused(Invalid("Invalid delivery id")))
+    }
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    if let Some(_) = store.fetch(tx, t.deliveries, clone(id)) ?=> Store {
+        return Ok(take effects)
+    }
+    let mut state: DeliveryState = Routed
+    let mut about: Option[iface.RepoId] = None
+    match input.event.body {
+        Other(_) => {
+            state = Dropped
+        },
+        Installation(e) => {
+            match e.action {
+                Deleted => {
+                    if let Some(old) = store.fetch(tx, t.installations, e.installation_id) ?=> Store {
+                        let _ = store.delete(mut tx, t.installations_by_account, (old.account_id,
+                            e.installation_id)) ?=> Store
+                        let _ = store.delete(mut tx, t.installations, e.installation_id) ?=> Store
+                    }
+                },
+                Suspended => put_installation(mut tx, t, e.installation_id, e.account, Some(
+                    e.selection), Some(true))?,
+                Unsuspended => put_installation(mut tx, t, e.installation_id, e.account, Some(
+                    e.selection), Some(false))?,
+                _ => put_installation(mut tx, t, e.installation_id, e.account, Some(e.selection),
+                    None)?,
+            }
+            if let Created = e.action {
+                for r in e.repos {
+                    set_installation(mut tx, t, r.id, Some(e.installation_id), None)?
+                }
+            }
+        },
+        InstallationRepos(e) => {
+            put_installation(mut tx, t, e.installation_id, e.account, Some(e.selection), None)?
+            for r in e.added {
+                set_installation(mut tx, t, r.id, Some(e.installation_id), None)?
+            }
+            for r in e.removed {
+                set_installation(mut tx, t, r.id, None, Some(e.installation_id))?
+            }
+        },
+        InstallationTarget(e) => {
+            put_installation(mut tx, t, e.installation_id, e.account, None, None)?
+            let mut theirs: List[iface.RepoId] = list.new()
+            {
+                let mut rows = store.range_prefix(tx, t.repos_by_address, std.string.to_lower(
+                    e.previous_login), std.codec.key_string()) ?=> Store
+                while let Some((_, at)) = store.next_in(tx, mut rows) ?=> Store {
+                    list.push(mut theirs, at)
+                }
+            }
+            for r in theirs {
+                let row = repo_row(tx, t, r)?
+                if row.owner_id == e.account.id {
+                    refact(mut tx, t, r, row.owner_id, e.account.login, row.name,
+                        row.default_branch)?
+                }
+            }
+        },
+        Repository(e) => {
+            about = Some(e.repo.id)
+            match store.fetch(tx, t.repos, e.repo.id) ?=> Store {
+                None => {
+                    state = Dropped
+                },
+                Some(_) => match e.action {
+                    Deleted => purge(mut tx, t, now_ms, e.repo.id, input.op, mut effects)?,
+                    _ => refact(mut tx, t, e.repo.id, e.repo.owner_id, e.repo.owner, e.repo.name,
+                        e.default_branch)?,
+                },
+            }
+        },
+        _ => {
+            let Some((repo_id, _)) = repo_event(input.event.body) else {
+                fail("an event with no route")
+            }
+            about = Some(repo_id)
+            if routable(tx, t, repo_id)? {
+                state = Pending
+                let mut row = repo_row(tx, t, repo_id)?
+                let was = row.work
+                row.work = MaybeWork
+                row.quiet = false
+                save_repo(mut tx, t, repo_id, was, row)?
+            } else {
+                state = Dropped
+            }
+        },
+    }
+    delivery_put(mut tx, t, id, None, DeliveryRow(event: clone(input.event), repo_id: about,
+        state: state, next_ms: now_ms))?
+    work(mut tx, t, now_ms, mut effects)?
+    Ok(take effects)
+}
+
+pub fn delivery_get(tx: store.Tx, t: RepoTables, id: String) -> Result[Option[DeliveryRow],
+    store.Error] {
+    store.fetch(tx, t.deliveries, id)
+}
+
+// ---- The agenda ----------------------------------------------------------------------------
+/// Sends each repository's oldest `Pending` delivery that is due. A later delivery of the
+/// same repository waits for it, so a Repo sees its deliveries in the order they arrived.
+fn fan_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
+    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+    let mut pending: List[String] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.deliveries_by_state, state_code(Pending), (
+            std.codec.key_of() : std.codec.Key[u8])) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut pending, clone(k.2))
+        }
+    }
+    let mut busy: List[iface.RepoId] = list.new()
+    for id in pending {
+        let Some(take found) = store.fetch(tx, t.deliveries, clone(id)) ?=> Store else {
+            continue
+        }
+        let mut row: DeliveryRow = take found
+        let Some((repo_id, event)) = repo_event(row.event.body) else {
+            continue
+        }
+        if !routable(tx, t, repo_id)? {
+            row.state = Dropped
+            delivery_put(mut tx, t, id, Some(Pending), row)?
+            continue
+        }
+        if list.contains(busy, repo_id) {
+            continue
+        }
+        list.push(mut busy, repo_id)
+        if row.next_ms <= now_ms {
+            list.push(mut effects, CallRepo(ticket(Deliver(clone(id))), repo_id, Ingest(clone(id),
+                clone(event))))
+            row.next_ms = now_ms + RESEND_MS
+            store.put(mut tx, t.deliveries, clone(id), row) ?=> Store
+        }
+        wake = sooner(wake, row.next_ms)
+    }
+    Ok(())
+}
+
+fn sooner(a: Option[u64], b: u64) -> Option[u64] {
+    match a {
+        Some(x) => Some(if b < x {
+            b
+        } else {
+            x
+        }),
+        None => Some(b),
+    }
+}
+
+/// Tells each repository with due work its new facts and claims its queue once.
+fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
+    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+    let mut due: List[iface.RepoId] = list.new()
+    {
+        let mut rows = store.range(tx, t.repos_by_work, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 > now_ms {
+                wake = sooner(wake, k.0)
+                break
+            }
+            list.push(mut due, k.1)
+        }
+    }
+    for id in due {
+        let mut row = repo_row(tx, t, id)?
+        let was = row.work
+        if !routable(tx, t, id)? {
+            row.work = Idle
+            save_repo(mut tx, t, id, was, row)?
+            continue
+        }
+        if row.told_seq < row.facts_seq {
+            list.push(mut effects, identify(id, row))
+        }
+        row.claims += 1
+        row.claim_open = true
+        list.push(mut effects, CallRepo(ticket(Claim(id, row.claims)), id, Claim(CLAIM_MS)))
+        row.work = PollAt(now_ms + CLAIM_MS + RESEND_MS)
+        wake = sooner(wake, now_ms + CLAIM_MS + RESEND_MS)
+        save_repo(mut tx, t, id, was, row)?
+    }
+    Ok(())
+}
+
+fn ops_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
+    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+    let mut running: List[(iface.DirOp, u64)] = list.new()
+    {
+        let mut rows = store.range(tx, t.ops_by_state, Unbounded, Unbounded) ?=> Store
+        while let Some((k, due)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut running, (clone(k), due))
+        }
+    }
+    for entry in running {
+        if entry.1 > now_ms {
+            wake = sooner(wake, entry.1)
+            continue
+        }
+        let Some(op_row) = store.fetch(tx, t.ops, clone(entry.0)) ?=> Store else {
+            let _ = store.delete(mut tx, t.ops_by_state, clone(entry.0)) ?=> Store
+            continue
+        }
+        if op_effects(mut tx, t, now_ms, entry.0, op_row, mut effects)? {
+            wake = sooner(wake, now_ms + RESEND_MS)
+        }
+    }
+    Ok(())
+}
+
+fn mail_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
+    iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
+    let mut due: List[String] = list.new()
+    {
+        let mut rows = store.range(tx, t.mail_by_next, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            if k.0 > now_ms {
+                wake = sooner(wake, k.0)
+                break
+            }
+            list.push(mut due, clone(k.1))
+        }
+    }
+    for id in due {
+        let Some(take found) = store.fetch(tx, t.mail_outbox, clone(id)) ?=> Store else {
+            continue
+        }
+        let mut row: iface.MailRow = take found
+        list.push(mut effects, SendMail(ticket(MailOut(clone(id))), clone(row.mail)))
+        // An unanswered send is ordered again; it does not count as an attempt.
+        let was = row.next_ms
+        row.next_ms = now_ms + RESEND_MS
+        wake = sooner(wake, row.next_ms)
+        mail_arm(mut tx, t, id, was, row)?
+    }
+    Ok(())
+}
+
+/// Orders everything that is due and one `Wake` for the earliest thing that is not.
+fn work(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[iface.DirectoryEffect]) -> Result[
+    (), Fault] {
+    let mut wake: Option[u64] = None
+    fan_out(mut tx, t, now_ms, mut effects, mut wake)?
+    claim_out(mut tx, t, now_ms, mut effects, mut wake)?
+    ops_out(mut tx, t, now_ms, mut effects, mut wake)?
+    mail_out(mut tx, t, now_ms, mut effects, mut wake)?
+    if let Some(at) = wake {
+        list.push(mut effects, Wake(at))
+    }
+    Ok(())
+}
+
+/// The workers' turn (§2.4 `fanout`, `github`, `mail`, `ops`): every row that is due yields
+/// its effect again, so a restart needs nothing but this call.
+pub fn tick(mut tx: store.Tx, t: RepoTables, now_ms: u64, _input: ()) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    work(mut tx, t, now_ms, mut effects)?
+    Ok(take effects)
+}
+
+// ---- Answers -------------------------------------------------------------------------------
+pub type Answered: codec + send {
+    ticket: iface.Ticket,
+    answer: iface.Answer
+}
+
+/// What the Directory does with each answer of `places.ensure` (§2.9). A refusal stores no
+/// `reach`, so the next open asks again.
+fn ensured(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, said: Result[
+    iface.Ensured, iface.EnsureRefused]) -> Result[Turn, Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    let unavailable: iface.Refusal = Unavailable("This repository is not available right now")
+    let reach: iface.Reach = match said {
+        Ok(Created(r)) => clone(r),
+        Ok(Exists(r)) => clone(r),
+        Error(Full(limit)) => match limit {
+            KeyBytes(_) => return Ok(Turn(effects: take effects, refusal: Some(take unavailable),
+                job: None)),
+            SeedBytes(_) => return Ok(Turn(effects: take effects, refusal: Some(take unavailable),
+                job: None)),
+            _ => {
+                store.cell_set(mut tx, t.capacity, CapacityNote(at_ms: now_ms, limit: limit)) ?=> Store
+                return Ok(Turn(effects: take effects, refusal: Some(Capacity), job: None))
+            },
+        },
+        Error(Gone) => return Ok(Turn(effects: take effects, refusal: Some(Retired), job: None)),
+        Error(_) => return Ok(Turn(effects: take effects, refusal: Some(take unavailable),
+            job: None)),
+    }
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(quiet(take effects))
+    }
+    let mut row: RepoRow = take found
+    let Live = row.state else {
+        return Ok(Turn(effects: take effects, refusal: Some(Purged), job: None))
+    }
+    store.cell_clear(mut tx, t.capacity) ?=> Store
+    if let None = row.reach {
+        row.reach = Some(take reach)
+    }
+    list.push(mut effects, identify(id, row))
+    let was = row.work
+    row.work = MaybeWork
+    row.quiet = false
+    save_repo(mut tx, t, id, was, row)?
+    Ok(quiet(take effects))
+}
+
+/// A Repo answered `claim`. The Directory's own items are applied here and completed; any
+/// other is the executor's `Job`.
+fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim: u64, reply: Result[
+    iface.RepoReply, iface.RepoFault]) -> Result[Turn, Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(quiet(take effects))
+    }
+    let mut row: RepoRow = take found
+    if !row.claim_open || row.claims != claim {
+        return Ok(quiet(take effects))
+    }
+    row.claim_open = false
+    let was = row.work
+    let mut job: Option[Job] = None
+    match reply {
+        Ok(Claimed(Work(w))) => match w.item {
+            Membership(note) => {
+                note_membership(mut tx, t, id, note)?
+                list.push(mut effects, CallRepo(ticket(Fire), id, Complete(w.lease, Done)))
+                row.work = MaybeWork
+                row.quiet = false
+            },
+            Touched(ms) => {
+                if ms > row.last_opened_ms {
+                    row.last_opened_ms = ms
+                }
+                list.push(mut effects, CallRepo(ticket(Fire), id, Complete(w.lease, Done)))
+                row.work = MaybeWork
+                row.quiet = false
+            },
+            _ => {
+                // The lease is the executor's until `job_done`, or until it runs out.
+                row.work = PollAt(w.until_ms)
+                job = Some(Job(repo_id: id, work: clone(w)))
+            },
+        },
+        Ok(_) => {
+            // `Idle`: a Repo someone is admitted to is asked again; any other goes cold.
+            if has_live(tx, t, id, now_ms)? {
+                row.work = MaybeWork
+            } else if row.told_seq < row.facts_seq {
+                // The Repo has not acknowledged its facts yet: `tick` sends them again.
+                row.work = PollAt(now_ms + RESEND_MS)
+            } else if row.quiet {
+                row.work = Idle
+            } else {
+                row.quiet = true
+                row.work = PollAt(now_ms + COLD_MS)
+            }
+        },
+        Error(Refused(Purged)) => {
+            row.work = Idle
+        },
+        Error(Refused(Retired)) => {
+            row.work = Idle
+        },
+        Error(_) => {
+            row.work = PollAt(now_ms + RESEND_MS)
+        },
+    }
+    save_repo(mut tx, t, id, was, row)?
+    work(mut tx, t, now_ms, mut effects)?
+    Ok(Turn(effects: take effects, refusal: None, job: take job))
+}
+
+/// The executor finished, or gave up on, a `Job`: the Repo's queue is claimed again.
+pub fn job_done(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId) -> Result[List[
+    iface.DirectoryEffect], Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(take effects)
+    }
+    let mut row: RepoRow = take found
+    let was = row.work
+    row.work = MaybeWork
+    row.quiet = false
+    save_repo(mut tx, t, id, was, row)?
+    work(mut tx, t, now_ms, mut effects)?
+    Ok(take effects)
+}
+
+/// The result of one effect of this lane, found by its ticket.
+pub fn answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Answered) -> Result[Turn,
+    Fault] {
+    let mut effects: List[iface.DirectoryEffect] = list.new()
+    let Some(tag) = tag_of(input.ticket) else {
+        return Ok(quiet(take effects))
+    }
+    match tag {
+        Ensure(id) => if let Ensured(said) = input.answer {
+            return ensured(mut tx, t, now_ms, id, said)
+        },
+        Claim(id, claim) => if let Repo(reply) = input.answer {
+            return claimed(mut tx, t, now_ms, id, claim, reply)
+        },
+        Told(id, seq) => if let Repo(Ok(_)) = input.answer {
+            if let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store {
+                let mut row: RepoRow = take found
+                if seq > row.told_seq {
+                    let was = row.work
+                    row.told_seq = seq
+                    save_repo(mut tx, t, id, was, row)?
+                }
+            }
+        },
+        Deliver(id) => if let Repo(reply) = input.answer {
+            if let Some(take found) = store.fetch(tx, t.deliveries, clone(id)) ?=> Store {
+                let mut row: DeliveryRow = take found
+                if let Pending = row.state {
+                    let settled: Option[DeliveryState] = match reply {
+                        Ok(_) => Some(Routed),
+                        Error(Refused(r)) => if is_passing(r) {
+                            None
+                        } else {
+                            Some(Dropped)
+                        },
+                        Error(Unreachable(_)) => None,
+                    }
+                    if let Some(state) = settled {
+                        row.state = state
+                        delivery_put(mut tx, t, id, Some(Pending), row)?
+                        if let Some(about) = row.repo_id {
+                            poke(mut tx, t, about)?
+                        }
+                        work(mut tx, t, now_ms, mut effects)?
+                    }
+                }
+            }
+        },
+        OpStep(id, step) => if let Repo(reply) = input.answer {
+            op_answer(mut tx, t, now_ms, id, step, reply, mut effects)?
+        },
+        MailOut(id) => if let Mailed(outcome) = input.answer {
+            mail_answer(mut tx, t, now_ms, id, outcome, mut effects)?
+        },
+        Fire => {},
+    }
+    Ok(quiet(take effects))
+}
+
+// ---- Sweep (§2.4 `sweep`) ------------------------------------------------------------------
+/// Hourly: deletes settled deliveries older than 7 days, invite windows of past days and
+/// admissions that ran out.
+pub fn sweep(mut tx: store.Tx, t: RepoTables, now_ms: u64, _input: ()) -> Result[(), Fault] {
+    if now_ms > DELIVERIES_KEPT_MS {
+        let cut = now_ms - DELIVERIES_KEPT_MS
+        let mut old: List[(u8, u64, String)] = list.new()
+        for state in [Routed, Dropped] {
+            let code = state_code(state)
+            let mut rows = store.range(tx, t.deliveries_by_state, Included((code, 0, string.new(
+                ))), Excluded((code, cut, string.new()))) ?=> Store
+            while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+                list.push(mut old, clone(k))
+            }
+        }
+        for k in old {
+            let _ = store.delete(mut tx, t.deliveries, clone(k.2)) ?=> Store
+            let _ = store.delete(mut tx, t.deliveries_by_state, clone(k)) ?=> Store
+        }
+    }
+    let today = day_start(now_ms)
+    let mut past: List[(Bytes, u64)] = list.new()
+    {
+        let mut rows = store.range(tx, t.email_rate, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            let ours = match std.codec.decode_at((std.codec.of() : std.codec.Codec[
+                iface.RateKind]), k.0, 0) {
+                Ok(Otp(_)) => false,
+                Ok(_) => true,
+                Error(_) => false,
+            }
+            if ours && k.1 < today {
+                list.push(mut past, clone(k))
+            }
+        }
+    }
+    for k in past {
+        let _ = store.delete(mut tx, t.email_rate, clone(k)) ?=> Store
+    }
+    let mut out: List[(iface.Uid, iface.RepoId)] = list.new()
+    {
+        let mut rows = store.range(tx, t.live_admissions, Unbounded, Unbounded) ?=> Store
+        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+            if row.good_until_ms <= now_ms {
+                list.push(mut out, clone(k))
+            }
+        }
+    }
+    for k in out {
+        drop_live(mut tx, t, k.1, k.0)?
+    }
+    Ok(())
+}
