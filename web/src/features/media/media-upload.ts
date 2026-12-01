@@ -64,6 +64,16 @@ async function putMedia(
     name: route.name,
     key: target.idempotencyKey,
   })
+  // The field's own rename policy overrides the root's; `false` keeps a name already numbered.
+  if (target.rename !== undefined)
+    query.set(
+      'rename',
+      target.rename === false
+        ? 'keep'
+        : target.rename === 'random'
+          ? 'random'
+          : 'safe',
+    )
   const response = await fetch(
     `/api/media/${encodeURIComponent(route.repoId)}/${encodeURIComponent(route.branch)}/${encodePath(path)}?${query}`,
     {

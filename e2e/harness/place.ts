@@ -12,6 +12,19 @@ interface Namespace {
   [name: string]: Entry | Namespace
 }
 
+/** An iface `Refusal`, as the SDK decodes it. */
+export type Refusal = { tag: string; value?: unknown; values?: unknown[] }
+
+/** A call the Place answered with `Error(refusal)`. */
+export class Refused extends Error {
+  constructor(
+    entry: string,
+    readonly refusal: Refusal,
+  ) {
+    super(`${entry} refused: ${describe(refusal)}`)
+  }
+}
+
 export interface PlaceClient {
   /** Calls `path` (below the program's module) and answers its `Ok` value or throws. */
   call<T>(path: string, args: unknown): Promise<T>
@@ -59,8 +72,7 @@ export async function openPlace(options: {
       if (outcome.tag !== 'Returned')
         throw new Error(`${options.program}.${path}: ${outcome.tag} ${describe(outcome)}`)
       const result = outcome.value as { tag: 'Ok' | 'Error'; value: unknown }
-      if (result.tag !== 'Ok')
-        throw new Error(`${options.program}.${path} refused: ${describe(result.value)}`)
+      if (result.tag !== 'Ok') throw new Refused(`${options.program}.${path}`, result.value as Refusal)
       return result.value as T
     },
     close: () => client.close(),

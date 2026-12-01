@@ -213,7 +213,13 @@ function mediaOf(media: Rec): unknown {
     output: str(media.output) ?? '/',
     path: none,
     extensions: Array.isArray(extensions) ? some(strings(extensions)) : none,
-    rename: tag('Keep'),
+    rename: tag(
+      media.rename === 'random'
+        ? 'Random'
+        : media.rename === true || media.rename === 'safe'
+          ? 'Safe'
+          : 'Keep',
+    ),
     commit: commitOf(media.commit),
     actions: list(media.actions).filter(isRec).map(actionOf),
   }

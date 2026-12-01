@@ -6,7 +6,7 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 
 import type { Executor } from './executor.ts'
-import type { PlaceClient } from './place.ts'
+import { Refused, type PlaceClient } from './place.ts'
 import type { Issuer } from './tokens.ts'
 
 export const USER_COOKIE = 'pagescms-e2e-user'
@@ -81,10 +81,46 @@ export interface ActivitySeed {
   atMs: number
 }
 
-async function body(request: IncomingMessage): Promise<unknown> {
+async function bytes(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = []
   for await (const chunk of request) chunks.push(chunk as Buffer)
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  return Buffer.concat(chunks)
+}
+
+async function body(request: IncomingMessage): Promise<unknown> {
+  return JSON.parse((await bytes(request)).toString('utf8'))
+}
+
+/** The Directory's limit on one upload's body (§5.4). */
+const MEDIA_UPLOAD_LIMIT = 20_000_000
+
+/** The status a Directory raw route answers for a Repo refusal. */
+function statusOf(refusal: { tag: string }) {
+  switch (refusal.tag) {
+    case 'Unauthenticated':
+      return 401
+    case 'PermissionDenied':
+      return 403
+    case 'NotFound':
+      return 404
+    case 'Invalid':
+      return 400
+    case 'Conflict':
+    case 'Stale':
+      return 409
+    case 'TooLarge':
+      return 413
+    case 'RateLimited':
+      return 429
+    default:
+      return 503
+  }
+}
+
+interface MediaGrant {
+  path: string
+  sha: { tag: 'None' } | { tag: 'Some'; value: { hex: string } }
+  message: string
 }
 
 async function seedActivity(repo: PlaceClient, seeds: ActivitySeed[]) {
@@ -168,6 +204,54 @@ export async function startApi(options: {
         return send(404, JSON.stringify({ code: 'NOT_FOUND', message: `No Place ${audience}` }))
       }
       if (url.pathname === '/api/health') return send(200, '{"ok":true}')
+      const media = /^\/api\/media\/([^/]+)\/([^/]+)\/(.+)$/.exec(url.pathname)
+      if (media && request.method === 'PUT') {
+        // §5.4: authorize with the Repo (which applies the root's rename, extension and path
+        // policy), check the version the browser expects, commit, then patch the mirror.
+        const [, , branchPart, pathPart] = media
+        const branch = decodeURIComponent(branchPart)
+        const path = pathPart.split('/').map(decodeURIComponent).join('/')
+        if (Number(request.headers['content-length'] ?? 0) > MEDIA_UPLOAD_LIMIT)
+          return send(413, JSON.stringify({ message: 'The file exceeds the 20 MB limit' }))
+        const data = await bytes(request)
+        if (data.length > MEDIA_UPLOAD_LIMIT)
+          return send(413, JSON.stringify({ message: 'The file exceeds the 20 MB limit' }))
+        const expected = request.headers['if-match']?.replace(/^(W\/)?"|"$/g, '')
+        const key = url.searchParams.get('key')
+        const rename = { keep: 'Keep', safe: 'Safe', random: 'Random' }[
+          url.searchParams.get('rename') ?? ''
+        ]
+        const ask = {
+          uid: { ulid: who.uid },
+          branch,
+          media: url.searchParams.get('name') ?? '',
+          path,
+          verb: { tag: expected ? 'Replace' : 'Write' },
+          upload_key: key ? { tag: 'Some', value: key } : { tag: 'None' },
+          rename: rename ? { tag: 'Some', value: { tag: rename } } : { tag: 'None' },
+        }
+        let grant: MediaGrant
+        try {
+          grant = (
+            await options.repo.call<{ tag: 'Media'; value: MediaGrant }>('directory.call', {
+              tag: 'AuthorizeMedia',
+              value: ask,
+            })
+          ).value
+        } catch (error) {
+          if (!(error instanceof Refused)) throw error
+          const reason = error.refusal.value
+          return send(
+            statusOf(error.refusal),
+            JSON.stringify({ message: typeof reason === 'string' ? reason : error.refusal.tag }),
+          )
+        }
+        const now = grant.sha.tag === 'Some' ? grant.sha.value.hex : undefined
+        if (now !== expected)
+          return send(expected ? 412 : 409, JSON.stringify({ path: grant.path, sha: now ?? null }))
+        const sha = await options.executor.upload(branch, grant.path, data, grant.message, who.uid)
+        return send(200, JSON.stringify({ path: grant.path, sha }))
+      }
       if (url.pathname === '/api/e2e/activity' && request.method === 'POST') {
         await seedActivity(options.repo, (await body(request)) as ActivitySeed[])
         return send(204, '')

@@ -50,7 +50,7 @@ fn dispatch(mut tx: store.Tx, t: main.Tables, now: u64, c: iface.RepoCall) -> Re
             kernel_out(mut tx, t, now, take got)
         },
         MirrorApply(batch) => {
-            let got = repo_kernel.mirror_apply(mut tx, t.k.deps.mirror, clone(batch),
+            let got = repo_kernel.apply_batch(mut tx, t.k, now, clone(batch),
                 repo_kernel.json_fields)
             kernel_out(mut tx, t, now, take got)
         },

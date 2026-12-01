@@ -112,3 +112,91 @@ pub fn action_statuses(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, u
     }
     Ok(ac_fitting(latest, image_max))
 }
+
+fn ac_given(given: List[iface.ActionInputValue], name: String) -> Option[iface.ActionValue] {
+    for input in given {
+        if input.name == name {
+            return Some(clone(input.value))
+        }
+    }
+    None
+}
+
+fn ac_blank(value: iface.ActionValue) -> bool {
+    match value {
+        Str(text) => string.byte_len(text) == 0,
+        _ => false,
+    }
+}
+
+fn ac_bad(label: String, why: String) -> Result[List[iface.ActionInputValue], Fault] {
+    let mut text = string.from(label)
+    string.push(mut text, why)
+    refuse(Invalid(take text))
+}
+
+/// The inputs a run of an action with `fields` dispatches, as upstream's server decided them:
+/// each configured field takes the value given for it, else its `default`; a field without
+/// either is left out, or refused when it is required. A value of the wrong kind for its input,
+/// or a `select` value outside its options, is refused. Inputs no field names are dropped.
+pub fn action_inputs(fields: List[iface.ActionField], given: List[iface.ActionInputValue]) ->
+    Result[List[iface.ActionInputValue], Fault] {
+    let mut out: List[iface.ActionInputValue] = list.new()
+    for field in fields {
+        let chosen = match ac_given(given, field.name) {
+            Some(value) => Some(value),
+            None => clone(field.default),
+        }
+        let Some(value) = chosen else {
+            if field.required {
+                return ac_bad(field.label, " is required")
+            }
+            continue
+        }
+        if ac_blank(value) {
+            if field.required {
+                return ac_bad(field.label, " is required")
+            }
+            continue
+        }
+        let fits = match field.input {
+            Checkbox => match value {
+                Flag(_) => true,
+                _ => false,
+            },
+            Number => match value {
+                Num(x) => float.is_finite(x),
+                _ => false,
+            },
+            _ => match value {
+                Str(_) => true,
+                _ => false,
+            },
+        }
+        if !fits {
+            let why = match field.input {
+                Checkbox => " must be true or false",
+                Number => " must be a number",
+                _ => " must be text",
+            }
+            return ac_bad(field.label, why)
+        }
+        if let Select = field.input {
+            if list.len(field.options) > 0 {
+                let mut offered = false
+                if let Str(text) = value {
+                    for option in field.options {
+                        if option.value == text {
+                            offered = true
+                        }
+                    }
+                }
+                if !offered {
+                    return ac_bad(field.label, " must use a configured option")
+                }
+            }
+        }
+        list.push(mut out, iface.ActionInputValue(name: string.from(field.name), value: take value))
+    }
+    Ok(take out)
+}

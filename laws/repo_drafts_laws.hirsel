@@ -2548,3 +2548,87 @@ fn listings_keep_to_what_was_asked(c: Clock, r: Random) -> Result[(), String] wa
 fn editor_reads_keep_to_locale_role_and_frame(c: Clock, r: Random) -> Result[(), String] waits {
     rf_case(c, r, 4, "editor_reads_keep_to_locale_role_and_frame")
 }
+
+fn ai_field(name: String, take input: iface.ActionInput, required: bool,
+    take default: Option[iface.ActionValue]) -> iface.ActionField {
+    let mut options: List[iface.ActionOption] = list.new()
+    if let Select = input {
+        list.push(mut options, iface.ActionOption(label: "Staging", value: "staging"))
+        list.push(mut options, iface.ActionOption(label: "Production", value: "production"))
+    }
+    iface.ActionField(name: string.from(name), label: string.from(name), input: take input,
+        required: required, default: take default, options: take options)
+}
+
+fn ai_value(name: String, take value: iface.ActionValue) -> iface.ActionInputValue {
+    iface.ActionInputValue(name: string.from(name), value: take value)
+}
+
+/// The inputs as `name=value` joined by spaces, in order.
+fn ai_shown(inputs: List[iface.ActionInputValue]) -> String {
+    let mut out = string.new()
+    for input in inputs {
+        if string.byte_len(out) > 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, input.name)
+        string.push(mut out, "=")
+        match input.value {
+            Str(text) => string.push(mut out, text),
+            Num(x) => string.push(mut out, if float.to_bits64(x) == float.to_bits64(3.0) {
+                "3"
+            } else {
+                "num"
+            }),
+            Flag(on) => string.push(mut out, if on {
+                "true"
+            } else {
+                "false"
+            }),
+        }
+    }
+    take out
+}
+
+/// Bug: a run dispatches only the values the user touched, so a field's `default` never
+/// reaches the workflow; an input no field names is passed through; a required field left
+/// blank, a value of the wrong kind or a `select` value outside its options is dispatched.
+/// Oracle: upstream's `validateActionInputs` (given value, else default; blank is absent).
+@test
+fn action_inputs_take_defaults_and_refuse_bad_values() -> Result[(), String] {
+    let mut fields: List[iface.ActionField] = list.new()
+    list.push(mut fields, ai_field("title", Text, true, None))
+    list.push(mut fields, ai_field("environment", Select, true, Some(Str("staging"))))
+    list.push(mut fields, ai_field("force", Checkbox, false, Some(Flag(true))))
+    list.push(mut fields, ai_field("count", Number, false, None))
+    list.push(mut fields, ai_field("message", Text, false, Some(Str("Hello"))))
+    let mut given: List[iface.ActionInputValue] = list.new()
+    list.push(mut given, ai_value("title", Str("Release")))
+    list.push(mut given, ai_value("count", Num(3.0)))
+    list.push(mut given, ai_value("stray", Str("x")))
+    let got = match repo_kernel.action_inputs(fields, given) {
+        Ok(take inputs) => ai_shown(inputs),
+        Error(_) => return Error(string.from("valid inputs were refused")),
+    }
+    if got != "title=Release environment=staging force=true count=3 message=Hello" {
+        return Error(string.from("the dispatched inputs are not the given values over the defaults"))
+    }
+    let mut blank: List[iface.ActionInputValue] = list.new()
+    list.push(mut blank, ai_value("title", Str("")))
+    if let Ok(_) = repo_kernel.action_inputs(fields, blank) {
+        return Error(string.from("a blank required field was dispatched"))
+    }
+    let mut wrong: List[iface.ActionInputValue] = list.new()
+    list.push(mut wrong, ai_value("title", Str("Release")))
+    list.push(mut wrong, ai_value("force", Str("yes")))
+    if let Ok(_) = repo_kernel.action_inputs(fields, wrong) {
+        return Error(string.from("a checkbox given text was dispatched"))
+    }
+    let mut outside: List[iface.ActionInputValue] = list.new()
+    list.push(mut outside, ai_value("title", Str("Release")))
+    list.push(mut outside, ai_value("environment", Str("moon")))
+    if let Ok(_) = repo_kernel.action_inputs(fields, outside) {
+        return Error(string.from("a select value outside its options was dispatched"))
+    }
+    Ok(())
+}

@@ -55,6 +55,11 @@ export interface Executor {
   drain(): Promise<void>
   push(branch: string, files: Record<string, string | null>, deliver?: boolean): Promise<void>
   read(branch: string, path: string): Promise<string | null>
+  /**
+   * Commits `data` at `path` on `branch` as the Directory's media upload does (§5.4) and
+   * patches the Repo's mirror with the new file, naming `uid` as the uploader; answers the blob.
+   */
+  upload(branch: string, path: string, data: Buffer, message: string, uid: string): Promise<string>
   /** Pushes back to `main` whatever earlier tests changed since the fixture's first commit. */
   restore(): Promise<void>
   stop(): Promise<void>
@@ -305,6 +310,32 @@ export function startExecutor(options: {
     await drain()
   }
 
+  async function upload(branch: string, path: string, data: Buffer, message: string, uid: string) {
+    const created = await api('git/blobs', {
+      method: 'POST',
+      body: { content: data.toString('base64'), encoding: 'base64' },
+    })
+    const sha = String(created!.sha)
+    const target = { hex: await commit(branch, [{ path, sha }], message) }
+    await call({
+      tag: 'MirrorApply',
+      value: {
+        branch,
+        target,
+        seq: 0,
+        mode: { tag: 'Patch' },
+        by: { tag: 'Some', value: { ulid: uid } },
+        items: [
+          {
+            tag: 'Node',
+            value: { path, sha: { hex: sha }, size: BigInt(data.length), kind: { tag: 'File' } },
+          },
+        ],
+      },
+    })
+    return sha
+  }
+
   /** The text of `path` on `branch` now, or `null` when it does not exist. */
   async function read(branch: string, path: string) {
     const entry = (await tree(branch)).find((item) => item.path === path && item.type === 'blob')
@@ -375,6 +406,7 @@ export function startExecutor(options: {
     drain,
     push,
     read,
+    upload,
     restore,
     async stop() {
       stopped = true

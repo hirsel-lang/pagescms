@@ -78,7 +78,7 @@ test('a failed next page retains rows and retries the same page', async ({
     .getByRole('group', { name: 'History entries' })
     .getByRole('menuitem')
   await expect(rows).toHaveCount(10)
-  const lost = directory.intercept()
+  const lost = directory.intercept('reads')
   await menu.getByRole('menuitem', { name: 'Show more', exact: true }).click()
   lost.fail()
   await expect(menu.getByRole('alert')).toContainText(
@@ -130,7 +130,7 @@ test('a failed initial history request can be retried without closing the menu',
 }) => {
   await page.goto('/github/pagescms/fixture/main/file/groups')
   await page.waitForLoadState('networkidle')
-  const lost = directory.intercept()
+  const lost = directory.intercept('reads')
   await page.getByRole('button', { name: 'Entry history' }).click()
   lost.fail()
   const menu = page.getByRole('menu')
