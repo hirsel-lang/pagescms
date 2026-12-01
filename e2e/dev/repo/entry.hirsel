@@ -6,7 +6,7 @@ pub type ReadArgs: codec + send {
 }
 
 fn read(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ReadArgs) -> Result[
-    runner.Answer[Result[repo.EntryView, iface.Refusal]], Capacity] {
+    runner.Answer[Result[repo_kernel.EntryView, iface.Refusal]], Capacity] {
     repo.answer(repo.entry_value(tx, t, caller, a.branch, a.entry_id))
 }
 

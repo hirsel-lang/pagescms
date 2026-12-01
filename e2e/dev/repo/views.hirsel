@@ -1,8 +1,7 @@
 // The dev Repo's typed views and browser calls (docs/DESIGN.md §2.5), by the entry paths of
 // `web/src/place/repo-api.ts`. Each is a thin binding of a `kernel/repo` function: the caller
-// check, then the kernel, then the effects written as queue rows. Values the kernels do not
-// build yet (`shell`, `entry`, `file`, `configuration`, `actions`) are assembled here from the
-// kernel's tables, following §2.5's "Returns".
+// check, then the kernel, then the effects written as queue rows. The run lists the kernel does
+// not shape for this binding (`actions`, `action_statuses`) are assembled here from its tables.
 // ---- Shared ---------------------------------------------------------------------------------
 pub fn unavailable_store(take _e: store.Error) -> iface.Refusal {
     Unavailable(string.from("The repository store is unavailable"))
@@ -53,99 +52,18 @@ pub fn slots() -> runner.Slots[main.Tables] {
 pub const IMAGE_MAX: u64 = 220904u64
 
 // ---- shell ----------------------------------------------------------------------------------
-pub type Permissions: codec + send {
-    manage: bool,
-    push: bool,
-    runnable: List[String]
-}
-
-pub type Shell: codec + send {
-    repo_id: iface.RepoId,
-    owner: String,
-    name: String,
-    default_branch: String,
-    source: iface.Source,
-    branches: List[String],
-    branch_exists: bool,
-    sync: Option[iface.SyncState],
-    config_sha: Option[iface.Sha],
-    config_errors: List[iface.ConfigError],
-    navigation: iface.Navigation,
-    permissions: Permissions
-}
-
 pub type ShellArgs: codec + send {
     branch: String
 }
 
-fn add_actions(mut out: List[String], defined: List[iface.Action]) {
-    for a in defined {
-        list.push(mut out, string.from(a.name))
-    }
-}
-
-fn shell_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String) -> Result[Shell,
-    iface.Refusal] {
+fn shell_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String) -> Result[
+    repo_kernel.Shell, iface.Refusal] {
     let now = now_of(tx, t)?
-    let who = repo_kernel.caller(tx, t.k.deps.access, uid_of(caller), now)?
-    let held = store.cell_fetch(tx, t.k.deps.identity) ?=> unavailable_store
-    let Some(identity) = take held else {
-        return Error(Unavailable(string.from("The repository is not identified yet")))
-    }
-    let Some(facts) = view identity.facts else {
-        return Error(Unavailable(string.from("The repository is not identified yet")))
-    }
-    let mut branches: List[String] = list.new()
-    list.push(mut branches, string.from(facts.default_branch))
-    let mut rows = store.range(tx, t.k.deps.mirror.branches, Unbounded,
-        Unbounded) ?=> unavailable_store
-    while let Some((take name, _row)) = store.next_in(tx, mut rows) ?=> unavailable_store {
-        if name != facts.default_branch {
-            list.push(mut branches, take name)
-        }
-    }
-    let row = store.fetch(tx, t.k.deps.mirror.branches, string.from(branch)) ?=> unavailable_store
-    let (exists, sync): (bool, Option[iface.SyncState]) = match view row {
-        Some(r) => (true, Some(clone(r.sync))),
-        None => (false, None),
-    }
-    let node = store.fetch(tx, t.k.deps.mirror.tree, (string.from(branch),
-        repo_kernel.config_path())) ?=> unavailable_store
-    let config_sha: Option[iface.Sha] = match view node {
-        Some(n) => Some(clone(n.sha)),
-        None => None,
-    }
-    let configured = store.fetch(tx, t.k.deps.mirror.configs, string.from(
-        branch)) ?=> unavailable_store
-    let mut errors: List[iface.ConfigError] = list.new()
-    let mut navigation = iface.Navigation(content: list.new(), media: list.new())
-    let mut runnable: List[String] = list.new()
-    if let Some(c) = view configured {
-        errors = clone(c.errors)
-        if let Some(cfg) = view c.config {
-            navigation = clone(cfg.navigation)
-            add_actions(mut runnable, cfg.actions)
-            for item in cfg.content {
-                add_actions(mut runnable, item.actions)
-            }
-            for m in cfg.media {
-                add_actions(mut runnable, m.actions)
-            }
-        }
-    }
-    let user = match who.source {
-        User => true,
-        Installation => false,
-    }
-    Ok(Shell(repo_id: clone(identity.repo_id), owner: string.from(facts.owner), name: string.from(
-        facts.name), default_branch: string.from(facts.default_branch), source: who.source,
-        branches: take branches, branch_exists: exists, sync: take sync,
-        config_sha: take config_sha, config_errors: take errors, navigation: take navigation,
-        permissions: Permissions(manage: user, push: user, runnable: take runnable)))
+    Ok(repo_kernel.shell(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch) ?=> fault)
 }
 
 fn shell(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellArgs) -> Result[
-    runner.Answer[Result[Shell, iface.Refusal]], Capacity] {
+    runner.Answer[Result[repo_kernel.Shell, iface.Refusal]], Capacity] {
     answer(shell_value(tx, t, caller, a.branch))
 }
 
@@ -242,111 +160,39 @@ fn references(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Refer
 }
 
 // ---- entry, file, configuration -----------------------------------------------------------
-pub type DraftView: codec + send {
-    row: iface.DraftRow,
-    base: List[Bytes],
-    local: List[Bytes],
-    latest: List[Bytes]
-}
-
-pub type PendingOp: codec + send = Queued(iface.OpId) | Running(iface.OpId) | Failed(iface.OpId,
-    String)
-
-pub type EntryView: codec + send {
-    path: String,
-    sha: Option[iface.Sha],
-    text: List[Bytes],
-    pending: Option[PendingOp],
-    draft: Option[DraftView]
-}
-
-fn draft_of(tx: store.Tx, t: main.Tables, uid: iface.Uid, branch: String, e: iface.EntryId) ->
-    Result[Option[DraftView], iface.Refusal] {
-    let key: (iface.Uid, String, repo_kernel.EntryKey) = (clone(uid), string.from(branch),
-        repo_kernel.entry_key(clone(e)))
-    let held = store.fetch(tx, t.k.drafts, clone(key)) ?=> sf
-    let Some(row) = take held else {
-        return Ok(None)
-    }
-    let base = repo_kernel.draft_text(tx, t.k, clone(key), Base, row.base_parts) ?=> fault
-    let local = repo_kernel.draft_text(tx, t.k, clone(key), Local, row.local_parts) ?=> fault
-    let latest = repo_kernel.draft_text(tx, t.k, clone(key), Latest, row.latest_parts) ?=> fault
-    Ok(Some(DraftView(row: take row, base: take base, local: take local, latest: take latest)))
-}
-
-/// The newest outbox op on `path` that is not done.
-fn pending_of(tx: store.Tx, t: main.Tables, path: String) -> Result[Option[PendingOp],
-    iface.Refusal] {
-    let mut newest: Option[PendingOp] = None
-    let mut rows = store.lookup(tx, t.k.outbox_by_path, Included(string.from(path)), Included(
-        string.from(path))) ?=> sf
-    while let Some(((op, _n), _f)) = store.next_indexed(mut rows) ?=> sf {
-        let held = store.fetch(tx, t.k.outbox, op) ?=> sf
-        if let Some(row) = view held {
-            newest = match row.state {
-                Queued => Some(Queued(iface.OpId(n: op))),
-                Leased(_, _) => Some(Running(iface.OpId(n: op))),
-                Done(_) => None,
-                Dead(_) => Some(Failed(iface.OpId(n: op), string.from("The commit failed"))),
-            }
-        }
-    }
-    Ok(take newest)
-}
-
 pub fn entry_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String,
-    e: iface.EntryId) -> Result[EntryView, iface.Refusal] {
-    let who = who_of(tx, t, caller)?
-    let mut path = string.new()
-    let mut sha: Option[iface.Sha] = None
-    let mut text: List[Bytes] = list.new()
-    let mut pending: Option[PendingOp] = None
-    if let Some(p) = entry_path(tx, t, branch, e)? {
-        let node = store.fetch(tx, t.k.deps.mirror.tree, (string.from(branch), string.from(
-            p))) ?=> sf
-        if let Some(n) = view node {
-            sha = Some(clone(n.sha))
-            text = repo_kernel.read_parts(tx, t.k.deps.mirror, branch, p, n.parts) ?=> fault
-        }
-        pending = pending_of(tx, t, p)?
-        path = take p
-    }
-    let draft = draft_of(tx, t, who.uid, branch, e)?
-    Ok(EntryView(path: take path, sha: take sha, text: take text, pending: take pending,
-        draft: take draft))
+    e: iface.EntryId) -> Result[repo_kernel.EntryView, iface.Refusal] {
+    let now = now_of(tx, t)?
+    Ok(repo_kernel.entry_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch, clone(e)) ?=> fault)
 }
 
+/// `locale` picks the file of a fixed file with one file per locale; `None` is its default.
 pub type FileArgs: codec + send {
     branch: String,
-    name: String
+    name: String,
+    locale: Option[String]
+}
+
+fn file_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: FileArgs) -> Result[
+    repo_kernel.EntryView, iface.Refusal] {
+    let now = now_of(tx, t)?
+    Ok(repo_kernel.file_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch, a.name, clone(
+        a.locale)) ?=> fault)
 }
 
 fn file(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: FileArgs) -> Result[
-    runner.Answer[Result[EntryView, iface.Refusal]], Capacity] {
-    answer(entry_value(tx, t, caller, a.branch, File(string.from(a.name))))
-}
-
-pub type ConfigurationView: codec + send {
-    sha: Option[iface.Sha],
-    text: List[Bytes],
-    errors: List[iface.ConfigError],
-    draft: Option[DraftView]
+    runner.Answer[Result[repo_kernel.EntryView, iface.Refusal]], Capacity] {
+    answer(file_value(tx, t, caller, a))
 }
 
 fn configuration_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String) ->
-    Result[ConfigurationView, iface.Refusal] {
-    let v = entry_value(tx, t, caller, branch, Config)?
-    let row = store.fetch(tx, t.k.deps.mirror.configs, string.from(branch)) ?=> sf
-    let errors: List[iface.ConfigError] = match view row {
-        Some(r) => clone(r.errors),
-        None => list.new(),
-    }
-    let EntryView(path: _, sha: take sha, text: take text, pending: _, draft: take draft) = take v
-    Ok(ConfigurationView(sha: take sha, text: take text, errors: take errors, draft: take draft))
+    Result[repo_kernel.ConfigurationView, iface.Refusal] {
+    let now = now_of(tx, t)?
+    Ok(repo_kernel.configuration_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch) ?=> fault)
 }
 
 fn configuration(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellArgs) -> Result[
-    runner.Answer[Result[ConfigurationView, iface.Refusal]], Capacity] {
+    runner.Answer[Result[repo_kernel.ConfigurationView, iface.Refusal]], Capacity] {
     answer(configuration_value(tx, t, caller, a.branch))
 }
 

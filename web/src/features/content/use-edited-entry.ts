@@ -10,25 +10,45 @@ import {
 } from '#/features/repository/repository-context'
 import { entryData } from './entry-data'
 
-/** Collection `name`'s entry at `path`, or fixed file `name` when `path` is undefined. */
-export function useEditedEntry(name: string, path: string | undefined) {
+/**
+ * Collection `name`'s entry at `path`, or fixed file `name` when `path` is undefined: its file of
+ * `locale` when it keeps one per locale, its default one otherwise.
+ */
+export function useEditedEntry(
+  name: string,
+  path: string | undefined,
+  locale?: string,
+) {
   const { branch, configuration } = useRepository()
   const schema = configuration
     ? findContentSchema(configuration, name)
     : undefined
-  const entryId = useMemo<EntryId>(
-    () =>
-      path === undefined
-        ? { tag: 'File', value: name }
-        : { tag: 'Entry', values: [name, path] },
-    [name, path],
-  )
   // A route is either kind for its whole life, so the hook order holds.
   const view =
     path === undefined
-      ? useRepoView('file', { branch, name })
-      : useRepoView('entry.read', { branch, entry_id: entryId })
+      ? useRepoView('file', {
+          branch,
+          name,
+          locale:
+            locale === undefined
+              ? { tag: 'None' }
+              : { tag: 'Some', value: locale },
+        })
+      : useRepoView('entry.read', {
+          branch,
+          entry_id: { tag: 'Entry', values: [name, path] },
+        })
   const value = view.status === 'ready' ? view.value : undefined
+  // The view names the id its draft is kept under: `File(name)` is the fixed file in its default
+  // locale, and its file of another locale is the entry at that path (§2.5).
+  const at = path ?? (value?.id.tag === 'Entry' ? value.id.values[1] : undefined)
+  const entryId = useMemo<EntryId>(
+    () =>
+      at === undefined
+        ? { tag: 'File', value: name }
+        : { tag: 'Entry', values: [name, at] },
+    [name, at],
+  )
   const sha = value ? (some(value.sha)?.hex ?? null) : undefined
   const entry = useMemo(
     () =>

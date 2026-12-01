@@ -35,6 +35,8 @@ export interface RepositoryData {
   runnableActions: readonly string[]
   canManage: boolean
   canPush: boolean
+  /** Their role may put a file over an existing media file (§3.7 "Roles"). */
+  canReplaceMedia: boolean
   /** Only a caller on their own GitHub account sees GitHub links and history. */
   canViewGitHub: boolean
 }
@@ -113,6 +115,7 @@ export function repositoryData(
     runnableActions: shell.permissions.runnable,
     canManage: shell.permissions.manage,
     canPush: shell.permissions.push,
+    canReplaceMedia: shell.permissions.media.replace,
     canViewGitHub: user,
   }
 }

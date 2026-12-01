@@ -43,7 +43,7 @@ function FixedFileEditor() {
   const params = useRepositoryCoordinates(Route.useParams())
   const search = Route.useSearch()
   useRepositoryResource(params.name, 'file')
-  const edited = useEditedEntry(params.name, undefined)
+  const edited = useEditedEntry(params.name, undefined, search.locale)
   if (!edited.schema) throw notFound()
   if (edited.view.status === 'refused' || edited.view.status === 'ended')
     return (

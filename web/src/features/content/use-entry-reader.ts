@@ -17,13 +17,11 @@ export function useEntryReader() {
     async (name: string, path: string) => {
       const schema = configuration && findContentSchema(configuration, name)
       if (!schema) throw new Error(`${name} was not found`)
-      const view =
-        schema.type === 'file'
-          ? await read('file', { branch, name })
-          : await read('entry.read', {
-              branch,
-              entry_id: { tag: 'Entry', values: [name, path] },
-            })
+      // A fixed file's file of one locale is the entry at that path (§2.5).
+      const view = await read('entry.read', {
+        branch,
+        entry_id: { tag: 'Entry', values: [name, path] },
+      })
       const sha = some(view.sha)?.hex ?? null
       return entryData(
         configuration!,

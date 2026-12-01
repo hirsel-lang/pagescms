@@ -2,9 +2,8 @@
 // one record argument; a view's value and a call's reply are `Result[T, Refusal]`. Every view
 // is `query_as` the bound Caller, so none takes a user. Hand-written until `places/repo`
 // exists (see ./iface.ts). A lane that builds a page owns the value types of the entries it
-// reads and fills them in here: the page and row shapes follow the kernel's (`kernel/repo`), and the
-// view values the kernels do not build yet (`shell`, `entry`, `file`, `configuration`,
-// `actions`) follow §2.5's "Returns" column.
+// reads and fills them in here: the page, row and view shapes follow the kernel's (`kernel/repo`),
+// and the view value the kernels do not build yet (`actions`) follows §2.5's "Returns" column.
 import type {
   ActionContext,
   ActionRunRow,
@@ -79,12 +78,16 @@ export type Order = { tag: 'Asc' } | { tag: 'Desc' }
 /** Text held as `file_parts` / `draft_parts` rows of at most `PART_MAX` bytes, in order. */
 export type Parts = Uint8Array[]
 
-/** What the caller may do on this repository (the kernel's policy decision, §2.5). */
+/** What the caller may do on this repository: their capability set (§3.7 "Roles"). */
 export interface Permissions {
   /** Edit `.pages.yml`, manage the cache and collaborators. */
   manage: boolean
   /** Push access of the caller's own GitHub account (`source = User`). */
   push: boolean
+  /** What their role allows on entries the configuration lets anyone change. */
+  entry: { create: boolean; update: boolean; rename: boolean; delete: boolean }
+  /** The same for media; `write` without `replace` uploads new files only. */
+  media: { write: boolean; replace: boolean; rename: boolean; delete: boolean }
   /** The configured actions this caller may run. */
   runnable: string[]
 }
@@ -166,6 +169,11 @@ export type PendingOp =
 
 /** The `entry` and `file` views: the mirror's text of one path (the caller's draft is §5.5's). */
 export interface EntryView {
+  /**
+   * The id the entry is drafted and saved under. It is the id asked for, except for a fixed
+   * file in a locale other than its default, which is `Entry(name, path)`.
+   */
+  id: EntryId
   path: string
   /** `None` for a `New` entry and for a path the mirror does not hold. */
   sha: Option<Sha>
@@ -228,7 +236,11 @@ export interface RepoViews {
     args: { branch: string; entry_id: EntryId }
     value: EntryView & WithDraft
   }
-  file: { args: { branch: string; name: string }; value: EntryView & WithDraft }
+  file: {
+    /** `locale`: which file of a fixed file kept one per locale; `None` is its default. */
+    args: { branch: string; name: string; locale: Option<string> }
+    value: EntryView & WithDraft
+  }
   'media.list': {
     args: { branch: string; name: string; folder: string } & Paging
     value: MediaPage

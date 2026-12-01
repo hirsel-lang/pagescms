@@ -125,21 +125,17 @@ export interface MediaUploadInput {
  * the folder's listing, the Directory's conflict answers are what the conflict dialog knows.
  */
 export function useMediaUpload(name: string) {
-  const { repoId, branch } = useRepository()
+  const { repoId, branch, canReplaceMedia } = useRepository()
   return useCallback(
     (input: MediaUploadInput) =>
-      uploadMediaFiles({ repoId, branch, name }, input),
-    [repoId, branch, name],
+      uploadMediaFiles({ repoId, branch, name }, canReplaceMedia, input),
+    [repoId, branch, name, canReplaceMedia],
   )
-}
-
-const unlisted: UploadDirectory = {
-  entries: [],
-  media: { capabilities: { replace: true } },
 }
 
 async function uploadMediaFiles(
   route: { repoId: string; branch: string; name: string },
+  replace: boolean,
   {
     notificationId,
     extensions,
@@ -200,7 +196,10 @@ async function uploadMediaFiles(
       rename,
       resolveConflict,
       checkActive,
-      loadDirectory: async () => unlisted,
+      loadDirectory: async () => ({
+        entries: [],
+        media: { capabilities: { replace } },
+      }),
       start(file, index) {
         toast.loading(`Uploading ${index + 1} of ${values.length} files…`, {
           id: notification,

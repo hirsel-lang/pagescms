@@ -86,6 +86,7 @@ import { MediaDragOverlay } from './media-drag-overlay'
 import { MediaGridEntry, MediaTableRow } from './media-entry'
 import { mediaEntries, parentMediaPath } from './media-model'
 import { MediaUploadError, useMediaUpload } from './media-upload'
+import { useRepository } from '#/features/repository/repository-context'
 
 import type { CollisionDetection, DragEndEvent } from '@dnd-kit/core'
 import type { MediaDirectoryData, MediaEntry, MediaView } from './media-model'
@@ -211,6 +212,7 @@ export function MediaBrowser({
   const folderView = useMediaDirectory(coordinates.name, pageScope, page)
   const operations = useMediaOperations(coordinates.name, folderView.view)
   const upload = useMediaUpload(coordinates.name)
+  const { canReplaceMedia } = useRepository()
   // While the next folder or page loads, the previous one stays on screen (inert).
   const shown = useRef<MediaDirectoryData | undefined>(undefined)
   if (folderView.data) shown.current = folderView.data
@@ -433,7 +435,7 @@ export function MediaBrowser({
             ? {
                 entries: data?.entries ?? [],
                 media: {
-                  capabilities: { replace: true },
+                  capabilities: { replace: canReplaceMedia },
                   rename: data?.media.rename,
                 },
               }
