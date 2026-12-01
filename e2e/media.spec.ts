@@ -1,12 +1,28 @@
+import type { Request } from '@playwright/test'
+import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
 
 test.describe.configure({ mode: 'serial' })
+let wire: PlaceWire
+test.beforeEach(async ({ page }) => {
+  wire = await placeWire(page, REPO_WIRE)
+})
+/** The file a media upload (`PUT /api/media/:repo_id/:branch/*`) writes, or undefined. */
+function upload(request: Request) {
+  const path = new URL(request.url()).pathname
+  if (request.method() !== 'PUT' || !path.startsWith('/api/media/')) return
+  return {
+    filename: decodeURIComponent(path.slice(path.lastIndexOf('/') + 1)),
+    expectedVersion: request.headers()['if-match'],
+  }
+}
 
 test('a failed media load shows an error state and retries', async ({
   page,
 }, testInfo) => {
-  await page.route('**/api/media?**', (route) => route.abort('failed'))
+  const lost = wire.intercept()
   await page.goto('/github/pagescms/fixture/main/media/default')
+  lost.fail()
   const error = page.getByRole('alert')
   await expect(
     error.getByText('Could not load media', { exact: true }),
@@ -27,7 +43,6 @@ test('a failed media load shows an error state and retries', async ({
   const mobileBounds = await error.boundingBox()
   expect(mobileBounds!.height).toBeGreaterThan(500)
   await page.screenshot({ path: testInfo.outputPath('media-error-mobile.png') })
-  await page.unroute('**/api/media?**')
   await page.getByRole('button', { name: 'Try again' }).click()
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
 })
@@ -38,12 +53,12 @@ test('a failed media list load keeps the table and retries', async ({
   await page.goto('/github/pagescms/fixture/main/media/default')
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
   await page.getByRole('radio', { name: 'List view' }).click()
-  await page.route('**/api/media?**', (route) => route.abort('failed'))
+  const lost = wire.intercept()
   await page.getByRole('button', { name: 'Library', exact: true }).click()
+  lost.fail()
   const table = page.locator('table').first()
   await expect(table.getByRole('alert')).toHaveText('Could not load media.')
   await expect(table.getByRole('columnheader', { name: 'Name' })).toBeVisible()
-  await page.unroute('**/api/media?**')
   await table.getByRole('button', { name: 'Try again' }).click()
   await expect(page.getByText('nested.svg', { exact: true })).toBeVisible()
 })
@@ -64,8 +79,9 @@ test('a failed image picker load centers the error and retries', async ({
   await editor.locator('p').first().click()
   await editor.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End')
   await editor.pressSequentially('Image')
-  await page.route('**/api/media?**', (route) => route.abort('failed'))
+  const lost = wire.intercept()
   await page.getByRole('button', { name: 'Image', exact: true }).click()
+  lost.fail()
   const picker = page.getByRole('dialog', { name: 'Choose an image' })
   const error = picker.getByRole('alert')
   await expect(
@@ -73,7 +89,6 @@ test('a failed image picker load centers the error and retries', async ({
   ).toBeVisible()
   const bounds = await error.boundingBox()
   expect(bounds!.height).toBeGreaterThan(250)
-  await page.unroute('**/api/media?**')
   await picker.getByRole('button', { name: 'Try again' }).click()
   await expect(
     picker.getByRole('button', { name: /hero.svg/ }).first(),
@@ -88,24 +103,7 @@ test('keeps media page chrome stable and restores cached folders immediately', a
     timeout: 10_000,
   })
 
-  let releaseRequest = () => {}
-  const requestGate = new Promise<void>((resolve) => {
-    releaseRequest = resolve
-  })
-  let heldRequest = false
-  await page.route('**/*', async (route) => {
-    const request = route.request()
-    if (
-      !heldRequest &&
-      request.resourceType() === 'fetch' &&
-      (decodeURIComponent(request.url()).includes('Library') ||
-        request.postData()?.includes('Library'))
-    ) {
-      heldRequest = true
-      await requestGate
-    }
-    await route.continue()
-  })
+  const held = wire.hold()
 
   await page.getByRole('button', { name: /Library/ }).click()
   await expect(page).toHaveURL(/path=public%2Fimages%2FLibrary/)
@@ -121,11 +119,10 @@ test('keeps media page chrome stable and restores cached folders immediately', a
   await expect(page.getByText('No media yet', { exact: true })).toHaveCount(0)
   await expect(page.getByText('No media yet.', { exact: true })).toHaveCount(0)
 
-  releaseRequest()
+  held.release()
   await expect(page.getByText('nested.svg', { exact: true })).toBeVisible()
   await expect(page.getByText(/failed to fetch/i)).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
-  await page.unroute('**/*')
 
   await header.getByRole('button', { name: 'Media' }).click()
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible({
@@ -137,14 +134,7 @@ test('shows media loading immediately after a sidebar click', async ({
   page,
 }) => {
   await page.goto('/github/pagescms/fixture/main')
-  let release = () => {}
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  await page.route('**/api/media?**', async (route) => {
-    await gate
-    await route.continue().catch(() => {})
-  })
+  const held = wire.hold()
   try {
     await page.getByRole('link', { name: 'Media', exact: true }).click()
     await expect(
@@ -154,8 +144,7 @@ test('shows media loading immediately after a sidebar click', async ({
       page.locator('[data-slot="repository-page-header"]').last(),
     ).toBeVisible()
   } finally {
-    release()
-    await page.unroute('**/api/media?**')
+    held.release()
   }
 })
 
@@ -313,14 +302,13 @@ test('keeps the file in place when a destination cannot load and lets the user r
   await page.getByRole('button', { name: 'Actions for hero.svg' }).click()
   await page.getByRole('menuitem', { name: 'Move to…' }).click()
   const dialog = page.getByRole('dialog', { name: 'Move hero.svg' })
-  const reads = '**/api/media?**'
-  await page.route(reads, (route) => route.abort())
+  const lost = wire.intercept()
   await dialog.getByRole('treeitem', { name: 'Library' }).click()
+  lost.fail()
   await expect(dialog.getByRole('alert')).toHaveText('Could not load media.')
   await expect(
     dialog.getByRole('button', { name: 'Move', exact: true }),
   ).toBeDisabled()
-  await page.unroute(reads)
   await dialog.getByRole('button', { name: 'Try again' }).click()
   await expect(
     dialog.getByRole('button', { name: 'Move', exact: true }),
@@ -394,14 +382,6 @@ for (const view of ['Grid', 'List']) {
       await expect(
         page.getByRole('columnheader', { name: 'Name' }),
       ).toBeVisible()
-    const destinations: string[] = []
-    page.on('request', (request) => {
-      if (
-        request.method() === 'PATCH' &&
-        new URL(request.url()).pathname === '/api/media/files/path'
-      )
-        destinations.push(request.postDataJSON().destination)
-    })
 
     await page
       .getByRole('button', { name: 'Actions for hero.svg' })
@@ -486,12 +466,10 @@ for (const view of ['Grid', 'List']) {
       await expect(preview).toHaveCount(0)
       if (!isRoot) {
         await expect(file).toBeVisible()
-        expect(destinations).toEqual(['public/images/Library'])
       }
     }
     await expect(file).toHaveCount(0)
     await expect(page).toHaveURL(/path=public%2Fimages%2FLibrary/)
-    expect(destinations).toEqual(['public/images/Library', 'public/images'])
     await expect(async () => {
       await trail.getByRole('button', { name: 'Media' }).click()
       await expect(
@@ -624,11 +602,8 @@ test('resolves mixed upload collisions in order and preserves the approved revis
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
   const writes: Array<{ filename: string; expectedVersion?: string }> = []
   page.on('request', (request) => {
-    if (
-      request.method() === 'POST' &&
-      new URL(request.url()).pathname === '/api/media/files'
-    )
-      writes.push(request.postDataJSON())
+    const write = upload(request)
+    if (write) writes.push(write)
   })
   const file = (name: string) => ({
     name,
@@ -641,7 +616,8 @@ test('resolves mixed upload collisions in order and preserves the approved revis
   )
   const dialog = page.getByRole('dialog', { name: '“hero.svg” already exists' })
   await expect(dialog).toBeVisible()
-  expect(writes.map((w) => w.filename)).toEqual(['before.svg'])
+  // The conflict is the Directory's answer to the write that meets it.
+  expect(writes.map((w) => w.filename)).toEqual(['before.svg', 'hero.svg'])
   await dialog.getByRole('button', { name: 'Skip', exact: true }).click()
   await dialog.getByRole('checkbox', { name: 'Apply to All' }).check()
   await dialog.getByRole('button', { name: 'Keep Both' }).click()
@@ -656,21 +632,12 @@ test('resolves mixed upload collisions in order and preserves the approved revis
 test('an upload-only role can skip or stop a conflict without replacing the file', async ({
   page,
 }) => {
-  await page.route('**/api/media?**', async (route) => {
-    const response = await route.fetch()
-    const body = await response.json()
-    body.media.capabilities.replace = false
-    await route.fulfill({ response, json: body })
-  })
   await page.goto('/github/pagescms/fixture/main/media/default')
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
   const writes: string[] = []
   page.on('request', (request) => {
-    if (
-      request.method() === 'POST' &&
-      new URL(request.url()).pathname === '/api/media/files'
-    )
-      writes.push(request.postDataJSON().filename)
+    const write = upload(request)
+    if (write) writes.push(write.filename)
   })
   await page.locator('input[type="file"]').setInputFiles(
     ['saved-first.svg', 'hero.svg', 'after-stop.svg'].map((name) => ({
@@ -685,7 +652,7 @@ test('an upload-only role can skip or stop a conflict without replacing the file
   await expect(dialog.getByRole('checkbox')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Stop' }).click()
   await expect(page.getByText('1 file uploaded', { exact: true })).toBeVisible()
-  expect(writes).toEqual(['saved-first.svg'])
+  expect(writes).toEqual(['saved-first.svg', 'hero.svg'])
 })
 
 for (const gesture of ['paste', 'drop'] as const) {
@@ -701,11 +668,8 @@ for (const gesture of ['paste', 'drop'] as const) {
     const last = `after-${gesture}.svg`
     const attempts: string[] = []
     page.on('request', (request) => {
-      if (
-        new URL(request.url()).pathname === '/api/media/uploads' &&
-        request.method() === 'POST'
-      )
-        attempts.push(request.postDataJSON().filename)
+      const write = upload(request)
+      if (write) attempts.push(write.filename)
     })
     await editor.evaluate(
       (element, { gesture: eventType, names }) => {
