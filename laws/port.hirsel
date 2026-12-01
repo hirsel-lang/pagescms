@@ -1,0 +1,64 @@
+// What the sim asks of the two kernels (docs/DESIGN.md §2.9). The sim plays both shells: it
+// runs one input in one `store.run`, carries every effect the kernel returns, and hands each
+// answer back under its ticket. `kernels.hirsel` maps these inputs to the kernels' own entry
+// points; nothing else in `laws/` names a kernel function.
+//
+// A browser request carries a number `req` the sim chose. A request that needs an answer from
+// outside (GitHub, a Repo, the host) ends later with one note under the same `req`; one the
+// kernel refuses at once ends with `Error(Refused(..))` from the step itself.
+/// Deployment facts the Directory shell reads at start (§2.4 `settings`, §2.9 `Seed`).
+pub type DirConfig: codec + send {
+    issuer: String,
+    origin: String,
+    directory_store: Bytes,
+    genesis_key: Bytes,
+    admin_emails: List[String]
+}
+
+/// The GitHub callback of a sign-in (§3.4): `code` is GitHub's and `verifier` the PKCE verifier
+/// the flow began with; `sid` is the new session id and `uid` the id a new user gets, both from
+/// the shell's `Random`.
+pub type SignIn: codec + send {
+    req: u64,
+    sid: String,
+    uid: iface.Uid,
+    code: String,
+    verifier: String
+}
+
+/// `Start` is every process start: the kernel re-arms from its rows. `Open(req, sid, owner,
+/// name)` is `repos.open` (§2.6 step 1) and `Token(req, sid, repo)` is `GET /api/token` for
+/// that repository's Place (step 2). `RevokeUser(req, sid, uid)` is `admin.revoke_user`.
+/// `Hook` is a verified, normalized delivery (§2.8). `Tick` is a `Wake` coming due.
+pub type DirIn: send = Start(DirConfig) | SignIn(SignIn) | Open(u64, String, String, String)
+    | Token(u64, String, iface.RepoId) | RevokeUser(u64, String, iface.Uid) | Hook(iface.Event)
+    | Answer(iface.Ticket, iface.Answer) | Tick
+
+/// How a request ended. `Minted(req, uid, audience, expires_ms)` is the scoped token the shell
+/// mints (§2.6 step 2): its subject, its one audience and its expiry.
+pub type DirNote: send = SignedIn(u64, iface.Uid) | Opened(u64, iface.RepoId, iface.PlaceKey,
+    iface.Source) | Minted(u64, iface.Uid, iface.PlaceKey, u64) | Refused(u64, iface.Refusal)
+
+pub type DirOut: send {
+    effects: List[iface.DirectoryEffect],
+    notes: List[DirNote]
+}
+
+/// Two browser calls of a Repo (§2.5): one that only writes the caller's own rows and one that
+/// enqueues an outbox op. `Visit(branch, entry, title)`; `FolderCreate(branch, path)`.
+pub type BrowserCall: send = Visit(String, iface.EntryId, String) | FolderCreate(String, String)
+
+/// `Start` is every process start, with the seed the host grants (§2.9): genesis on an empty
+/// store. `Entry` is a Directory-only entry, already bound from a Directory bearer. `Browser`
+/// is a call by the Caller whose token subject is the `Uid`. `Tick` is a `Wake` coming due.
+pub type RepoIn: send = Start(iface.Seed) | Entry(iface.RepoCall) | Browser(iface.Uid, BrowserCall)
+    | Tick
+
+/// `reply` is set for an `Entry`.
+pub type RepoOut: send {
+    reply: Option[iface.RepoReply],
+    effects: List[iface.RepoEffect]
+}
+
+/// `Unlanded` names an entry point no kernel has yet: the laws that need it are red.
+pub type PortError: send = Refused(iface.Refusal) | Store(store.Error) | Unlanded(String)

@@ -1,0 +1,79 @@
+// The laws that need both kernels (docs/DESIGN.md §6.4 L1), as cases of the one sim in
+// `sim.hirsel`. Each law owns 64 seeds and requires that its own situation arose in them, so a
+// law cannot pass on schedules that never reach it. The oracles are the sim's own records of
+// what crossed the wire and the GitHub model's access lists, never a kernel's rows.
+const SEEDS: u64 = 64
+
+fn reached(n: u64, what: String) -> Result[(), String] {
+    if n == 0 {
+        let mut m = string.from(what)
+        string.push(mut m, ": no schedule reached it")
+        return Error(take m)
+    }
+    Ok(())
+}
+
+fn sized(revokes: bool, hooks: bool) -> Shape {
+    Shape(browsers: 4, repos: 3, revokes: revokes, hooks: hooks, calm_ms: 1200000, end_ms: 2400000,
+        children: 8)
+}
+
+/// Bug: a revoked user keeps working. The Directory mints a token for a request made after
+/// the revoke; it sends `revoke` with a version no newer than the admission it sent before,
+/// so the Repo ignores it; or the Repo lets an `admit` that arrives after the `revoke` grant
+/// again. Access ends at the Repo's commit of the `revoke`, and when the Directory cannot
+/// reach the Repo it ends at the expiry of the last token minted before the revoke (§2.6).
+/// Oracle: the times at which the sim's wire delivered each `revoke`, the tokens the sim's
+/// Runner model holds, and the calls that committed.
+@test
+fn revocation_is_bounded() -> Result[(), String] waits {
+    let mut late: u64 = 0
+    let mut before: u64 = 0
+    for seed in 1000u64 .. 1000 + SEEDS {
+        let r = play(seed, sized(true, false))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.revocation)?
+        late += r.after_revoke
+        before += r.before_revoke
+    }
+    reached(late, "revocation_is_bounded, a call after the revoke was applied")?
+    reached(before, "revocation_is_bounded, a call while the revoke was on its way")
+}
+
+/// Bug: admission to one repository opens another. The Directory decides admission per user
+/// and not per repository, mints a token whose audience is another Repo's Place, or gives a
+/// token a subject other than its user. Oracle: the GitHub model's push lists and the
+/// `PlaceKey` the host model gave each repository.
+@test
+fn token_audience_is_one_repo() -> Result[(), String] waits {
+    let mut denied: u64 = 0
+    let mut strayed: u64 = 0
+    let mut commits: u64 = 0
+    for seed in 2000u64 .. 2000 + SEEDS {
+        let r = play(seed, sized(false, false))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.audience)?
+        denied += r.denied
+        strayed += r.strayed
+        commits += r.commits
+    }
+    reached(commits, "token_audience_is_one_repo, a call that committed")?
+    reached(denied, "token_audience_is_one_repo, a token asked for a repository out of reach")?
+    reached(strayed, "token_audience_is_one_repo, a call at a Repo other than the token's")
+}
+
+/// Bug: a Repo holds work nobody comes for. The Directory forgets that a Repo may have work
+/// after a crash, a lost claim or a lease that ran out, or stops asking while an admitted
+/// user can still enqueue. Oracle: every `Queue` effect a Repo returned, against the `Work`
+/// answers its `claim` entry gave.
+@test
+fn work_is_never_stranded() -> Result[(), String] waits {
+    let mut queued: u64 = 0
+    for seed in 3000u64 .. 3000 + SEEDS {
+        let r = play(seed, sized(false, true))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.stranded)?
+        queued += r.queued
+    }
+    reached(queued, "work_is_never_stranded, a queued item")
+}

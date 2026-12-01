@@ -1,2 +1,1149 @@
 // The sim: one Directory kernel and N Repo kernels on a virtual clock (docs/DESIGN.md §2.9).
-// Written by lane L1.
+//
+// Every kernel has its own `memory@1` store. The sim is both Place shells and everything
+// outside them: it runs one kernel input in one `store.run`, keeps the effects a Directory
+// step returned until each is answered, and carries them over a wire that delays, loses and
+// reorders. A seeded generator picks the browsers' requests, the delays, the losses, the
+// Repos that cannot be reached and the crashes. A crash throws away what a shell held in
+// memory (answers on their way back, the wake time); the rows and the unanswered effects are
+// all that continue, and the restarted shell sends those effects again.
+//
+// Outside the kernels are models written from what their specifications say, never from the
+// kernels: the host's `places.ensure` (docs/spec/launch.md "Place classes" and CAP-5 at the
+// frozen S1 spec 18c5fa03), the Runner's scoped-token binding (§2.6 step 3), mail, and GitHub.
+//
+// GitHub is `models/github.hirsel`: it answers every `GitHub` and `Token` effect and makes the
+// webhook bodies, which the sim delivers to the Directory.
+//
+// Seams for the other lanes: `kernels.hirsel` is the only file that names a kernel function;
+// `Report` is what a law reads; a new law is a new field of `Report` set in `note_*`.
+const SECOND: u64 = 1000
+
+const MINUTE: u64 = 60000
+
+/// How long the shell waits for an answer before it reports a transport failure.
+const CALL_TIMEOUT_MS: u64 = 10000
+
+/// `host.places.key_bytes` and `host.places.seed_bytes`, as this sim's host sets them.
+const KEY_BYTES: u32 = 64
+
+const SEED_BYTES: u32 = 4096
+
+pub type Rng {
+    s: u64
+}
+
+// splitmix64
+fn draw(mut g: Rng) -> u64 {
+    g.s = int.wrapping_add(g.s, 0x9e3779b97f4a7c15u64)
+    let a = int.wrapping_mul(g.s ^ (g.s >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+fn under(mut g: Rng, n: u64) -> u64 {
+    draw(mut g) % n
+}
+
+fn chance(mut g: Rng, percent: u64) -> bool {
+    under(mut g, 100) < percent
+}
+
+fn text_of(prefix: String, n: u64) -> String {
+    let mut out = string.from(prefix)
+    string.push_u64(mut out, n)
+    take out
+}
+
+/// `count` characters of `alphabet`, drawn.
+fn drawn_text(mut g: Rng, alphabet: String, count: u64) -> String {
+    let letters = string.as_bytes(alphabet)
+    let mut raw: Bytes = list.new()
+    for _ in 0u64 .. count {
+        list.push(mut raw, letters[under(mut g, list.len(letters))])
+    }
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn encoded_seed(seed: iface.Seed) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Seed]), seed, mut raw))
+    take raw
+}
+
+fn encoded_item(item: iface.DirectoryItem) -> Bytes {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.DirectoryItem]), item,
+        mut raw))
+    take raw
+}
+
+// ---- Who can reach what ------------------------------------------------------------------------
+/// The access the schedule gave, kept apart from the GitHub model that enforces it: account
+/// `i` is GitHub user `1000 + i` with login `u<i>`, repository `r` is `5000 + r`, `site<r>`.
+type Truth {
+    owners: List[u64],
+    /// Per repository, the accounts with push access.
+    pushers: List[List[u64]]
+}
+
+fn can_push(t: Truth, account: u64, repo: u64) -> bool {
+    list.contains(t.pushers[repo], account)
+}
+
+fn user_id(account: u64) -> u64 {
+    1000 + account
+}
+
+fn repo_number(repo: u64) -> u64 {
+    5000 + repo
+}
+
+// ---- The world ---------------------------------------------------------------------------------
+/// One class child: a row of the host's catalog and the Repo that runs on its store.
+type Place {
+    app_key: String,
+    seed: Bytes,
+    repo: iface.RepoId,
+    key: iface.PlaceKey,
+    t: RepoTables,
+    wake_ms: Option[u64],
+    /// Until then no call of the Directory reaches this Repo; browsers still do.
+    dark_until_ms: u64
+}
+
+/// A scoped token as the Runner sees it (§2.6 step 3): subject, one audience, expiry.
+type Token {
+    uid: iface.Uid,
+    audience: iface.PlaceKey,
+    expires_ms: u64
+}
+
+type Browser {
+    account: u64,
+    sid: String,
+    uid: Option[iface.Uid],
+    tokens: List[Token],
+    /// When an admin revoked this user.
+    revoked_ms: Option[u64]
+}
+
+type Asked = AskSignIn | AskOpen(u64) | AskToken(u64) | AskRevoke(u64)
+
+type Request {
+    req: u64,
+    browser: u64,
+    asked: Asked,
+    at_ms: u64
+}
+
+/// An effect the Directory returned and has no answer to yet. `sent` counts its sends: an
+/// answer to an earlier send is dropped.
+type Pending {
+    effect: iface.DirectoryEffect,
+    sent: u64
+}
+
+type Wire = Outward(iface.DirectoryEffect) | Homeward(iface.Ticket, iface.Answer) | Hooked(
+    iface.Event)
+
+type Flight {
+    at_ms: u64,
+    sent: u64,
+    wire: Wire
+}
+
+/// An item a Repo queued. `place` is the Repo's position in `places`.
+type Queued {
+    place: u64,
+    item: Bytes,
+    at_ms: u64,
+    /// The send of the `claim` whose answer last offered it.
+    offered: Option[u64],
+    claimed: bool
+}
+
+/// When a `Revoke` of this user was applied by this Repo.
+type Delivered {
+    browser: u64,
+    place: u64,
+    at_ms: u64
+}
+
+/// What the laws read. Each `Option[String]` is the first breach of one law; the counts say
+/// how often a schedule reached the situation a law is about.
+pub type Report {
+    /// The port has no kernel entry for an input the schedule needed.
+    unlanded: Option[String],
+    revocation: Option[String],
+    audience: Option[String],
+    stranded: Option[String],
+    mints: u64,
+    /// Calls that committed in a Repo.
+    commits: u64,
+    /// Token requests for a repository the user cannot reach that were refused.
+    denied: u64,
+    /// Calls a user sent to a Repo while holding only tokens of other Repos.
+    strayed: u64,
+    /// Calls a revoked user sent with a token that had not expired, after the Repo applied
+    /// the `Revoke` and while it had not.
+    after_revoke: u64,
+    before_revoke: u64,
+    queued: u64,
+    claimed: u64
+}
+
+pub type Shape {
+    browsers: u64,
+    repos: u64,
+    /// An admin revokes one user halfway through.
+    revokes: bool,
+    /// Pushes arrive as webhooks.
+    hooks: bool,
+    /// Losses, crashes and unreachable Repos stop at `calm_ms`; requests stop there too.
+    calm_ms: u64,
+    end_ms: u64,
+    /// The class bound of the host.
+    children: u32
+}
+
+type World {
+    now_ms: u64,
+    calm_ms: u64,
+    dir_t: DirTables,
+    dir_wake_ms: Option[u64],
+    config: DirConfig,
+    places: List[Place],
+    children: u32,
+    pending: List[Pending],
+    sends: u64,
+    flights: List[Flight],
+    gh: GitHub,
+    truth: Truth,
+    browsers: List[Browser],
+    requests: List[Request],
+    next_req: u64,
+    queued: List[Queued],
+    delivered: List[Delivered],
+    report: Report
+}
+
+type Act = SignIn(u64) | Open(u64, u64) | AskToken(u64, u64) | Call(u64, u64, bool) | Revoke(u64)
+    | Push(u64) | Dark(u64, u64)
+
+type Beat {
+    at_ms: u64,
+    act: Act
+}
+
+fn seeded(seed: u64, what: String) -> String {
+    let mut out = text_of("seed ", seed)
+    string.push(mut out, ": ")
+    string.push(mut out, what)
+    take out
+}
+
+fn breach(mut slot: Option[String], what: String) {
+    if let None = slot {
+        slot = Some(string.from(what))
+    }
+}
+
+fn open_store() -> store.Db {
+    let (c, _hand) = provide.clock(0u64, 0u64)
+    let r = provide.random(5)
+    result.unwrap(store.memory(c, r, store.writer_opening(Memory, 67108864u64,
+        store.default_settings())))
+}
+
+fn lag(mut g: Rng) -> u64 {
+    if chance(mut g, 85) {
+        1 + under(mut g, 300)
+    } else {
+        under(mut g, CALL_TIMEOUT_MS - 1)
+    }
+}
+
+fn due(at: Option[u64], now_ms: u64) -> bool {
+    match at {
+        Some(x) => x <= now_ms,
+        None => false,
+    }
+}
+
+fn calm(w: World) -> bool {
+    w.now_ms >= w.calm_ms
+}
+
+fn sooner(a: Option[u64], b: u64) -> Option[u64] {
+    match a {
+        Some(x) => Some(if b < x {
+            b
+        } else {
+            x
+        }),
+        None => Some(b),
+    }
+}
+
+fn ticket_in(effect: iface.DirectoryEffect) -> Option[iface.Ticket] {
+    match effect {
+        EnsureRepo(t, _) => Some(clone(t)),
+        CallRepo(t, _, _) => Some(clone(t)),
+        GitHub(t, _) => Some(clone(t)),
+        Token(t, _) => Some(clone(t)),
+        SendMail(t, _) => Some(clone(t)),
+        Wake(_) => None,
+    }
+}
+
+/// The answer the shell gives when it read no response.
+fn silence(effect: iface.DirectoryEffect) -> iface.Answer {
+    match effect {
+        EnsureRepo(_, _) => Ensured(Error(Unavailable)),
+        CallRepo(_, _, _) => Repo(Error(Unreachable("timed out"))),
+        GitHub(_, _) => GitHub(Error("timed out")),
+        Token(_, _) => Token(Error("timed out")),
+        _ => Mailed(Retry("timed out")),
+    }
+}
+
+// ---- Running a kernel --------------------------------------------------------------------------
+type DirEnv: send {
+    t: DirTables,
+    now_ms: u64,
+    input: DirIn
+}
+
+fn dir_tx(mut tx: store.Tx, e: DirEnv) -> Result[DirOut, PortError] {
+    dir_step(mut tx, e.t, e.now_ms, e.input)
+}
+
+type RepoEnv: send {
+    t: RepoTables,
+    now_ms: u64,
+    input: RepoIn
+}
+
+fn repo_tx(mut tx: store.Tx, e: RepoEnv) -> Result[RepoOut, PortError] {
+    repo_step(mut tx, e.t, e.now_ms, e.input)
+}
+
+fn refusal_of(mut w: World, take why: PortError) -> iface.Refusal {
+    match take why {
+        Refused(take r) => take r,
+        Store(_) => fail("a kernel step failed in its store"),
+        Unlanded(what) => {
+            breach(mut w.report.unlanded, what)
+            Unavailable("unlanded")
+        },
+    }
+}
+
+/// Why a kernel step ended without committing or refusing: a trap in the kernel names its kind.
+fn stopped[R, A](whose: String, outcome: store.Outcome[R, A]) -> String {
+    let mut out = string.from("a ")
+    string.push(mut out, whose)
+    string.push(mut out, " step ")
+    match outcome {
+        Failed(f) => match f {
+            Raised(causes) => {
+                string.push(mut out, "trapped")
+                for cause in causes {
+                    match cause.kind {
+                        Overflow => string.push(mut out, ": overflow"),
+                        Bounds => string.push(mut out, ": index out of bounds"),
+                        Division => string.push(mut out, ": division"),
+                        Unwrap => string.push(mut out, ": unwrap"),
+                        Fail(text) => {
+                            string.push(mut out, ": ")
+                            string.push(mut out, text)
+                        },
+                        Capacity(_) => string.push(mut out, ": out of memory"),
+                        OutOfTime => string.push(mut out, ": out of time"),
+                        _ => string.push(mut out, ": stopped"),
+                    }
+                }
+            },
+            Conflict(text) => string.push(mut out, text),
+            Drift(text) => string.push(mut out, text),
+        },
+        Refused(_) => string.push(mut out, "was refused by its store for capacity"),
+        Stopped(_) => string.push(mut out, "ran out of time"),
+        _ => string.push(mut out, "ended"),
+    }
+    take out
+}
+
+/// Sends an effect: it is lost, or it flies and arrives.
+fn send(mut w: World, mut g: Rng, effect: iface.DirectoryEffect, sent: u64) {
+    if !calm(w) && chance(mut g, 4) {
+        let Some(take ticket) = ticket_in(effect) else {
+            return
+        }
+        list.push(mut w.flights, Flight(at_ms: w.now_ms + CALL_TIMEOUT_MS, sent: sent,
+            wire: Homeward(take ticket, silence(effect))))
+        return
+    }
+    list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g), sent: sent, wire: Outward(clone(
+        effect))))
+}
+
+/// Takes what a Directory step returned: the effects become rows of the shell and go out.
+fn dir_route(mut w: World, mut g: Rng, take out: DirOut) {
+    let DirOut(effects: take effects, notes: take notes) = take out
+    for e in effects {
+        if let Wake(at) = e {
+            w.dir_wake_ms = sooner(w.dir_wake_ms, at)
+            continue
+        }
+        w.sends += 1
+        list.push(mut w.pending, Pending(effect: clone(e), sent: w.sends))
+        send(mut w, mut g, e, w.sends)
+    }
+    for n in notes {
+        note(mut w, n)
+    }
+}
+
+/// One Directory step. `Some(refusal)` when the kernel refused the input.
+fn dir_run(mut w: World, mut g: Rng, mut db: store.Db, take input: DirIn) -> Option[
+    iface.Refusal] waits {
+    let env = DirEnv(t: clone(w.dir_t), now_ms: w.now_ms, input: take input)
+    match result.unwrap(store.run(mut db, None, env, dir_tx)) {
+        Committed(take done) => {
+            let store.Done(value: take out, ..) = take done
+            dir_route(mut w, mut g, take out)
+            None
+        },
+        Aborted(take undone) => {
+            let store.Undone(value: take why, ..) = take undone
+            Some(refusal_of(mut w, take why))
+        },
+        take other => fail(stopped("Directory", other)),
+    }
+}
+
+fn repo_route(mut w: World, at: u64, effects: List[iface.RepoEffect]) {
+    for e in effects {
+        match e {
+            Queue(item) => {
+                w.report.queued += 1
+                list.push(mut w.queued, Queued(place: at, item: encoded_item(item), at_ms: w.now_ms,
+                    offered: None, claimed: false))
+            },
+            Wake(when) => {
+                let mut p: Place = clone(w.places[at])
+                p.wake_ms = sooner(p.wake_ms, when)
+                let _ = list.set(mut w.places, at, take p)
+            },
+        }
+    }
+}
+
+/// One step of the Repo at `at`, whose store is `dbs[at]`.
+fn repo_run(mut w: World, mut dbs: List[store.Db], at: u64, take input: RepoIn) -> Result[Option[
+    iface.RepoReply], iface.Refusal] waits {
+    let env = RepoEnv(t: clone(w.places[at].t), now_ms: w.now_ms, input: take input)
+    match result.unwrap(store.run(mut dbs[at], None, env, repo_tx)) {
+        Committed(take done) => {
+            let store.Done(value: take out, ..) = take done
+            let RepoOut(reply: take reply, effects: take effects) = take out
+            repo_route(mut w, at, effects)
+            Ok(take reply)
+        },
+        Aborted(take undone) => {
+            let store.Undone(value: take why, ..) = take undone
+            Error(refusal_of(mut w, take why))
+        },
+        take other => fail(stopped("Repo", other)),
+    }
+}
+
+// ---- The host: `places.ensure` (launch.md "Place classes") -------------------------------------
+fn place_of(w: World, repo: iface.RepoId) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut i: u64 = 0
+    while i < list.len(w.places) {
+        if w.places[i].repo == repo {
+            found = Some(i)
+        }
+        i += 1
+    }
+    found
+}
+
+fn reach_of(p: Place) -> iface.Reach {
+    let mut base = string.from("https://cms.example/place/")
+    string.push(mut base, p.key.text)
+    string.push(mut base, "/hirsel")
+    iface.Reach(place: clone(p.key), base: take base)
+}
+
+/// One transaction of the host's catalog. The application key is `"r-" ‖ decimal(repo_id) ‖
+/// "." ‖ decimal(epoch)` (§2.5); the `PlaceKey` is 33 bytes the Hub cannot compute.
+fn ensure(mut w: World, mut g: Rng, mut dbs: List[store.Db], seed: iface.Seed) -> Result[
+    iface.Ensured, iface.EnsureRefused] waits {
+    let mut app_key = text_of("r-", seed.repo_id.id)
+    string.push(mut app_key, ".")
+    string.push_u64(mut app_key, int.widen(seed.epoch))
+    let raw = encoded_seed(seed)
+    if string.byte_len(app_key) > int.widen(KEY_BYTES) {
+        return Error(Full(KeyBytes(KEY_BYTES)))
+    }
+    if list.len(raw) > int.widen(SEED_BYTES) {
+        return Error(Full(SeedBytes(SEED_BYTES)))
+    }
+    if !calm(w) && chance(mut g, 5) {
+        return Error(Unavailable)
+    }
+    for p in w.places {
+        if p.app_key == app_key {
+            if p.seed == raw {
+                return Ok(Exists(reach_of(p)))
+            }
+            return Error(Conflict)
+        }
+    }
+    if list.len(w.places) >= int.widen(w.children) {
+        return Error(Full(Class(w.children)))
+    }
+    let mut text = string.from("c")
+    string.push(mut text, drawn_text(mut g, "abcdefghijklmnopqrstuvwxyz234567", 32))
+    let mut db = open_store()
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let t = result.unwrap(repo_declare(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let p = Place(app_key: take app_key, seed: take raw, repo: seed.repo_id, key: iface.PlaceKey(
+        text: take text), t: take t, wake_ms: None, dark_until_ms: 0)
+    let reach = reach_of(p)
+    list.push(mut w.places, take p)
+    list.push(mut dbs, take db)
+    // Genesis is the child's first serving start, on its empty store.
+    let _ = repo_run(mut w, mut dbs, list.len(w.places) - 1, Start(clone(seed)))
+    Ok(Created(take reach))
+}
+
+// ---- What the laws watch ------------------------------------------------------------------------
+fn request_of(w: World, req: u64) -> Option[Request] {
+    for r in w.requests {
+        if r.req == req {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+/// A request ended. This is where `token_audience_is_one_repo` and the mint half of
+/// `revocation_is_bounded` look at every token the Directory mints.
+fn note(mut w: World, n: DirNote) {
+    match n {
+        SignedIn(req, uid) => {
+            let Some(r) = request_of(w, req) else {
+                return
+            }
+            let mut b: Browser = clone(w.browsers[r.browser])
+            b.uid = Some(clone(uid))
+            let _ = list.set(mut w.browsers, r.browser, take b)
+        },
+        Opened(_, _, _, _) => {},
+        Refused(req, _) => {
+            let Some(r) = request_of(w, req) else {
+                return
+            }
+            if let AskToken(repo) = r.asked {
+                if !can_push(w.truth, w.browsers[r.browser].account, repo) {
+                    w.report.denied += 1
+                }
+            }
+        },
+        Minted(req, uid, audience, expires_ms) => {
+            w.report.mints += 1
+            let Some(r) = request_of(w, req) else {
+                breach(mut w.report.audience, "a token was minted that no request asked for")
+                return
+            }
+            let AskToken(repo) = r.asked else {
+                breach(mut w.report.audience,
+                    "a token was minted for a request that asked for none")
+                return
+            }
+            let mut b: Browser = clone(w.browsers[r.browser])
+            if !can_push(w.truth, b.account, repo) {
+                breach(mut w.report.audience,
+                    "a token was minted for a repository its user cannot reach")
+            }
+            let mut named = false
+            let mut others = false
+            for p in w.places {
+                if p.key == audience {
+                    if p.repo.id == repo_number(repo) {
+                        named = true
+                    } else {
+                        others = true
+                    }
+                }
+            }
+            if others || !named {
+                breach(mut w.report.audience,
+                    "a token's audience is not the Place of the repository it was asked for")
+            }
+            if b.uid != Some(clone(uid)) {
+                breach(mut w.report.audience, "a token's subject is not the user who asked for it")
+            }
+            if expires_ms > w.now_ms + iface.ADMISSION_MS {
+                breach(mut w.report.revocation, "a token lives longer than 300 s")
+            }
+            if let Some(revoked) = b.revoked_ms {
+                if r.at_ms >= revoked {
+                    breach(mut w.report.revocation,
+                        "a token was minted for a request a revoked user made after the revoke")
+                }
+            }
+            list.push(mut b.tokens, Token(uid: clone(uid), audience: clone(audience),
+                expires_ms: expires_ms))
+            let _ = list.set(mut w.browsers, r.browser, take b)
+        },
+    }
+}
+
+/// A Repo applied a call of the Directory and answered `reply`.
+fn note_entry(mut w: World, at: u64, call: iface.RepoCall, reply: iface.RepoReply, asked_ms: u64,
+    sent: u64) {
+    match call {
+        Revoke(uid, _) => {
+            let mut i: u64 = 0
+            while i < list.len(w.browsers) {
+                if w.browsers[i].uid == Some(clone(uid)) {
+                    if let Some(_) = w.browsers[i].revoked_ms {
+                        list.push(mut w.delivered, Delivered(browser: i, place: at,
+                            at_ms: w.now_ms))
+                    }
+                }
+                i += 1
+            }
+        },
+        Claim(_) => {
+            let mut found: Option[Bytes] = None
+            if let Claimed(c) = reply {
+                if let Work(work) = c {
+                    found = Some(encoded_item(work.item))
+                }
+            }
+            let Some(item) = take found else {
+                return
+            }
+            // A Repo may hold one row for several equal items, so one claim answers them all.
+            let mut i: u64 = 0
+            while i < list.len(w.queued) {
+                let since = w.queued[i].at_ms
+                let hit = w.queued[i].place == at && !w.queued[i].claimed && since <= asked_ms &&
+                    w.queued[i].item == item
+                if hit {
+                    let _ = list.set(mut w.queued, i, Queued(place: at, item: clone(item),
+                        at_ms: since, offered: Some(sent), claimed: false))
+                }
+                i += 1
+            }
+        },
+        _ => {},
+    }
+}
+
+fn revoke_applied(w: World, browser: u64, at: u64) -> bool {
+    for d in w.delivered {
+        if d.browser == browser && d.place == at && d.at_ms < w.now_ms {
+            return true
+        }
+    }
+    false
+}
+
+/// A browser calls the Repo at `at`. The Runner binds it only with a token whose audience is
+/// that Place and that has not expired (§2.6 step 3): the Caller is the token's subject.
+fn browse(mut w: World, mut dbs: List[store.Db], browser: u64, at: u64, work: bool) waits {
+    let b: Browser = clone(w.browsers[browser])
+    let mut holder: Option[iface.Uid] = None
+    let mut holds = false
+    for t in b.tokens {
+        if t.expires_ms > w.now_ms {
+            holds = true
+            if t.audience == w.places[at].key {
+                holder = Some(clone(t.uid))
+            }
+        }
+    }
+    let Some(take caller) = take holder else {
+        if holds {
+            w.report.strayed += 1
+        }
+        return
+    }
+    let revoked = match b.revoked_ms {
+        Some(_) => true,
+        None => false,
+    }
+    let applied = revoked && revoke_applied(w, browser, at)
+    if applied {
+        w.report.after_revoke += 1
+    } else if revoked {
+        w.report.before_revoke += 1
+    }
+    let call: BrowserCall = if work {
+        FolderCreate("main", text_of("notes/", w.now_ms))
+    } else {
+        Visit("main", File("home"), "Home")
+    }
+    let Ok(_) = repo_run(mut w, mut dbs, at, Browser(take caller, take call)) else {
+        return
+    }
+    w.report.commits += 1
+    if applied {
+        breach(mut w.report.revocation,
+            "a call by a revoked user committed after the Repo applied the revoke")
+    }
+    if !can_push(w.truth, b.account, option.unwrap(repo_index(w, at))) {
+        breach(mut w.report.audience, "a call committed in a Repo its user cannot reach")
+    }
+}
+
+fn repo_index(w: World, at: u64) -> Option[u64] {
+    let id = w.places[at].repo.id
+    if id < repo_number(0) || id >= repo_number(list.len(w.truth.owners)) {
+        return None
+    }
+    Some(id - repo_number(0))
+}
+
+// ---- The wire ----------------------------------------------------------------------------------
+/// An answer starts home, or is lost and the shell reports a transport failure.
+fn answer_home(mut w: World, mut g: Rng, effect: iface.DirectoryEffect, sent: u64,
+    take a: iface.Answer) {
+    let Some(take ticket) = ticket_in(effect) else {
+        return
+    }
+    if !calm(w) && chance(mut g, 4) {
+        list.push(mut w.flights, Flight(at_ms: w.now_ms + CALL_TIMEOUT_MS, sent: sent,
+            wire: Homeward(take ticket, silence(effect))))
+        return
+    }
+    list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g), sent: sent, wire: Homeward(
+        take ticket, take a)))
+}
+
+/// An effect arrives where it was sent.
+fn arrive(mut w: World, mut g: Rng, mut dbs: List[store.Db], effect: iface.DirectoryEffect,
+    sent: u64) waits {
+    match effect {
+        EnsureRepo(_, seed) => {
+            let made = ensure(mut w, mut g, mut dbs, seed)
+            answer_home(mut w, mut g, effect, sent, Ensured(take made))
+        },
+        CallRepo(_, repo, call) => {
+            let Some(at) = place_of(w, repo) else {
+                answer_home(mut w, mut g, effect, sent, Repo(Error(Unreachable("no such Place"))))
+                return
+            }
+            if w.places[at].dark_until_ms > w.now_ms {
+                list.push(mut w.flights, Flight(at_ms: w.now_ms + CALL_TIMEOUT_MS, sent: sent,
+                    wire: Homeward(option.unwrap(ticket_in(effect)), silence(effect))))
+                return
+            }
+            let asked_ms = w.now_ms
+            match repo_run(mut w, mut dbs, at, Entry(clone(call))) {
+                Ok(take said) => {
+                    let Some(take told) = take said else {
+                        fail("a Repo entry committed without a reply")
+                    }
+                    note_entry(mut w, at, call, told, asked_ms, sent)
+                    answer_home(mut w, mut g, effect, sent, Repo(Ok(take told)))
+                },
+                Error(take why) => answer_home(mut w, mut g, effect, sent, Repo(Error(Refused(
+                    take why)))),
+            }
+        },
+        GitHub(_, req) => {
+            let said = gh_handle(mut w.gh, w.now_ms, req)
+            answer_home(mut w, mut g, effect, sent, GitHub(take said))
+            deliver(mut w, mut g)
+        },
+        Token(_, ask) => {
+            let grant = gh_token(mut w.gh, w.now_ms, ask)
+            answer_home(mut w, mut g, effect, sent, Token(take grant))
+        },
+        SendMail(_, _) => answer_home(mut w, mut g, effect, sent, Mailed(Sent)),
+        Wake(_) => {},
+    }
+}
+
+/// GitHub sends a webhook for everything that changed since the last call.
+fn deliver(mut w: World, mut g: Rng) {
+    let bodies = gh_take_events(mut w.gh)
+    for body in bodies {
+        if !calm(w) && chance(mut g, 4) {
+            continue
+        }
+        list.push(mut w.flights, Flight(at_ms: w.now_ms + lag(mut g), sent: 0, wire: Hooked(
+            iface.Event(delivery: drawn_text(mut g, "0123456789abcdef", 32), received_ms: w.now_ms,
+            body: clone(body)))))
+    }
+}
+
+/// An answer reaches the Directory, once per effect: an answer to an earlier send of an
+/// effect that was sent again is dropped.
+fn hear(mut w: World, mut g: Rng, mut db: store.Db, sent: u64, take ticket: iface.Ticket,
+    take a: iface.Answer) waits {
+    let Some(at) = list.position(w.pending, fn(p: Pending) -> bool {
+        p.sent == sent
+    }) else {
+        return
+    }
+    let _ = list.swap_remove(mut w.pending, at)
+    // The Directory now holds the work this answer offers.
+    let mut offers = false
+    if let Repo(said) = a {
+        if let Ok(told) = said {
+            if let Claimed(c) = told {
+                if let Work(_) = c {
+                    offers = true
+                }
+            }
+        }
+    }
+    let mut i: u64 = 0
+    while i < list.len(w.queued) {
+        if offers && w.queued[i].offered == Some(sent) && !w.queued[i].claimed {
+            let mut q: Queued = clone(w.queued[i])
+            q.claimed = true
+            w.report.claimed += 1
+            let _ = list.set(mut w.queued, i, take q)
+        }
+        i += 1
+    }
+    let _ = dir_run(mut w, mut g, mut db, Answer(take ticket, take a))
+}
+
+/// The Directory process dies and starts again. Answers on their way back die with it; a
+/// request already out may still arrive, and nobody hears its answer. The new process sends
+/// every unanswered effect again.
+fn crash_directory(mut w: World, mut g: Rng, mut db: store.Db) waits {
+    let mut kept: List[Flight] = list.new()
+    for f in w.flights {
+        match f.wire {
+            Outward(_) => if chance(mut g, 50) {
+                list.push(mut kept, clone(f))
+            },
+            Hooked(_) => list.push(mut kept, clone(f)),
+            Homeward(_, _) => {},
+        }
+    }
+    w.flights = take kept
+    w.dir_wake_ms = None
+    let mut again: List[Pending] = list.new()
+    for p in w.pending {
+        w.sends += 1
+        list.push(mut again, Pending(effect: clone(p.effect), sent: w.sends))
+    }
+    w.pending = take again
+    let resend: List[Pending] = clone(w.pending)
+    for p in resend {
+        send(mut w, mut g, p.effect, p.sent)
+    }
+    let config: DirConfig = clone(w.config)
+    let _ = dir_run(mut w, mut g, mut db, Start(take config))
+}
+
+/// A Repo process dies and the host starts it again with its seed.
+fn crash_repo(mut w: World, mut dbs: List[store.Db], at: u64) waits {
+    let mut p: Place = clone(w.places[at])
+    p.wake_ms = None
+    let seed: iface.Seed = result.unwrap(std.codec.decode((std.codec.of() : std.codec.Codec[
+        iface.Seed]), p.seed))
+    let _ = list.set(mut w.places, at, take p)
+    let _ = repo_run(mut w, mut dbs, at, Start(take seed))
+}
+
+// ---- Browsers ----------------------------------------------------------------------------------
+fn asking(mut w: World, browser: u64, take asked: Asked) -> u64 {
+    let req = w.next_req
+    w.next_req += 1
+    list.push(mut w.requests, Request(req: req, browser: browser, asked: take asked,
+        at_ms: w.now_ms))
+    req
+}
+
+fn act(mut w: World, mut g: Rng, mut db: store.Db, mut dbs: List[store.Db], a: Act) waits {
+    match a {
+        SignIn(browser) => {
+            let req = asking(mut w, browser, AskSignIn)
+            let sid: String = clone(w.browsers[browser].sid)
+            let code = text_of("code-", req)
+            gh_oauth_code(mut w.gh, code, "verifier", user_id(w.browsers[browser].account))
+            let uid = iface.Uid(ulid: drawn_text(mut g, "0123456789ABCDEFGHJKMNPQRSTVWXYZ", 26))
+            let _ = dir_run(mut w, mut g, mut db, SignIn(SignIn(req: req, sid: take sid,
+                uid: take uid, code: take code, verifier: "verifier")))
+        },
+        Open(browser, repo) => {
+            let req = asking(mut w, browser, AskOpen(repo))
+            let sid: String = clone(w.browsers[browser].sid)
+            let owner = text_of("u", w.truth.owners[repo])
+            let name = text_of("site", repo)
+            let _ = dir_run(mut w, mut g, mut db, Open(req, take sid, take owner, take name))
+        },
+        AskToken(browser, repo) => {
+            let req = asking(mut w, browser, AskToken(repo))
+            let sid: String = clone(w.browsers[browser].sid)
+            let id = repo_number(repo)
+            let refused = dir_run(mut w, mut g, mut db, Token(req, take sid, iface.RepoId(id: id)))
+            if let Some(_) = refused {
+                if !can_push(w.truth, w.browsers[browser].account, repo) {
+                    w.report.denied += 1
+                }
+            }
+        },
+        Call(browser, repo, work) => {
+            let Some(at) = place_of(w, iface.RepoId(id: repo_number(repo))) else {
+                return
+            }
+            browse(mut w, mut dbs, browser, at, work)
+        },
+        Revoke(browser) => {
+            let known: Option[iface.Uid] = clone(w.browsers[browser].uid)
+            let Some(take uid) = take known else {
+                return
+            }
+            let req = asking(mut w, 0, AskRevoke(browser))
+            let sid: String = clone(w.browsers[0].sid)
+            let refused = dir_run(mut w, mut g, mut db, RevokeUser(req, take sid, take uid))
+            if let None = refused {
+                let mut b: Browser = clone(w.browsers[browser])
+                b.revoked_ms = Some(w.now_ms)
+                let _ = list.set(mut w.browsers, browser, take b)
+            }
+        },
+        Push(repo) => {
+            let mut changes: List[GhChange] = list.new()
+            let mut path = text_of("posts/", w.now_ms)
+            string.push(mut path, ".md")
+            list.push(mut changes, Put(take path, string.into_bytes("pushed outside the CMS")))
+            let _ = gh_push(mut w.gh, w.now_ms, repo_number(repo), "main", changes, "Add a post",
+                "u0", "u0@example.com")
+            deliver(mut w, mut g)
+        },
+        Dark(repo, span_ms) => {
+            let Some(at) = place_of(w, iface.RepoId(id: repo_number(repo))) else {
+                return
+            }
+            let mut p: Place = clone(w.places[at])
+            p.dark_until_ms = w.now_ms + span_ms
+            let _ = list.set(mut w.places, at, take p)
+        },
+    }
+}
+
+/// Browser 0 is the instance admin and can push everywhere. Every other user can push to its
+/// own repository and to some others, and to at least one not at all.
+fn draw_world(mut g: Rng, shape: Shape, mut gh: GitHub) -> Truth {
+    let mut truth = Truth(owners: list.new(), pushers: list.new())
+    for i in 0u64 .. shape.browsers {
+        let mut email = text_of("u", i)
+        string.push(mut email, "@example.com")
+        gh_add_user(mut gh, user_id(i), text_of("u", i), email)
+    }
+    for r in 0u64 .. shape.repos {
+        let owner = 1 + r % (shape.browsers - 1)
+        gh_add_repo(mut gh, repo_number(r), iface.Account(id: user_id(owner), login: text_of("u",
+            owner), kind: Person), text_of("site", r), true)
+        let mut pushers: List[u64] = list.new()
+        for i in 0u64 .. shape.browsers {
+            let barred = i != 0 && (i + r) % shape.repos == 1
+            if i == 0 || i == owner || (!barred && chance(mut g, 50)) {
+                list.push(mut pushers, i)
+                gh_grant(mut gh, repo_number(r), user_id(i), true)
+            }
+        }
+        list.push(mut truth.owners, owner)
+        list.push(mut truth.pushers, take pushers)
+    }
+    take truth
+}
+
+fn draw_script(mut g: Rng, shape: Shape) -> List[Beat] {
+    let mut script: List[Beat] = list.new()
+    for b in 0u64 .. shape.browsers {
+        list.push(mut script, Beat(at_ms: under(mut g, 2 * SECOND), act: SignIn(b)))
+        for r in 0u64 .. shape.repos {
+            list.push(mut script, Beat(at_ms: 5 * SECOND + under(mut g, 20 * SECOND), act: Open(b,
+                r)))
+        }
+        // A tab asks for a token, uses it, and asks again when it is about to expire.
+        let mut at = 30 * SECOND + under(mut g, 10 * SECOND)
+        while at < shape.calm_ms {
+            let r = under(mut g, shape.repos)
+            list.push(mut script, Beat(at_ms: at, act: AskToken(b, r)))
+            let calls = 1 + under(mut g, 6)
+            for _ in 0u64 .. calls {
+                // Mostly the Repo it asked for; sometimes another one, with the same tokens.
+                let target = if chance(mut g, 75) {
+                    r
+                } else {
+                    under(mut g, shape.repos)
+                }
+                list.push(mut script, Beat(at_ms: at + SECOND + under(mut g, 6 * MINUTE), act: Call(
+                    b, target, chance(mut g, 40))))
+            }
+            at += 20 * SECOND + under(mut g, 4 * MINUTE)
+        }
+    }
+    if shape.revokes {
+        let victim = 1 + under(mut g, shape.browsers - 1)
+        let when = shape.calm_ms / 4 + under(mut g, shape.calm_ms / 2)
+        // Half the schedules cut a Repo off from the Directory around the revoke, so only token
+        // expiry ends access there.
+        if chance(mut g, 50) {
+            list.push(mut script, Beat(at_ms: int.saturating_sub(when, under(mut g, MINUTE)),
+                act: Dark(under(mut g, shape.repos), 7 * MINUTE)))
+        }
+        list.push(mut script, Beat(at_ms: when, act: Revoke(victim)))
+    }
+    if shape.hooks {
+        let pushes = 2 + under(mut g, 6)
+        for _ in 0u64 .. pushes {
+            list.push(mut script, Beat(at_ms: MINUTE + under(mut g, shape.calm_ms - MINUTE),
+                act: Push(under(mut g, shape.repos))))
+        }
+    }
+    list.sort_stable(mut script, fn(a: Beat, b: Beat) -> Order {
+        order.compare(a.at_ms, b.at_ms)
+    })
+    take script
+}
+
+/// Runs one seeded schedule to `shape.end_ms` and reports what the laws watch.
+pub fn play(seed: u64, shape: Shape) -> Report waits {
+    let mut g = Rng(s: seed)
+    let mut gh = gh_new()
+    let truth = draw_world(mut g, shape, mut gh)
+    let script = draw_script(mut g, shape)
+    let mut db = open_store()
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let dir_t = result.unwrap(dir_declare(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let mut dbs: List[store.Db] = list.new()
+    let mut admins: List[String] = list.new()
+    list.push(mut admins, "u0@example.com")
+    let mut browsers: List[Browser] = list.new()
+    for b in 0u64 .. shape.browsers {
+        list.push(mut browsers, Browser(account: b, sid: text_of("session-", b), uid: None,
+            tokens: list.new(), revoked_ms: None))
+    }
+    let mut w = World(now_ms: 0, calm_ms: shape.calm_ms, dir_t: take dir_t, dir_wake_ms: None,
+        config: DirConfig(issuer: "https://cms.example", origin: "https://cms.example",
+        directory_store: string.into_bytes("directory"), genesis_key: list.new(),
+        admin_emails: take admins), places: list.new(), children: shape.children,
+        pending: list.new(), sends: 0, flights: list.new(), gh: take gh, truth: take truth,
+        browsers: take browsers, requests: list.new(), next_req: 1, queued: list.new(),
+        delivered: list.new(), report: Report(unlanded: None, revocation: None, audience: None,
+        stranded: None, mints: 0, commits: 0, denied: 0, strayed: 0, after_revoke: 0,
+        before_revoke: 0, queued: 0, claimed: 0))
+    let config: DirConfig = clone(w.config)
+    let _ = dir_run(mut w, mut g, mut db, Start(take config))
+    let mut cursor: u64 = 0
+    loop {
+        if let Some(_) = w.report.unlanded {
+            break
+        }
+        let mut first: Option[u64] = None
+        let mut flight: u64 = 0
+        let mut i: u64 = 0
+        while i < list.len(w.flights) {
+            if w.flights[i].at_ms < w.flights[flight].at_ms {
+                flight = i
+            }
+            i += 1
+        }
+        let flying = list.len(w.flights) > 0
+        if flying {
+            first = sooner(first, w.flights[flight].at_ms)
+        }
+        if cursor < list.len(script) {
+            first = sooner(first, script[cursor].at_ms)
+        }
+        if let Some(at) = w.dir_wake_ms {
+            first = sooner(first, at)
+        }
+        let mut waking: Option[u64] = None
+        let mut pi: u64 = 0
+        while pi < list.len(w.places) {
+            if let Some(at) = w.places[pi].wake_ms {
+                let earlier = match waking {
+                    Some(other) => at < option.unwrap(w.places[other].wake_ms),
+                    None => true,
+                }
+                if earlier {
+                    waking = Some(pi)
+                }
+            }
+            pi += 1
+        }
+        if let Some(at) = waking {
+            first = sooner(first, option.unwrap(w.places[at].wake_ms))
+        }
+        let Some(next_ms) = first else {
+            break
+        }
+        if next_ms > shape.end_ms {
+            break
+        }
+        if next_ms > w.now_ms {
+            w.now_ms = next_ms
+        }
+        if !calm(w) && under(mut g, 150) == 0 {
+            crash_directory(mut w, mut g, mut db)
+            continue
+        }
+        if !calm(w) && list.len(w.places) > 0 && under(mut g, 150) == 0 {
+            crash_repo(mut w, mut dbs, under(mut g, list.len(w.places)))
+            continue
+        }
+        if flying && w.flights[flight].at_ms <= w.now_ms {
+            let f = list.swap_remove(mut w.flights, flight)
+            let Flight(sent: sent, wire: take wire, ..) = take f
+            match take wire {
+                Outward(take effect) => arrive(mut w, mut g, mut dbs, effect, sent),
+                Homeward(take ticket, take a) => hear(mut w, mut g, mut db, sent, take ticket,
+                    take a),
+                Hooked(take event) => {
+                    let _ = dir_run(mut w, mut g, mut db, Hook(take event))
+                },
+            }
+        } else if cursor < list.len(script) && script[cursor].at_ms <= w.now_ms {
+            cursor += 1
+            act(mut w, mut g, mut db, mut dbs, script[cursor - 1].act)
+        } else if due(w.dir_wake_ms, w.now_ms) {
+            w.dir_wake_ms = None
+            let _ = dir_run(mut w, mut g, mut db, Tick)
+        } else if let Some(at) = waking {
+            let mut p: Place = clone(w.places[at])
+            p.wake_ms = None
+            let _ = list.set(mut w.places, at, take p)
+            let _ = repo_run(mut w, mut dbs, at, Tick)
+        }
+    }
+    // `work_is_never_stranded`: the Directory ran undisturbed from `calm_ms` to `end_ms`.
+    for q in w.queued {
+        if !q.claimed {
+            breach(mut w.report.stranded,
+                "an item a Repo queued was never claimed although the Directory ran on")
+        }
+    }
+    let World(report: take report, ..) = take w
+    take report
+}
+
+pub fn seeded_breach(seed: u64, what: Option[String]) -> Result[(), String] {
+    match what {
+        Some(text) => Error(seeded(seed, text)),
+        None => Ok(()),
+    }
+}

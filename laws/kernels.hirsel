@@ -1,0 +1,49 @@
+// The one place the sim meets the kernels: each port input (`port.hirsel`) is mapped to the
+// entry point of `kernel/directory` or `kernel/repo` that serves it, in the caller's
+// transaction. An input no kernel serves yet answers `Unlanded`, which every cross law
+// reports as its failure.
+//
+// Nothing is mapped yet. `kernel/directory` has no entry points (K1, K2). `kernel/repo` has
+// the access half (`admit`, `revoke`, `caller`: K4) and lacks genesis, the queue's `claim`,
+// `complete` and `release`, `ingest` and the browser calls (K3, K5). A lane that lands an
+// entry replaces the matching arm here, adds its tables to `DirTables` or `RepoTables`, and
+// declares them in `dir_declare` or `repo_declare`.
+pub type DirTables: shareable + send {
+    declared: bool
+}
+
+pub fn dir_declare(mut _d: store.Declare) -> Result[DirTables, store.Error] {
+    Ok(DirTables(declared: true))
+}
+
+pub fn dir_step(mut _tx: store.Tx, _t: DirTables, _now_ms: u64, input: DirIn) -> Result[DirOut,
+    PortError] {
+    Error(Unlanded(match input {
+        Start(_) => "kernel/directory has no start entry",
+        SignIn(_) => "kernel/directory has no sign-in entry",
+        Open(_, _, _, _) => "kernel/directory has no repos.open entry",
+        Token(_, _, _) => "kernel/directory has no token entry",
+        RevokeUser(_, _, _) => "kernel/directory has no admin.revoke_user entry",
+        Hook(_) => "kernel/directory has no webhook entry",
+        Answer(_, _) => "kernel/directory has no answer entry",
+        Tick => "kernel/directory has no wake entry",
+    }))
+}
+
+pub type RepoTables: shareable + send {
+    declared: bool
+}
+
+pub fn repo_declare(mut _d: store.Declare) -> Result[RepoTables, store.Error] {
+    Ok(RepoTables(declared: true))
+}
+
+pub fn repo_step(mut _tx: store.Tx, _t: RepoTables, _now_ms: u64, input: RepoIn) -> Result[RepoOut,
+    PortError] {
+    Error(Unlanded(match input {
+        Start(_) => "kernel/repo has no start entry",
+        Entry(_) => "kernel/repo has no Directory-call entry",
+        Browser(_, _) => "kernel/repo has no browser-call entry",
+        Tick => "kernel/repo has no wake entry",
+    }))
+}
