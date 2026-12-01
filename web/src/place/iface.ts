@@ -23,6 +23,24 @@ export interface Sha {
 export interface OpId {
   n: bigint
 }
+/** The call that enqueued an outbox op (`iface.OpKind`); the action kinds carry their ask. */
+export type OpKind =
+  | { tag: 'EntrySave' }
+  | { tag: 'EntryCreate' }
+  | { tag: 'EntryDelete' }
+  | { tag: 'EntryRename' }
+  | { tag: 'EntryMove' }
+  | { tag: 'FolderCreate' }
+  | { tag: 'MediaFolder' }
+  | { tag: 'MediaRename' }
+  | { tag: 'MediaMove' }
+  | { tag: 'MediaDelete' }
+  | { tag: 'ConfigSave' }
+  | { tag: 'ActionRun'; value: unknown }
+  | { tag: 'ActionCancel'; value: bigint }
+/** Why an outbox op ended without landing (`iface.DeadReason`). */
+export type DeadReason =
+  { tag: 'Denied' } | { tag: 'Rejected'; value: string } | { tag: 'Purged' }
 export interface DirOp {
   ulid: string
 }

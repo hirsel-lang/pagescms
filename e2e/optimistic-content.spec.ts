@@ -1,7 +1,7 @@
 import type { APIRequestContext, Page } from '@playwright/test'
 import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
-import { holdCommit } from './harness/seam'
+import { file, holdCommit } from './harness/seam'
 
 const entry =
   '/github/pagescms/fixture/main/collection/posts/entry/content/posts/hello.md'
@@ -216,23 +216,32 @@ test('confirmed delete removes the matching draft after leaving the editor', asy
 
 test('a lost save response reconciles newer edits on reload without another write', async ({
   page,
+  request,
 }) => {
   await page.goto(entry)
   await expect(title(page)).toBeVisible()
   await title(page).fill('Committed before response was lost')
-  // The save reaches the Place and commits; its reply is lost with the connection.
+  // Leaving stores the draft, so the save below is the one call whose reply is lost.
+  await overview(page).click()
+  await page.goBack()
+  await expect(title(page)).toHaveValue('Committed before response was lost')
+  // The save reaches the Place and commits; its reply is lost with the connection. Upstream's
+  // fetch failed there; the Place client recovers the call's outcome when it reconnects, so the
+  // save is not reported failed and the later edit stays a draft.
   const reply = wire.hold()
   await save(page).click()
   await title(page).fill('Later edit retained across reload')
   await overview(page).click()
-  const failureMessage = expect(
+  wire.drop()
+  reply.release()
+  await expect
+    .poll(() => file(request, 'content/posts/hello.md'))
+    .toContain('Committed before response was lost')
+  await expect(
     page.getByText(
       'Could not complete the file operation. Your local draft is retained.',
     ),
-  ).toBeVisible()
-  wire.drop()
-  reply.release()
-  await failureMessage
+  ).toHaveCount(0)
   await page.reload()
   await resumeDraft(page).click()
   await expect(title(page)).toHaveValue('Later edit retained across reload')

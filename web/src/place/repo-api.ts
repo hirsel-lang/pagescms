@@ -11,6 +11,7 @@ import type {
   ActivityRow,
   CacheScope,
   ConfigError,
+  DeadReason,
   DraftState,
   Email,
   EntryId,
@@ -20,6 +21,7 @@ import type {
   Navigation,
   NodeKind,
   OpId,
+  OpKind,
   Order,
   Patch,
   RepoId,
@@ -171,6 +173,16 @@ export type PendingOp =
   | { tag: 'Running'; value: OpId }
   | { tag: 'Failed'; values: [op: OpId, message: string] }
 
+/** One of the caller's commits that ended without landing (the `failed_ops` view). */
+export interface FailedOp {
+  op: OpId
+  kind: OpKind
+  /** The path of its first file. */
+  path: string
+  reason: DeadReason
+  created_ms: bigint
+}
+
 /** The `entry` and `file` views: the mirror's text of one path (the caller's draft is §5.5's). */
 export interface EntryView {
   /**
@@ -314,6 +326,8 @@ export interface RepoViews {
     args: { branch: string; context: ActionContext }
     value: ActionRunItem[]
   }
+  /** The caller's commits on the branch that ended without landing, newest first, at most 20. */
+  failed_ops: { args: { branch: string }; value: FailedOp[] }
   /** The latest run of each configured action in `context`. */
   action_statuses: {
     args: { branch: string; context: ActionContext }

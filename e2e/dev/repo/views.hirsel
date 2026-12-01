@@ -374,6 +374,21 @@ fn action_statuses(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take 
     answer(runs_value(tx, t, p, a, true))
 }
 
+pub type FailedOpsArgs: codec + send {
+    branch: String
+}
+
+fn failed_ops_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: FailedOpsArgs) ->
+    Result[List[repo_kernel.FailedOp], iface.Refusal] {
+    let now = now_of(tx, t)?
+    Ok(repo_kernel.failed_ops(tx, t.k, now, p, a.branch) ?=> fault)
+}
+
+fn failed_ops(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: FailedOpsArgs) ->
+    Result[runner.Answer[Result[List[repo_kernel.FailedOp], iface.Refusal]], Capacity] {
+    answer(failed_ops_value(tx, t, p, a))
+}
+
 // ---- Calls shared by the submodules ----------------------------------------------------------
 pub const CALL_BYTES: u64 = 16777216u64
 
@@ -461,6 +476,8 @@ pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[()
     repo_kernel.query_as(mut r, code.describe(activity), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     repo_kernel.query_as(mut r, code.describe(actions), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     repo_kernel.query_as(mut r, code.describe(action_statuses), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(failed_ops), slots(), VIEW_BYTES,
         runner.DEFAULT_STEPS)?
     repo_kernel.transact_unrecovered(mut r, code.describe(visit), CALL_BYTES, runner.DEFAULT_STEPS)?
     repo.draft.register(mut r)?

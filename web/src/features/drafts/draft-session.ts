@@ -268,6 +268,12 @@ export class DraftSession<T> {
       void this.flush().catch(() => {})
       return
     }
+    this.later()
+  }
+
+  /** Stores the typed value after the next pause in typing. */
+  private later() {
+    clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       void this.flush().catch(() => {})
     }, DRAFT_PUT_DELAY_MS)
@@ -289,6 +295,8 @@ export class DraftSession<T> {
       }
       this.stored = text
       this.typed = this.codec.encode(this.state.value) !== text
+      // What was typed while `text` was stored (a save stores the value it was asked with).
+      if (this.typed) this.later()
       this.set({
         rev,
         status: 'Draft saved',
@@ -303,31 +311,46 @@ export class DraftSession<T> {
   async flush() {
     clearTimeout(this.timer)
     if (!this.typed || this.unreadable) return
-    await this.enqueue(async () => {
-      if (!this.typed) return
-      const text = this.codec.encode(this.state.value)
-      if (text === this.stored) {
-        this.typed = false
-        return
-      }
-      if (
-        this.state.phase === 'editing' &&
-        text === this.codec.encode(this.state.baseline)
-      ) {
-        if (this.state.rev !== 0n) check(await this.transport.discard())
-        this.stored = undefined
-        this.typed = false
-        this.set({ rev: 0n, status: '', error: null, savedAt: null })
-        return
-      }
-      await this.store(text)
-    })
+    await this.enqueue(() =>
+      this.typed
+        ? this.storeText(this.codec.encode(this.state.value))
+        : Promise.resolve(),
+    )
   }
 
-  /** Enqueues one commit of the stored draft (`entry.save`). The view reports the outcome. */
+  /** Makes `text` the stored draft, or removes the draft when `text` is the branch's. */
+  private async storeText(text: string) {
+    if (text === this.stored) {
+      this.typed = this.codec.encode(this.state.value) !== text
+      return
+    }
+    if (
+      this.state.phase === 'editing' &&
+      text === this.codec.encode(this.state.baseline)
+    ) {
+      if (this.state.rev !== 0n) check(await this.transport.discard())
+      this.stored = undefined
+      this.typed = this.codec.encode(this.state.value) !== text
+      this.set({ rev: 0n, status: '', error: null, savedAt: null })
+      return
+    }
+    await this.store(text)
+  }
+
+  /**
+   * Enqueues one commit of the value as it is now (`entry.save`), as upstream saved the form
+   * as submitted: what is typed while earlier puts are under way stays a draft. The view
+   * reports the outcome.
+   */
   async save(message?: string): Promise<OpId> {
+    clearTimeout(this.timer)
+    const submitted =
+      this.typed && !this.unreadable
+        ? this.codec.encode(this.state.value)
+        : undefined
     try {
-      await this.flush()
+      if (submitted !== undefined)
+        await this.enqueue(() => this.storeText(submitted))
       return await this.enqueue(async () => {
         if (this.state.rev === 0n)
           throw new Error('There are no changes to save.')

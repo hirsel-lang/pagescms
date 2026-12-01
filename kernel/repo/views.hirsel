@@ -196,6 +196,64 @@ fn vw_pending(tx: store.Tx, t: DraftTables, path: String) -> Result[Option[Pendi
     Ok(take newest)
 }
 
+// ---- failed_ops -------------------------------------------------------------------------------
+/// The most failed commits `failed_ops` answers.
+pub const FAILED_OPS_MAX: u64 = 20
+
+/// One of the caller's commits that ended without landing: its kind, the path of its first file
+/// and why. Upstream reported such a write with a toast wherever its author was by then.
+pub type FailedOp: codec + send {
+    op: iface.OpId,
+    kind: iface.OpKind,
+    path: String,
+    reason: iface.DeadReason,
+    created_ms: u64
+}
+
+/// The `failed_ops` view: the caller's own commits on `branch` that ended `Dead`, newest first,
+/// while the outbox keeps their rows (`OUTBOX_KEEP_MS`). Action runs report through their run.
+pub fn failed_ops(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch: String) -> Result[
+    List[FailedOp], Fault] {
+    ob_live(tx, t)?
+    let who = ob_admitted(tx, t, p, now)?
+    let mut out: List[FailedOp] = list.new()
+    let mut rows = store.lookup(tx, t.outbox_by_state, Included(3u8), Included(3u8)) ?=> |e| Store(
+        take e)
+    while let Some((op, take row)) = st(store.next_indexed(mut rows))? {
+        if row.uid != who.c.uid || row.branch != branch {
+            continue
+        }
+        let reason: iface.DeadReason = match row.state {
+            Dead(r) => clone(r),
+            _ => continue,
+        }
+        match row.kind {
+            ActionRun(_) => continue,
+            ActionCancel(_) => continue,
+            _ => {},
+        }
+        let path: String = match st(store.fetch(tx, t.outbox_files, (op, 0u32)))? {
+            Some(f) => string.from(f.path),
+            None => string.new(),
+        }
+        list.push(mut out, FailedOp(op: iface.OpId(n: op), kind: clone(row.kind), path: take path,
+            reason: take reason, created_ms: row.created_ms))
+    }
+    list.sort_stable(mut out, vw_newest_failure)
+    list.truncate(mut out, FAILED_OPS_MAX)
+    Ok(take out)
+}
+
+fn vw_newest_failure(a: FailedOp, b: FailedOp) -> Order {
+    if a.op.n > b.op.n {
+        Less
+    } else if a.op.n < b.op.n {
+        Greater
+    } else {
+        Equal
+    }
+}
+
 fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal, branch: String,
     entry: iface.EntryId, locale: Option[String]) -> Result[EntryView, Fault] {
     ob_live(tx, t)?

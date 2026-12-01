@@ -17,6 +17,7 @@ import { pageTitle } from '#/lib/page-title'
 import { useEffect, useMemo } from 'react'
 
 import { RepositoryShell } from '#/components/repository-shell'
+import { FailedOpNotices } from '#/features/repository/failed-op-notices'
 import { RepositoryShellLoading } from '#/features/repository/repository-shell-loading'
 import { trackRecentRepository } from '#/features/dashboard/recent-repositories'
 import {
@@ -155,6 +156,7 @@ function RepositoryBranchShell() {
   }
   return (
     <RepositoryContext value={data}>
+      <FailedOpNotices branch={data.branch} />
       <RepositoryShell data={data} isAdmin={authentication.isAdmin} user={user}>
         <Outlet />
       </RepositoryShell>
