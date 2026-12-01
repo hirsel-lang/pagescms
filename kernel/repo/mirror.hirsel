@@ -195,6 +195,37 @@ pub fn in_collection(item: iface.ContentItem, path: String) -> bool {
         },
         Collection => {},
     }
+    if in_folder(item, path) {
+        return true
+    }
+    // A translation kept in a locale folder is the entry its path names without that folder.
+    let Some(i18n) = view item.i18n else {
+        return false
+    }
+    let Files = i18n.scheme else {
+        return false
+    }
+    let Some(rule) = view i18n.path else {
+        return false
+    }
+    let Folder(_) = view rule else {
+        return false
+    }
+    let Ok(root) = canon_path(item.path) else {
+        return false
+    }
+    for locale in i18n.locales {
+        if let Ok(Some(plain)) = strip_locale(rule, root, path, locale.code) {
+            if plain != path && in_folder(item, plain) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `path` is a file of the collection's own folders.
+fn in_folder(item: iface.ContentItem, path: String) -> bool {
     if path == item.path || !is_under(path, item.path) {
         return false
     }
