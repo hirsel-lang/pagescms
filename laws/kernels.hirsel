@@ -10,8 +10,8 @@
 // the access entries (`Admit`, `Revoke`, `CollabPut`, `CollabRemove`: K3), the mirror entries
 // (`MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4) and the drafts, outbox and
 // queue half (`Ingest` with its workflow runs, `Forget`, `Claim`, `Complete`, `Release`, the
-// outbox reads, `Purge`, the two browser calls and `Tick`: K5). It lacks genesis (`Start`),
-// `Identify`, `AuthorizeMedia`, `CacheReset` and `Keys`. A lane that lands an entry replaces
+// outbox reads, `Purge`, the two browser calls and `Tick`: K5), and genesis (`Start`),
+// `Identify`, `CacheReset` and `Keys`. It lacks `AuthorizeMedia`. A lane that lands an entry replaces
 // the matching arm here, adds its tables to `DirTables` or `RepoTables`, and declares them in
 // `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
@@ -281,10 +281,19 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
         },
         Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, now_ms,
             repo_kernel.PURGE_ROWS))?)),
-        Identify(_) => Error(Unlanded("kernel/repo has no identify entry")),
+        Identify(facts) => {
+            let got = repo_kernel.identify(mut tx, t.k, clone(facts))
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
         AuthorizeMedia(_) => Error(Unlanded("kernel/repo has no authorize_media entry")),
-        CacheReset(_) => Error(Unlanded("kernel/repo has no cache_reset entry")),
-        Keys(_, _) => Error(Unlanded("kernel/repo has no keys entry")),
+        CacheReset(scope) => {
+            let got = repo_kernel.cache_reset(mut tx, t.k, clone(scope))
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
+        Keys(keyset, signature) => {
+            let reply = rk(repo_kernel.rotate_keys(mut tx, t.k, clone(keyset), signature))?
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
     }
 }
 
@@ -313,7 +322,8 @@ fn rk_browser(mut tx: store.Tx, t: RepoTables, now_ms: u64, uid: iface.Uid, call
 pub fn repo_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: RepoIn) -> Result[RepoOut,
     PortError] {
     match input {
-        Start(_) => Error(Unlanded("kernel/repo has no start entry")),
+        Start(seed) => Ok(RepoOut(reply: None, effects: rk(repo_kernel.start(mut tx, t.k, now_ms,
+            clone(seed)))?)),
         Entry(call) => rk_entry(mut tx, t, now_ms, call),
         Browser(uid, call) => rk_browser(mut tx, t, now_ms, uid, call),
         Tick => Ok(RepoOut(reply: None, effects: rk(repo_kernel.wake(mut tx, t.k, now_ms,

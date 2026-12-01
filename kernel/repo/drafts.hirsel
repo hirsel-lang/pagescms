@@ -104,6 +104,7 @@ pub fn ob_slot(s: iface.DraftSlot) -> u8 {
 
 pub type DraftDeps: shareable + send {
     identity: store.Cell[iface.RepoIdentity],
+    directory_keys: store.Cell[iface.KeySet],
     access: AccessTables,
     mirror: MirrorTables
 }
@@ -214,10 +215,12 @@ fn ob_context_of(_k: String, r: iface.ActionRunRow) -> Result[List[(u8, String, 
 pub fn declare_repo(mut d: store.Declare) -> Result[DraftTables, store.Error] {
     let identity = store.declare_cell(mut d, "identity", (std.codec.of() : std.codec.Codec[
         iface.RepoIdentity]))?
+    let directory_keys = store.declare_cell(mut d, "directory_keys", (std.codec.of() :
+        std.codec.Codec[iface.KeySet]))?
     let access = declare_access(mut d)?
     let mirror = declare_mirror(mut d)?
-    declare_drafts(mut d, DraftDeps(identity: take identity, access: take access,
-        mirror: take mirror))
+    declare_drafts(mut d, DraftDeps(identity: take identity, directory_keys: take directory_keys,
+        access: take access, mirror: take mirror))
 }
 
 pub fn declare_drafts(mut d: store.Declare, take deps: DraftDeps) -> Result[DraftTables,

@@ -1,0 +1,164 @@
+// Genesis and the Directory-only entries about the Repo itself (docs/DESIGN.md §2.5, §2.9):
+// `start`, `identify`, `keys` and `cache_reset`.
+/// The `kid` of a Directory key that arrives without one (the seed's `genesis_key`): the key
+/// itself in lowercase hex.
+pub fn key_id(key: Bytes) -> String {
+    std.hex.encode(key)
+}
+
+/// Every process start, with the seed the host grants. On an empty store this is genesis:
+/// `identity` takes the seed's repository id and `directory_keys` its issuer and first key. A
+/// later start changes neither, and a seed that names another repository is refused. Every
+/// start re-arms what a `Tick` would: the answer is the effects of `wake`.
+pub fn start(mut tx: store.Tx, t: DraftTables, now: u64, seed: iface.Seed) -> Result[List[
+    iface.RepoEffect], Fault] {
+    match st(store.cell_fetch(tx, t.deps.identity))? {
+        Some(id) => if id.repo_id != seed.repo_id {
+            return refuse(Invalid(string.from("The seed names another repository.")))
+        },
+        None => {
+            let mut keys: List[iface.VerifyKey] = list.new()
+            list.push(mut keys, iface.VerifyKey(kid: key_id(seed.genesis_key),
+                ed25519: clone(seed.genesis_key)))
+            st(store.cell_set(mut tx, t.deps.identity, iface.RepoIdentity(repo_id: clone(
+                seed.repo_id), facts: None, state: Live)))?
+            st(store.cell_set(mut tx, t.deps.directory_keys, iface.KeySet(issuer: string.from(
+                seed.issuer), keys: take keys, version: 0)))?
+        },
+    }
+    wake(mut tx, t, now, PURGE_ROWS)
+}
+
+/// `Identify` (§2.5): the repository's owner, name and default branch as the Directory last
+/// read them. Facts with a higher `version` than the held ones replace them; the held version
+/// again answers `Done` and an older one `Superseded`, both changing nothing. The first facts
+/// queue the sync of the default branch and the branch list. Like a mirror entry, the caller
+/// gives each `Queue` effect its queue row (`queued`).
+pub fn identify(mut tx: store.Tx, t: DraftTables, facts: iface.RepoFacts) -> Result[Out[
+    iface.RepoReply], Fault] {
+    ob_live(tx, t)?
+    let Some(take held) = st(store.cell_fetch(tx, t.deps.identity))? else {
+        return refuse(Unavailable(string.from("The repository has not started.")))
+    }
+    let mut id = take held
+    let mut effects: List[iface.RepoEffect] = list.new()
+    let first = match view id.facts {
+        Some(old) => {
+            if facts.version == old.version {
+                return Ok(done(take effects))
+            }
+            if facts.version < old.version {
+                return Ok(replay(Superseded))
+            }
+            false
+        },
+        None => true,
+    }
+    id.facts = Some(clone(facts))
+    st(store.cell_set(mut tx, t.deps.identity, take id))?
+    if first {
+        list.push(mut effects, Queue(Sync(string.from(facts.default_branch), Opened)))
+        list.push(mut effects, Queue(Branches))
+    }
+    Ok(done(take effects))
+}
+
+fn id_signed(held: iface.KeySet, message: Bytes, signature: Bytes) -> bool {
+    if list.len(signature) != 64 {
+        return false
+    }
+    for key in held.keys {
+        if list.len(key.ed25519) == 32 && ed25519.verify(key.ed25519, message, signature) {
+            return true
+        }
+    }
+    false
+}
+
+/// `Keys(keyset, signature)` (§2.9): key rotation. `signature` is Ed25519 over the encoded
+/// `keyset` by a key of the held set, so only the Directory that holds a current key can name
+/// the next ones. A set of the held version answers `Done` and an older one `Superseded`,
+/// both changing nothing. The issuer never changes, and a set must hold a 32-byte key.
+pub fn rotate_keys(mut tx: store.Tx, t: DraftTables, keyset: iface.KeySet, signature: Bytes) -> Result[
+    iface.RepoReply, Fault] {
+    ob_live(tx, t)?
+    let Some(held) = st(store.cell_fetch(tx, t.deps.directory_keys))? else {
+        return refuse(Unavailable(string.from("The repository has not started.")))
+    }
+    let mut message: Bytes = list.new()
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[iface.KeySet]), keyset,
+        mut message) {
+        return refuse(Invalid(string.from("The key set cannot be encoded.")))
+    }
+    if !id_signed(held, message, signature) {
+        return refuse(PermissionDenied(string.from(
+            "The key set is not signed by a current Directory key.")))
+    }
+    if keyset.version == held.version {
+        return Ok(Done)
+    }
+    if keyset.version < held.version {
+        return Ok(Superseded)
+    }
+    if keyset.issuer != held.issuer {
+        return refuse(Invalid(string.from("A key set cannot change the Directory issuer.")))
+    }
+    if list.len(keyset.keys) == 0 {
+        return refuse(Invalid(string.from("A key set needs a key.")))
+    }
+    for key in keyset.keys {
+        if list.len(key.ed25519) != 32 {
+            return refuse(Invalid(string.from("A Directory key is 32 bytes.")))
+        }
+    }
+    st(store.cell_set(mut tx, t.deps.directory_keys, clone(keyset)))?
+    Ok(Done)
+}
+
+fn id_config_blob(tx: store.Tx, t: DraftTables, branch: String) -> Result[Option[iface.Sha], Fault] {
+    match st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), config_path())))? {
+        Some(row) => if is_file(row.kind) {
+            Ok(Some(sha_of(row.sha)))
+        } else {
+            Ok(None)
+        },
+        None => Ok(None),
+    }
+}
+
+/// `CacheReset(scope)` (§2.4 `admin.reset_cache`): every branch the mirror has synced is read
+/// from GitHub again. `Content` and `All` queue a sync of the branch, unless one towards its
+/// head is already on its way; `Configuration` and `All` queue the typed config of the
+/// branch's `.pages.yml` again, which a sync asks for only when the file changed. A branch
+/// nobody opened yet has nothing to reset. The caller gives each `Queue` effect its queue row.
+pub fn cache_reset(mut tx: store.Tx, t: DraftTables, scope: iface.CacheScope) ->
+    Result[Out[iface.RepoReply], Fault] {
+    ob_live(tx, t)?
+    let (content, config) = match scope {
+        Content => (true, false),
+        Configuration => (false, true),
+        All => (true, true),
+    }
+    let mut synced: List[(String, iface.Sha)] = list.new()
+    {
+        let mut rows = store.range(tx, t.deps.mirror.branches, Unbounded, Unbounded) ?=> |e| Store(
+            take e)
+        while let Some((name, row)) = st(store.next_in(tx, mut rows))? {
+            if row.synced_ms > 0 {
+                list.push(mut synced, (string.from(name), sha_of(row.head)))
+            }
+        }
+    }
+    let mut effects: List[iface.RepoEffect] = list.new()
+    for b in synced {
+        if content {
+            request_sync(mut tx, t.deps.mirror, b.0, b.1, Refresh(clone(scope)), mut effects)?
+        }
+        if config {
+            if let Some(take blob) = id_config_blob(tx, t, b.0)? {
+                list.push(mut effects, Queue(ParseConfig(string.from(b.0), take blob)))
+            }
+        }
+    }
+    Ok(done(take effects))
+}
