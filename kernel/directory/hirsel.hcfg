@@ -14,7 +14,7 @@ pkg_v1.Package(
         ("iface", Path(package: "hirsel.ai/pagescms/iface", major: 1, path: "../../iface",
             authority: [])),
         ("regex", Published(package: "hirsel.ai/regex", major: 1,
-            root: "sha256:7b4aaace9c127f04fe3d71320a649b62090a180663f4fc81cbb472b5e9967dd5",
+            root: "sha256:e97b44c4906f83a7e3e9c9adf7c1e3494e75b29836f430a20ef1a72a55cb1130",
             locator: Git(url: "https://github.com/hirsel-lang/regex",
             rev: "96bc5273135fd58b674a4ae5d3aba0a47f15b668", reference: None, dir: None),
             authority: [])),

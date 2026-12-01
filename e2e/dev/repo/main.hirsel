@@ -77,8 +77,8 @@ fn websocket_origin(a: Args) -> Result[std.http_origin.OriginPolicy, Exit] {
     Ok(std.http_origin.origin_policy(take origins, false) ?=> |_error| invalid)
 }
 
-fn verifier_of(keys_dir: Dir, a: Args, net: Net, clock: Clock, random: Random, tasks: Tasks) ->
-    Result[jwtbind.Verifier, Exit] waits {
+fn verifier_of(keys_dir: Dir, a: Args, clock: Clock, random: Random, tasks: Tasks) -> Result[
+    jwtbind.Verifier, Exit] waits {
     let invalid = Exit(status: 2u8)
     // `--jwks` names a JWKS file in the read-only `.e2e` grant; the e2e harness writes it with a
     // fresh signing key before `hirsel dev` starts.
@@ -90,8 +90,7 @@ fn verifier_of(keys_dir: Dir, a: Args, net: Net, clock: Clock, random: Random, t
     let mut issuer = jwtbind.issuer_defaults("https://pagescms-e2e.invalid", "repo", ISSUER,
         std.jwt.allow(EdDsa))
     issuer.max_life_s = 3600u64
-    Ok(jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
-        tasks) ?=> |_e| invalid)
+    Ok(jwtbind.verifier(take issuer, Static(take keys), clock, random, tasks) ?=> |_e| invalid)
 }
 
 pub fn main(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
@@ -123,7 +122,7 @@ fn configuration(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Rand
     runner.MainError] waits {
     let selected = runner.launch_selection(args) ?=> Usage
     let origin = websocket_origin(args) ?=> Usage
-    let verifier = verifier_of(keys, args, net, clock, random, tasks) ?=> Usage
+    let verifier = verifier_of(keys, args, clock, random, tasks) ?=> Usage
     let session = runner.wire_defaults(65536u64, take origin)
     Ok(runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory),
         sizes: store.default_settings(), selection: take selected, place: code.describe(register),
@@ -132,5 +131,5 @@ fn configuration(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Rand
         Addr(ip: V4(127, 0, 0, 1), port: 0u16)), net: net, tasks: tasks, clock: clock,
         random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(runner.wire(
         code.describe(bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)), grants: Some(grants(
-        verifier)), triggers: None, idle: None, http: None))
+        verifier)), triggers: None, idle: None, http: None, members: None))
 }
