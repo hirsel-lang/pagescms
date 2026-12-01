@@ -75,7 +75,9 @@ test('a successful editor save appears in activity', async ({ page }) => {
   await expect(list.getByRole('listitem')).toHaveCount(1)
 })
 
-test('an empty next activity page preserves the already loaded events', async ({
+// The feed is a live view: once the last event past the shown ones is gone, Show more goes
+// with it instead of offering an empty page.
+test('a dropped event past the shown ones keeps the loaded events and ends the feed', async ({
   page,
   request,
 }) => {
@@ -91,8 +93,6 @@ test('an empty next activity page preserves the already loaded events', async ({
   await expect(card.getByRole('listitem')).toHaveCount(5)
   await forget(request, 'content/posts/entry-10.md')
   const more = card.getByRole('button', { name: 'Show more', exact: true })
-  await more.click()
-  await expect(card.getByRole('listitem')).toHaveCount(10)
   await more.click()
   await expect(card.getByRole('listitem')).toHaveCount(10)
   await expect(more).toHaveCount(0)
