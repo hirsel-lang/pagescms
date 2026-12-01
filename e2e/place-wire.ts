@@ -2,13 +2,7 @@ import type { Page, WebSocketRoute } from "@playwright/test";
 
 import { Frame as Frames } from "../web/src/place/sdk/client/protocol/frame.js";
 import { want as directoryWants } from "../web/src/place/sdk/directory/entries.js";
-import {
-  Args25 as MediaListArgs,
-  Args26 as MediaFolderArgs,
-  Args27 as MediaRenameArgs,
-  Args28 as MediaMoveArgs,
-  Args29 as MediaDeleteArgs,
-} from "../web/src/place/sdk/repo/codec.js";
+import * as repoCodecs from "../web/src/place/sdk/repo/codec.js";
 import { want as repoWants } from "../web/src/place/sdk/repo/entries.js";
 
 // The SPA reads every view and makes every call over a Place's wire (docs/DESIGN.md §2.6), so
@@ -35,31 +29,40 @@ export const DIRECTORY_WIRE: Place = {
  * keeps its length so the arguments keep their size: the page and the Place both count the
  * bytes a call sends against the window, and a call that changed size would break that count.
  */
-function unconfigured<K extends string, T extends Record<K, string>>(
-  codec: { encode(value: T): Uint8Array; decode(bytes: Uint8Array): T },
-  field: K,
-) {
+function unconfigured(entry: string, field: string) {
+  // The SDK numbers an entry's arguments codec by its slot.
+  const slot = repoWants.findIndex((_, at) => wantPath(repoWants, at) === entry);
+  const codec = (repoCodecs as unknown as Record<string, ArgsCodec>)[`Args${slot}`];
+  if (!codec) throw new Error(`no arguments codec for ${entry}`);
   return (args: Uint8Array) => {
     const value = codec.decode(args);
-    return codec.encode({ ...value, [field]: "~".repeat(value[field].length) });
+    const name = value[field] as string;
+    return codec.encode({ ...value, [field]: "~".repeat(name.length) });
   };
 }
+type ArgsCodec = {
+  encode(value: Record<string, unknown>): Uint8Array;
+  decode(bytes: Uint8Array): Record<string, unknown>;
+};
 
 export const REPO_WIRE: Place = {
   url: /\/place\/[^/]+\/hirsel$/,
   wants: repoWants,
   unservable: {
-    "media/list": unconfigured(MediaListArgs, "name"),
-    "media/folder": unconfigured(MediaFolderArgs, "media"),
-    "media/rename": unconfigured(MediaRenameArgs, "media"),
-    "media/move": unconfigured(MediaMoveArgs, "media"),
-    "media/delete": unconfigured(MediaDeleteArgs, "media"),
+    "media/list": unconfigured("media/list", "name"),
+    "media/folder": unconfigured("media/folder", "media"),
+    "media/rename": unconfigured("media/rename", "media"),
+    "media/move": unconfigured("media/move", "media"),
+    "media/delete": unconfigured("media/delete", "media"),
   },
 };
 
 /** The entry path in slot `slot` (`media/list` for `.../repo/media/list(...)`). */
 function entryPath(place: Place, slot: number): string {
-  const identity = place.wants[slot]?.identity;
+  return wantPath(place.wants, slot);
+}
+function wantPath(wants: Place["wants"], slot: number): string {
+  const identity = wants[slot]?.identity;
   if (!identity) return "";
   const text = new TextDecoder().decode(identity);
   return text
@@ -112,8 +115,15 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
   let delayMs = 0;
   let held: [WebSocketRoute, Frame][] | undefined;
   // What `intercept` withholds: a view's subscriptions, or calls when `view` is undefined.
+  // `queued` names the sockets whose later calls and window frames wait behind a withheld
+  // call: a window frame counts the call's bytes, and a socket never delivers it ahead of it.
   let withheld:
-    { view?: string; frames: [(frame: Frame) => void, Frame][] } | undefined;
+    | {
+        view?: string;
+        frames: [(frame: Frame) => void, Frame, boolean][];
+        queued: Set<(frame: Frame) => void>;
+      }
+    | undefined;
   // What `fail` refuses next when nothing was withheld yet.
   let failing: { view?: string } | undefined;
   const sockets = new Set<WebSocketRoute>();
@@ -188,8 +198,13 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
         failing = undefined;
         return refuse(send, frame);
       }
-      if (withheld && covers(frame, withheld.view))
-        return void withheld.frames.push([send, frame]);
+      if (withheld && covers(frame, withheld.view)) {
+        if (decoded(frame)?.tag === "Call") withheld.queued.add(send);
+        return void withheld.frames.push([send, frame, true]);
+      }
+      const tag = decoded(frame)?.tag;
+      if (withheld?.queued.has(send) && (tag === "Call" || tag === "Window"))
+        return void withheld.frames.push([send, frame, false]);
       send(frame);
     });
     server.onMessage((frame) => deliver(socket, frame));
@@ -221,7 +236,7 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
     },
     drop: dropAll,
     intercept(view) {
-      withheld ??= { view, frames: [] };
+      withheld ??= { view, frames: [], queued: new Set() };
       const release = () => {
         const frames = withheld?.frames ?? [];
         withheld = undefined;
@@ -234,7 +249,9 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
         fail() {
           const frames = release();
           if (frames.length === 0) failing = { view };
-          for (const [send, frame] of frames) refuse(send, frame);
+          for (const [send, frame, covered] of frames)
+            if (covered) refuse(send, frame);
+            else send(frame);
         },
       };
     },
