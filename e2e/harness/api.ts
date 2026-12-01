@@ -1,7 +1,8 @@
 // The `/api` routes the SPA reads from its Directory (docs/DESIGN.md §3.3, §2.6): the session
 // and the per-Place tokens. Test-only: the signed-in user is chosen by the `pagescms-e2e-user`
 // cookie (`e2e/editors.ts`), else the primary fixture user, and every Repo token admits its
-// user in the Repo first, as the Directory's `token` call does.
+// user in the Repo first, as the Directory's `token` call does. A user with a `role` is a
+// member admitted through the installation; the stack adds their membership row.
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 
 import type { Executor } from './executor.ts'
@@ -15,6 +16,15 @@ interface FixtureUser {
   name: string
   email: string
   github: string
+  /** The membership role of a member; a user without one is a manager. */
+  role?: { entry: Ops; media: { write: boolean; replace: boolean; rename: boolean; delete: boolean }; actions: string[] }
+}
+
+interface Ops {
+  create: boolean
+  update: boolean
+  rename: boolean
+  delete: boolean
 }
 
 function user(fixture: FixtureUser) {
@@ -43,6 +53,17 @@ export const USERS = [
     name: 'Second Editor',
     email: 'second@example.com',
     github: 'second-editor',
+  }),
+  user({
+    uid: '01JE2E00000000000000000003',
+    name: 'Uploads Member',
+    email: 'uploads@example.com',
+    github: 'uploads-member',
+    role: {
+      entry: { create: false, update: false, rename: false, delete: false },
+      media: { write: true, replace: false, rename: false, delete: false },
+      actions: [],
+    },
   }),
 ] as const
 
@@ -105,7 +126,7 @@ export async function startApi(options: {
         email: { lower: who.email },
         email_verified: true,
         github_login: { tag: 'Some', value: who.github },
-        source: { tag: 'User' },
+        source: { tag: who.role ? 'Installation' : 'User' },
         version: ++version,
         good_until_ms: BigInt(Date.now() + 3_600_000),
       },

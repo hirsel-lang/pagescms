@@ -1,6 +1,7 @@
 import type { Request } from '@playwright/test'
 import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
+import { USER_COOKIE, USERS } from './harness/api.ts'
 
 test.describe.configure({ mode: 'serial' })
 let wire: PlaceWire
@@ -632,6 +633,9 @@ test('resolves mixed upload collisions in order and preserves the approved revis
 test('an upload-only role can skip or stop a conflict without replacing the file', async ({
   page,
 }) => {
+  await page.context().addCookies([
+    { name: USER_COOKIE, value: USERS[2].uid, domain: '127.0.0.1', path: '/' },
+  ])
   await page.goto('/github/pagescms/fixture/main/media/default')
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
   const writes: string[] = []

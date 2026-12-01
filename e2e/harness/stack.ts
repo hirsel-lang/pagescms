@@ -149,6 +149,25 @@ export async function startStack(options: { hirsel: string; log: (line: string) 
     const facts = { owner_id: 1n, owner: 'pagescms', name: 'fixture', default_branch: 'main' }
     await repo.call('directory.tick', { now_ms: BigInt(Date.now()), repo_id: { id: REPO_ID } })
     await repo.call('directory.call', { tag: 'Identify', value: { ...facts, version: 1n } })
+    const members = USERS.flatMap((user) =>
+      user.role
+        ? [
+            {
+              email: { lower: user.email },
+              uid: { tag: 'Some', value: { ulid: user.uid } },
+              name: { tag: 'Some', value: user.name },
+              invited_by: { ulid: USERS[0].uid },
+              installation_id: 1n,
+              owner_id: facts.owner_id,
+              role: user.role,
+            },
+          ]
+        : [],
+    )
+    await repo.call('directory.call', {
+      tag: 'CollabPut',
+      values: [{ ulid: '01JE2E00000000000000000C01' }, members],
+    })
 
     const executor = startExecutor({
       repo,
