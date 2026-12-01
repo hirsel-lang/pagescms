@@ -23,7 +23,7 @@ fn content(name: String, kind: iface.ContentKind, path: String, ext: String, sub
         actions: list.new())
 }
 
-fn media(name: String, input: String, take extensions: Option[List[String]]) -> iface.MediaRoot {
+fn ra_media(name: String, input: String, take extensions: Option[List[String]]) -> iface.MediaRoot {
     iface.MediaRoot(name: string.from(name), label: string.from(name), icon: None,
         input: string.from(input), output: string.from("/"), path: None,
         extensions: take extensions, rename: Keep, commit: no_commit(), actions: list.new())
@@ -49,10 +49,10 @@ fn strings(a: String, b: String) -> List[String] {
 /// under `static` for PNG and JPEG files.
 fn site_config() -> iface.Config {
     let mut items: List[iface.ContentItem] = list.new()
-    list.push(mut items, content("posts", Collection, "content/posts", "md", true, true, true,
-        true, None))
+    list.push(mut items, content("posts", Collection, "content/posts", "md", true, true, true, true,
+        None))
     let mut roots: List[iface.MediaRoot] = list.new()
-    list.push(mut roots, media("images", "static", Some(strings("png", "jpg"))))
+    list.push(mut roots, ra_media("images", "static", Some(strings("png", "jpg"))))
     config_of(take items, take roots)
 }
 

@@ -9,7 +9,7 @@
 //                               end only, and a locale rule that accepts a path it cannot encode.
 type Tables = repo_kernel.AccessTables
 
-fn done[R, E](take outcome: store.Outcome[R, E]) -> R {
+fn ra_done[R, E](take outcome: store.Outcome[R, E]) -> R {
     let Committed(take d) = take outcome else {
         fail("expected a committed transaction")
     }
@@ -25,23 +25,23 @@ fn open_repo() -> (store.Db, Tables) waits {
     (take db, take t)
 }
 
-fn uid(text: String) -> iface.Uid {
+fn ra_uid(text: String) -> iface.Uid {
     iface.Uid(ulid: string.from(text))
 }
 
-fn email(text: String) -> iface.Email {
+fn ra_email(text: String) -> iface.Email {
     iface.Email(lower: string.from(text))
 }
 
 fn admission(who: String, mail: String, source: iface.Source, version: u64) -> iface.Admission {
-    iface.Admission(uid: uid(who), name: string.from(who), image: string.new(), email: email(mail),
-        email_verified: true, github_login: None, source: source, version: version,
+    iface.Admission(uid: ra_uid(who), name: string.from(who), image: string.new(), email: ra_email(
+        mail), email_verified: true, github_login: None, source: source, version: version,
         good_until_ms: 900000)
 }
 
 fn admit(mut db: store.Db, t: Tables, take a: iface.Admission) -> iface.RepoReply waits {
     let env = (store.copy_env(t), take a)
-    let (take reply, _) = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
+    let (take reply, _) = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
         Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
         repo_kernel.admit(mut tx, e.0, e.1)
     })))
@@ -49,8 +49,8 @@ fn admit(mut db: store.Db, t: Tables, take a: iface.Admission) -> iface.RepoRepl
 }
 
 fn revoke(mut db: store.Db, t: Tables, who: String, version: u64) -> iface.RepoReply waits {
-    let env = (store.copy_env(t), uid(who), version)
-    done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[iface.RepoReply,
+    let env = (store.copy_env(t), ra_uid(who), version)
+    ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[iface.RepoReply,
         store.Error] {
         repo_kernel.revoke(mut tx, e.0, e.1, e.2)
     })))
@@ -58,10 +58,10 @@ fn revoke(mut db: store.Db, t: Tables, who: String, version: u64) -> iface.RepoR
 
 fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.RepoReply waits {
     let mut items: List[iface.CollabItem] = list.new()
-    list.push(mut items, iface.CollabItem(email: email(mail), uid: None, name: None,
-        invited_by: uid("manager"), installation_id: 1, owner_id: 2))
+    list.push(mut items, iface.CollabItem(email: ra_email(mail), uid: None, name: None,
+        invited_by: ra_uid("manager"), installation_id: 1, owner_id: 2))
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
-    let (take reply, _) = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
+    let (take reply, _) = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
         Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
         repo_kernel.collab_put(mut tx, e.0, e.1, e.2, 5000)
     })))
@@ -69,8 +69,8 @@ fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.Re
 }
 
 fn collab_remove(mut db: store.Db, t: Tables, op: String, mail: String) waits {
-    let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), email(mail))
-    let _ = done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[(
+    let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), ra_email(mail))
+    let _ = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[(
         iface.RepoReply, List[iface.RepoEffect]), store.Error] {
         repo_kernel.collab_remove(mut tx, e.0, e.1, e.2, 6000)
     })))
@@ -78,11 +78,11 @@ fn collab_remove(mut db: store.Db, t: Tables, op: String, mail: String) waits {
 
 type Decision = Result[(repo_kernel.Who, repo_kernel.Allowed), iface.Refusal]
 
-fn ask(mut db: store.Db, t: Tables, who: String, config: iface.Config, take what: repo_kernel.Ask)
-    -> Decision waits {
+fn ra_ask(mut db: store.Db, t: Tables, who: String, config: iface.Config,
+    take what: repo_kernel.Ask) -> Decision waits {
     let held: Option[iface.Config] = Some(clone(config))
-    let env = (store.copy_env(t), uid(who), take held, take what)
-    done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[Decision,
+    let env = (store.copy_env(t), ra_uid(who), take held, take what)
+    ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[Decision,
         store.Error] {
         Ok(repo_kernel.authorize(tx, e.0, e.1, 2000, e.2, e.3))
     })))
@@ -125,7 +125,7 @@ fn expect_all(mut db: store.Db, t: Tables, who: String, config: iface.Config, gr
     let asks = member_asks()
     let mut i = 0u64
     while i < list.len(asks) {
-        let answer = ask(mut db, t, who, config, clone(asks[i]))
+        let answer = ra_ask(mut db, t, who, config, clone(asks[i]))
         match answer {
             Ok(_) => if !granted {
                 fail(clone(when))
@@ -148,25 +148,20 @@ fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
     let first = collab_put(mut db, t, "op-1", "ann@x.io")
     let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 2))
     expect_all(mut db, t, "ann", config, true, "a member is refused before removal")
-
     collab_remove(mut db, t, "op-2", "ann@x.io")
     expect_all(mut db, t, "ann", config, false, "a removed member is still served")
-
     // A token minted just before the removal delivers its admission after it.
     let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 3))
     expect_all(mut db, t, "ann", config, false, "a late admission restored a removed member")
-
     // The Directory retries the invite op it never saw answered.
     let again = collab_put(mut db, t, "op-1", "ann@x.io")
     if !added_one(first) || !added_one(again) {
         fail("a retried invite answered differently from its first run")
     }
     expect_all(mut db, t, "ann", config, false, "a retried invite restored a removed member")
-
-    if let Error(_) = ask(mut db, t, "manager", config, Manage) {
+    if let Error(_) = ra_ask(mut db, t, "manager", config, Manage) {
         fail("removing a member refused the manager")
     }
-
     // Membership is the row, not a flag about the user: a new invite serves them again.
     let _ = collab_put(mut db, t, "op-3", "ann@x.io")
     expect_all(mut db, t, "ann", config, true, "a re-invited member is refused")
@@ -240,7 +235,7 @@ fn old_admission_is_inert() -> Result[(), store.Error] waits {
                 }
                 k += 1
             }
-            let served = match ask(mut db, t, who, config, Open) {
+            let served = match ra_ask(mut db, t, who, config, Open) {
                 Ok(_) => true,
                 Error(Unauthenticated) => false,
                 Error(_) => fail("an unadmitted user got another refusal"),
@@ -295,12 +290,12 @@ fn name_rule(position: iface.AffixPosition, omit: bool) -> Option[iface.ContentI
 fn policy_config(subfolders: bool, able: bool, take i18n: Option[iface.ContentI18n],
     take extensions: Option[List[String]]) -> Option[iface.Config] {
     let mut items: List[iface.ContentItem] = list.new()
-    list.push(mut items, content("posts", Collection, "content/posts", "md", subfolders, able,
-        able, able, take i18n))
+    list.push(mut items, content("posts", Collection, "content/posts", "md", subfolders, able, able,
+        able, take i18n))
     list.push(mut items, content("about", File, "content/a.md", "md", false, true, true, true,
         None))
     let mut roots: List[iface.MediaRoot] = list.new()
-    list.push(mut roots, media("images", "static", take extensions))
+    list.push(mut roots, ra_media("images", "static", take extensions))
     Some(config_of(take items, take roots))
 }
 
@@ -442,10 +437,8 @@ fn policy_is_per_path() -> Result[(), store.Error] {
             let mut k = 0u64
             while k < list.len(targets) {
                 let q = view targets[k]
-                agree(config, c, "move", p, q, EntryMove("posts", string.from(p), string.from(
-                    q)))
-                agree(config, c, "move", q, p, EntryMove("posts", string.from(q), string.from(
-                    p)))
+                agree(config, c, "move", p, q, EntryMove("posts", string.from(p), string.from(q)))
+                agree(config, c, "move", q, p, EntryMove("posts", string.from(q), string.from(p)))
                 agree(config, c, "media move", p, q, MediaMove("images", string.from(p),
                     string.from(q)))
                 agree(config, c, "media move", q, p, MediaMove("images", string.from(q),
@@ -456,7 +449,6 @@ fn policy_is_per_path() -> Result[(), store.Error] {
         }
         c += 1
     }
-
     // The model's own anchors: paths the documentation spells out.
     let plain = view configs[0]
     expect(plain, Entry(Look, "posts", "content//posts/./x/../a.md"), "content/posts/a.md|")
@@ -468,8 +460,7 @@ fn policy_is_per_path() -> Result[(), store.Error] {
     expect(plain, MediaMove("images", "static/a.png", "static2/a.png"), "refused")
     let suffix = view configs[2]
     expect(suffix, Entry(Look, "posts", "content/posts/about.md"), "content/posts/about.md|")
-    expect(suffix, Entry(Look, "posts", "content/posts/about.fr.md"),
-        "content/posts/about.fr.md|")
+    expect(suffix, Entry(Look, "posts", "content/posts/about.fr.md"), "content/posts/about.fr.md|")
     expect(suffix, Entry(Look, "posts", "content/posts/about.en.md"), "refused")
     expect(suffix, EntryMove("posts", "content/posts/about.fr.md", "content/posts/team.md"),
         "refused")
@@ -482,7 +473,6 @@ fn policy_is_per_path() -> Result[(), store.Error] {
         "content/posts/guides/fr/about.md|")
     expect(view configs[7], Entry(Look, "posts", "content/fr/posts/guides/about.md"),
         "content/fr/posts/guides/about.md|")
-
     // Managing is the caller's source, whatever the configuration.
     if shown(repo_kernel.decide(plain, User, Manage)) != model(plain, User, Manage) || shown(
         repo_kernel.decide(plain, Installation, Manage)) != None {
