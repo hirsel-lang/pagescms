@@ -201,7 +201,13 @@ export class DraftSession<T> {
           : 'editing'
     const baseSha = row.base_sha.tag === 'Some' ? row.base_sha.value.hex : null
     try {
-      next.base = { value: this.codec.decode(joinParts(view.base)) }
+      // With no base file (a new entry, or one not created yet) there is no base text to read.
+      next.base = {
+        value:
+          row.base_sha.tag === 'None'
+            ? mirror.value
+            : this.codec.decode(joinParts(view.base)),
+      }
       next.latest =
         row.state.tag === 'Conflict'
           ? {
