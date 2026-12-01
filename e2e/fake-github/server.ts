@@ -198,19 +198,6 @@ function contentsListing(
 ) {
   const asset = (key: string | number) =>
     `${assetOrigin}/favicon.svg?asset=${encodeURIComponent(String(key))}`
-  if (path === 'public/images/pagination-test') {
-    return Array.from({ length: 205 }, (_, index) => {
-      const name = `image-${String(index + 1).padStart(3, '0')}.svg`
-      return {
-        name,
-        path: `${path}/${name}`,
-        type: 'file',
-        sha: sha1(`fake-pagination:${index}`),
-        size: 128,
-        download_url: asset(index),
-      }
-    })
-  }
   if (/^public\/images\/perf-\d+$/.test(path)) {
     return ['hero.svg', 'cover.svg'].map((name) => ({
       name,

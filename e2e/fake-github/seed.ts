@@ -617,6 +617,11 @@ export const initialFiles: ReadonlyMap<string, string> = new Map(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8" fill="green"/></svg>',
     },
   ],
+    // 205 files: more than two media pages of 100.
+    ...Array.from({ length: 205 }, (_, index): [string, { content: string }] => [
+      `public/images/pagination-test/image-${String(index + 1).padStart(3, '0')}.svg`,
+      { content: `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${index} --></svg>` },
+    ]),
 ] as Array<[string, { content: string }]>
   ).map(([path, file]) => [path, file.content]),
 )

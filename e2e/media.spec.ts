@@ -619,8 +619,8 @@ test('resolves mixed upload collisions in order and preserves the approved revis
   )
   const dialog = page.getByRole('dialog', { name: '“hero.svg” already exists' })
   await expect(dialog).toBeVisible()
-  // The conflict is the Directory's answer to the write that meets it.
-  expect(writes.map((w) => w.filename)).toEqual(['before.svg', 'hero.svg'])
+  // The listing already names hero.svg, so the SPA asks before writing it.
+  expect(writes.map((w) => w.filename)).toEqual(['before.svg'])
   await dialog.getByRole('button', { name: 'Skip', exact: true }).click()
   await dialog.getByRole('checkbox', { name: 'Apply to All' }).check()
   await dialog.getByRole('button', { name: 'Keep Both' }).click()
@@ -658,7 +658,7 @@ test('an upload-only role can skip or stop a conflict without replacing the file
   await expect(dialog.getByRole('checkbox')).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Stop' }).click()
   await expect(page.getByText('1 file uploaded', { exact: true })).toBeVisible()
-  expect(writes).toEqual(['saved-first.svg', 'hero.svg'])
+  expect(writes).toEqual(['saved-first.svg'])
 })
 
 for (const gesture of ['paste', 'drop'] as const) {
