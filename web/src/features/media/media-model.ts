@@ -33,43 +33,20 @@ export interface MediaDirectoryData {
   entries: MediaEntry[]
   total: number
 }
-export type MediaSort = 'name-asc' | 'name-desc' | 'size-asc' | 'size-desc'
 export type MediaView = 'grid' | 'list'
 
-export function mediaEntries(
+/** The rows a field restricted to `extensions` may pick; folders stay navigable. */
+export function allowedMediaEntries(
   entries: MediaEntry[],
-  {
-    search = '',
-    sort = 'name-asc',
-    extensions,
-  }: {
-    search?: string
-    sort?: MediaSort
-    extensions?: string[]
-  } = {},
+  extensions?: string[],
 ) {
-  const query = search.trim().toLocaleLowerCase()
-  const allowed = extensions?.map((value) => value.toLocaleLowerCase())
-  return entries
-    .filter((entry) => {
-      if (query && !entry.name.toLocaleLowerCase().includes(query)) return false
-      if (entry.type === 'dir' || !allowed) return true
-      return allowed.includes(entry.name.split('.').at(-1)?.toLowerCase() ?? '')
-    })
-    .sort((left, right) => {
-      if (left.type !== right.type) return left.type === 'dir' ? -1 : 1
-      const direction = sort.endsWith('desc') ? -1 : 1
-      if (sort.startsWith('size')) {
-        const difference = (left.size ?? 0) - (right.size ?? 0)
-        if (difference) return difference * direction
-      }
-      return (
-        left.name.localeCompare(right.name, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        }) * direction
-      )
-    })
+  if (!extensions) return entries
+  const allowed = extensions.map((value) => value.toLocaleLowerCase())
+  return entries.filter(
+    (entry) =>
+      entry.type === 'dir' ||
+      allowed.includes(entry.name.split('.').at(-1)?.toLowerCase() ?? ''),
+  )
 }
 
 export function parentMediaPath(path: string, rootPath: string) {

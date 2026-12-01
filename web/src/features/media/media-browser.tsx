@@ -24,6 +24,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useDeferredValue,
   useMemo,
   useRef,
   useState,
@@ -84,7 +85,7 @@ import { MediaBrowserSkeleton, mediaGridClassName } from './media-skeleton'
 import { MediaMoveDialog } from './media-move-dialog'
 import { MediaDragOverlay } from './media-drag-overlay'
 import { MediaGridEntry, MediaTableRow } from './media-entry'
-import { mediaEntries, parentMediaPath } from './media-model'
+import { allowedMediaEntries, parentMediaPath } from './media-model'
 import { MediaUploadError, useMediaUpload } from './media-upload'
 import { useRepository } from '#/features/repository/repository-context'
 
@@ -206,10 +207,17 @@ export function MediaBrowser({
   const currentPath = path ?? localPath
   const [search, setSearch] = useState('')
   const [view, setView] = useState<MediaView>(readMediaView)
+  const query = useDeferredValue(search.trim())
   const [pagination, setPagination] = useState({ scope: '', page: 0 })
-  const pageScope = currentPath ?? ''
+  const shownFolder = currentPath ?? ''
+  const pageScope = JSON.stringify([shownFolder, query])
   const page = pagination.scope === pageScope ? pagination.page : 0
-  const folderView = useMediaDirectory(coordinates.name, pageScope, page)
+  const folderView = useMediaDirectory(
+    coordinates.name,
+    shownFolder,
+    page,
+    query,
+  )
   const operations = useMediaOperations(coordinates.name, folderView.view)
   const upload = useMediaUpload(coordinates.name)
   const { canReplaceMedia } = useRepository()
@@ -306,8 +314,8 @@ export function MediaBrowser({
     [folderPending, data, uploads, directoryPath],
   )
   const visible = useMemo(
-    () => mediaEntries(entries, { search, extensions }),
-    [entries, extensions, search],
+    () => allowedMediaEntries(entries, extensions),
+    [entries, extensions],
   )
   const total = data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / MEDIA_PAGE_SIZE))

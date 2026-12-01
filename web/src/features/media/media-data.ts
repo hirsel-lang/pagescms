@@ -67,14 +67,22 @@ function allowed(entry: MediaEntry, extensions: string[]) {
   return extensions.some((value) => value.toLowerCase() === extension)
 }
 
-/** The page `page` of `folder` (the root when empty) of the media root `name`. */
-export function useMediaDirectory(name: string, folder: string, page: number) {
+/**
+ * The page `page` of `folder` (the root when empty) of the media root `name`, of the rows whose
+ * name contains `search`: folders first, then files, by name, as the Repo's `media.list` orders.
+ */
+export function useMediaDirectory(
+  name: string,
+  folder: string,
+  page: number,
+  search = '',
+) {
   const { branch, configuration } = useRepository()
   const view = useRepoView('media.list', {
     branch,
     name,
     folder,
-    search: '',
+    search,
     sort: '',
     dir: { tag: 'Asc' },
     page,

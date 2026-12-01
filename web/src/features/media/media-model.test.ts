@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { mediaEntries, parentMediaPath } from './media-model'
+import { allowedMediaEntries, parentMediaPath } from './media-model'
 
 const entries = [
   {
@@ -41,23 +41,10 @@ const entries = [
   },
 ]
 
-describe('mediaEntries', () => {
-  it('keeps folders first while sorting files', () => {
-    expect(
-      mediaEntries(entries, { sort: 'size-desc' }).map((entry) => entry.name),
-    ).toEqual(['Archive', 'a.pdf', 'b.jpg', 'z.jpg'])
-  })
-
-  it('filters by search and allowed extensions', () => {
-    expect(
-      mediaEntries(entries, { search: 'b', extensions: ['jpg'] }).map(
-        (entry) => entry.name,
-      ),
-    ).toEqual(['b.jpg'])
-    expect(
-      mediaEntries(entries, { extensions: ['jpg'] }).map((entry) => entry.name),
-    ).toEqual(['Archive', 'b.jpg', 'z.jpg'])
-  })
+it('keeps folders and the allowed extensions', () => {
+  expect(
+    allowedMediaEntries(entries, ['JPG']).map((entry) => entry.name),
+  ).toEqual(['z.jpg', 'Archive', 'b.jpg'])
 })
 
 describe('parentMediaPath', () => {
@@ -68,7 +55,7 @@ describe('parentMediaPath', () => {
 })
 
 it('an empty allowed set hides files while leaving directories navigable', () => {
-  expect(mediaEntries(entries, { extensions: [] })).toEqual(
+  expect(allowedMediaEntries(entries, [])).toEqual(
     entries.filter((entry) => entry.type === 'dir'),
   )
 })

@@ -8,7 +8,6 @@ import { useMediaDirectory } from './media-data'
 import { LoadError } from '#/components/operation-error'
 import { Spinner } from '#/components/ui/spinner'
 import { getGitParentPath, isGitPathWithin } from '#/shared/git-path'
-import { mediaEntries } from './media-model'
 import { refusalMessage } from '#/place'
 import type { MediaCoordinates } from './media-browser'
 import type { MediaEntry } from './media-model'
@@ -78,10 +77,7 @@ export function MediaFolderTree({
     rows.push(row)
     if (!expanded.has(row.path)) return
     const entries = contents.get(row.path)?.entries ?? []
-    for (const folder of mediaEntries(
-      entries.filter((entry) => entry.type === 'dir'),
-      {},
-    )) {
+    for (const folder of entries.filter((entry) => entry.type === 'dir')) {
       visit({ path: folder.path, label: folder.name, level: row.level + 1 })
     }
   }
