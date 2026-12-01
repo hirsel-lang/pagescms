@@ -24,7 +24,7 @@ import {
   useContentDraft,
   useCreationId,
 } from '#/features/drafts/use-content-draft'
-import { useRepoView, type EntryId } from '#/place'
+import { maybe, useRepoView, type EntryId } from '#/place'
 import {
   DraftBadge,
   DraftSaveButton,
@@ -227,7 +227,7 @@ export function CollectionEntryCreator({
         )
       fileRev = rev
       await create.run(
-        { key, rev, path, message: message || undefined },
+        { key, rev, path, message: maybe(message || undefined) },
         {
           failureMessage,
           successMessage: _t({ message: 'Entry created' }),

@@ -242,7 +242,15 @@ export interface RepoViews {
     value: EntryView & WithDraft
   }
   'media.list': {
-    args: { branch: string; name: string; folder: string } & Paging
+    /** `search` keeps names containing it; `sort` is `name` (also when empty) or `size`. */
+    args: {
+      branch: string
+      name: string
+      folder: string
+      search: string
+      sort: string
+      dir: { tag: 'Asc' } | { tag: 'Desc' }
+    } & Paging
     value: MediaPage
   }
   references: {
@@ -303,7 +311,7 @@ export interface RepoCalls {
   }
   'draft.discard': { args: { key: DraftKey }; reply: undefined }
   'entry.save': {
-    args: { key: DraftKey; rev: bigint; message: string | undefined }
+    args: { key: DraftKey; rev: bigint; message: Option<string> }
     reply: OpId
   }
   /**
@@ -315,7 +323,7 @@ export interface RepoCalls {
       key: DraftKey
       rev: bigint
       merged: Option<Uint8Array>
-      message: string | undefined
+      message: Option<string>
     }
     reply: OpId
   }
@@ -325,7 +333,7 @@ export interface RepoCalls {
       key: DraftKey
       rev: bigint
       path: string
-      message: string | undefined
+      message: Option<string>
     }
     reply: OpId
   }

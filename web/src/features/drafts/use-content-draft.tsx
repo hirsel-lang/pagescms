@@ -13,6 +13,7 @@ import { useLingui as useUiMessages } from '@lingui/react/macro'
 import { useBlocker } from '@tanstack/react-router'
 import {
   argumentKey,
+  maybe,
   useRepoCall,
   useRepoPlace,
   type DraftKey,
@@ -22,7 +23,7 @@ import {
   type DraftView,
   type Frozen,
 } from '#/place'
-import { notifyError } from '#/lib/notifications'
+import { notifyError, toast } from '#/lib/notifications'
 import {
   DraftSession,
   type DraftCodec,
@@ -82,11 +83,11 @@ function useDraftTransport(key: DraftKey | undefined): DraftTransport {
         const { save: entry, config: configuration, key: k } = bound()
         return k.entry_id.tag === 'Config'
           ? configuration.run({ branch: k.branch, rev })
-          : entry.run({ key: k, rev, message })
+          : entry.run({ key: k, rev, message: maybe(message) })
       },
       resolve: (rev, message) => {
         const { resolve: call, key: k } = bound()
-        return call.run({ key: k, rev, merged: { tag: 'None' }, message })
+        return call.run({ key: k, rev, merged: { tag: 'None' }, message: maybe(message) })
       },
     }
   }, [])
@@ -175,6 +176,15 @@ export function useContentDraft<T>({
     session?.getSnapshot ?? (() => fallback),
     () => fallback,
   )
+  // A commit of an entry is announced once, when the view reports it (`.pages.yml` has its
+  // own notice on the configuration page).
+  const announced = useRef<number>(undefined)
+  useEffect(() => {
+    const outcome = state.outcome
+    if (outcome?.kind !== 'committed' || announced.current === outcome.at) return
+    announced.current = outcome.at
+    if (key?.entry_id.tag !== 'Config') toast.success(_t({ message: 'File saved' }))
+  }, [state.outcome])
   const visit = useRepoCall('visit')
   const visited = useRef<string>(undefined)
   useEffect(() => {

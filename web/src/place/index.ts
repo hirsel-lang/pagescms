@@ -64,6 +64,7 @@ export {
 export { readSession, refreshSession } from './session'
 export type * from './repo-api'
 export {
+  maybe,
   some,
   type Frozen,
   type Option,

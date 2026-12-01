@@ -46,3 +46,8 @@ export interface Projection {
 export function some<T>(option: Option<T>): T | undefined {
   return option.tag === 'Some' ? option.value : undefined
 }
+
+/** `value` as an `Option`: `None` when it is undefined. */
+export function maybe<T>(value: T | undefined): Option<T> {
+  return value === undefined ? { tag: 'None' } : { tag: 'Some', value }
+}
