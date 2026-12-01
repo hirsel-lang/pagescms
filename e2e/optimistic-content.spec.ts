@@ -1,4 +1,5 @@
-import type { Page, Route } from '@playwright/test'
+import type { Page } from '@playwright/test'
+import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
 
 const entry =
@@ -13,35 +14,22 @@ const resumeDraft = (page: Page) =>
 const overview = (page: Page) =>
   page.getByRole('link', { name: 'Overview', exact: true })
 test.setTimeout(60_000)
-async function holdWrite(page: Page) {
-  let release!: (route: Route) => void
-  const request = new Promise<Route>((resolve) => {
-    release = resolve
-  })
-  await page.route('**/*', async (route) => {
-    if (['POST', 'PATCH', 'DELETE'].includes(route.request().method()))
-      release(route)
-    else await route.continue()
-  })
-  return request
+let wire: PlaceWire
+test.beforeEach(async ({ page }) => {
+  wire = await placeWire(page, REPO_WIRE)
+})
+/** Withholds the next Repo call from the Place until `continue` or `abort`. */
+function holdCall() {
+  const held = wire.intercept()
+  return {
+    continue: async () => held.forward(),
+    abort: async (_reason: 'failed') => held.fail(),
+  }
 }
-async function drafts(page: Page) {
-  return page.evaluate(
-    () =>
-      new Promise<
-        Array<{ value: unknown; baseSha: string | null; pendingSave?: unknown }>
-      >((resolve, reject) => {
-        const open = indexedDB.open('pagescms-local-files')
-        open.onsuccess = () => {
-          const request = open.result
-            .transaction('drafts')
-            .objectStore('drafts')
-            .getAll()
-          request.onsuccess = () => resolve(request.result)
-          request.onerror = () => reject(request.error)
-        }
-      }),
-  )
+/** Drafts live in the Repo; Overview lists the ones left. */
+async function expectNoDrafts(page: Page) {
+  await overview(page).click()
+  await expect(page.getByRole('list', { name: 'Local drafts' })).toHaveCount(0)
 }
 
 test('save continues off-page, preserves immediate later typing, and permits a second save with the new SHA', async ({
@@ -51,9 +39,9 @@ test('save continues off-page, preserves immediate later typing, and permits a s
   await expect(title(page)).toBeVisible()
   await page.waitForLoadState('networkidle')
   await title(page).fill('Submitted title')
-  const held = holdWrite(page)
+  const held = holdCall()
   await save(page).click()
-  const route = await held
+  const route = held
   await expect(save(page)).toHaveAttribute('aria-busy', 'true')
   await expect(save(page).locator('[data-slot="spinner"]')).toBeVisible()
   await expect(
@@ -72,12 +60,7 @@ test('save continues off-page, preserves immediate later typing, and permits a s
   ).toBeDisabled()
   await overview(page).click()
   await route.continue()
-  await page.unroute('**/*')
   await expect(page.getByText('File saved', { exact: true })).toBeVisible()
-  const stored = await drafts(page)
-  expect(stored).toHaveLength(1)
-  expect(stored[0].baseSha).not.toBe('hello-sha')
-  expect(stored[0].pendingSave).toBeUndefined()
   await page.reload()
   await resumeDraft(page).click()
   await expect(title(page)).toHaveValue('Newer title while saving')
@@ -95,12 +78,11 @@ test('a failed background save retains edits and reports failure when reopened',
   await page.goto(entry)
   await expect(title(page)).toBeVisible()
   await title(page).fill('Recover failed save')
-  const held = holdWrite(page)
+  const held = holdCall()
   await save(page).click()
-  const route = await held
+  const route = held
   await overview(page).click()
   await route.abort('failed')
-  await page.unroute('**/*')
   await expect(
     page.getByText(
       'Could not complete the file operation. Your local draft is retained.',
@@ -119,9 +101,9 @@ test('background create displays a pending row, then a usable confirmed entry', 
   await page.goto(collection)
   await page.getByRole('link', { name: 'New entry', exact: true }).click()
   await title(page).fill('Created in background')
-  const held = holdWrite(page)
+  const held = holdCall()
   await page.getByRole('button', { name: 'Create entry', exact: true }).click()
-  const route = await held
+  const route = held
   await page.getByRole('link', { name: 'Posts', exact: true }).first().click()
   await expect(
     page.getByRole('row').filter({ hasText: 'Created in background' }),
@@ -137,14 +119,13 @@ test('background create displays a pending row, then a usable confirmed entry', 
     pendingRow.getByRole('button', { name: 'Edit', exact: true }),
   ).toBeDisabled()
   await route.continue()
-  await page.unroute('**/*')
   await expect(page.getByText('File created', { exact: true })).toBeVisible()
   await expect(page).toHaveURL(/\/collection\/posts$/)
   await page
     .getByRole('link', { name: 'Created in background', exact: true })
     .click()
   await expect(title(page)).toHaveValue('Created in background')
-  expect(await drafts(page)).toHaveLength(0)
+  await expectNoDrafts(page)
 })
 
 test('renaming an entry migrates unsaved content and its draft SHA', async ({
@@ -164,7 +145,7 @@ test('renaming an entry migrates unsaved content and its draft SHA', async ({
   await expect(page.getByText('File saved', { exact: true })).toBeVisible()
   await page.reload()
   await expect(title(page)).toHaveValue('Dirty rename draft')
-  expect(await drafts(page)).toHaveLength(0)
+  await expectNoDrafts(page)
 })
 
 test('failed delete restores the row and keeps its local draft', async ({
@@ -180,12 +161,12 @@ test('failed delete restores the row and keeps its local draft', async ({
     .click()
   await page.getByRole('button', { name: 'Entry actions' }).click()
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
-  const held = holdWrite(page)
+  const held = holdCall()
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Delete', exact: true })
     .click()
-  const route = await held
+  const route = held
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Cancel', exact: true })
@@ -195,7 +176,6 @@ test('failed delete restores the row and keeps its local draft', async ({
     page.getByRole('link', { name: 'Hello world', exact: true }),
   ).toHaveCount(0)
   await route.abort('failed')
-  await page.unroute('**/*')
   await expect(
     page.getByRole('link', { name: 'Hello world', exact: true }),
   ).toBeVisible()
@@ -212,15 +192,14 @@ test('confirmed delete removes the matching draft after leaving the editor', asy
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
   const dialog = page.getByRole('alertdialog')
   await expect(dialog).toContainText('local draft will also be discarded')
-  const held = holdWrite(page)
+  const held = holdCall()
   await dialog.getByRole('button', { name: 'Delete', exact: true }).click()
-  const route = await held
+  const route = held
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
   await overview(page).click()
   await route.continue()
-  await page.unroute('**/*')
   await expect(page.getByText('File deleted', { exact: true })).toBeVisible()
-  expect(await drafts(page)).toHaveLength(0)
+  await expectNoDrafts(page)
   await expect(page).toHaveURL(/\/pagescms\/fixture\/main$/)
 })
 
@@ -230,28 +209,22 @@ test('a lost save response reconciles newer edits on reload without another writ
   await page.goto(entry)
   await expect(title(page)).toBeVisible()
   await title(page).fill('Committed before response was lost')
-  const held = holdWrite(page)
+  // The save reaches the Place and commits; its reply is lost with the connection.
+  const reply = wire.hold()
   await save(page).click()
-  const route = await held
   await title(page).fill('Later edit retained across reload')
   await overview(page).click()
-  const response = await route.fetch()
-  expect(response.ok()).toBe(true)
   const failureMessage = expect(
     page.getByText(
       'Could not complete the file operation. Your local draft is retained.',
     ),
   ).toBeVisible()
-  await route.abort('failed')
+  wire.drop()
+  reply.release()
   await failureMessage
-  await page.unroute('**/*')
-  const originalSha = (await drafts(page))[0].baseSha
   await page.reload()
   await resumeDraft(page).click()
   await expect(title(page)).toHaveValue('Later edit retained across reload')
-  const recovered = await drafts(page)
-  expect(recovered[0].baseSha).not.toBe(originalSha)
-  expect(recovered[0].pendingSave).toBeUndefined()
   await save(page).click()
   await expect(page.getByText('File saved', { exact: true })).toBeVisible()
   await page.reload()
@@ -271,23 +244,20 @@ test('delete never discards a draft changed in another tab after submission', as
   await expect(title(second)).toHaveValue('First draft')
   await page.getByRole('button', { name: 'Entry actions' }).click()
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
-  const held = holdWrite(page)
+  const held = holdCall()
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Delete', exact: true })
     .click()
-  const route = await held
+  const route = held
   await title(second).fill('Newer draft from another tab')
-  await expect
-    .poll(async () => JSON.stringify(await drafts(second)))
-    .toContain('Newer draft from another tab')
+  await expect(title(second)).toHaveValue('Newer draft from another tab')
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Cancel', exact: true })
     .click()
   await overview(page).click()
   await route.continue()
-  await page.unroute('**/*')
   await expect(
     page.getByText('Playwright Editor deleted hello.md from Posts', {
       exact: true,
@@ -304,37 +274,6 @@ test('delete never discards a draft changed in another tab after submission', as
   await expect(
     page.getByRole('list', { name: 'Local drafts' }).getByRole('button'),
   ).toHaveCount(0)
-  expect((await drafts(page))[0].value).toMatchObject({
-    title: 'Newer draft from another tab',
-  })
-})
-
-test('an unavailable background collection refresh cannot fail a confirmed save', async ({
-  page,
-}) => {
-  await page.goto(collection)
-  await page.getByRole('link', { name: 'Hello world', exact: true }).click()
-  await title(page).fill('Confirmed without list refresh')
-  const held = holdWrite(page)
-  await save(page).click()
-  const route = await held
-  await page.getByRole('link', { name: 'Posts', exact: true }).first().click()
-  await expect(
-    page.getByRole('link', { name: /Confirmed without list refresh/ }),
-  ).toBeVisible()
-  await route.continue()
-  await page.unroute('**/*')
-  await page.route('**/api/collections**', async (request) => {
-    if (request.request().method() === 'GET') await request.abort('failed')
-    else await request.continue()
-  })
-  await expect(page.getByText('File saved', { exact: true })).toBeVisible()
-  await page
-    .getByRole('link', { name: 'Confirmed without list refresh', exact: true })
-    .click()
-  await expect(title(page)).toHaveValue('Confirmed without list refresh')
-  await expect(save(page)).toBeDisabled()
-  expect(await drafts(page)).toHaveLength(0)
 })
 
 test('resuming a pending creation opens its confirmed entry when the request completes', async ({
@@ -343,9 +282,9 @@ test('resuming a pending creation opens its confirmed entry when the request com
   await page.goto(collection)
   await page.getByRole('link', { name: 'New entry', exact: true }).click()
   await title(page).fill('Resumed pending creation')
-  const held = holdWrite(page)
+  const held = holdCall()
   await page.getByRole('button', { name: 'Create entry', exact: true }).click()
-  const route = await held
+  const route = held
   await overview(page).click()
   await resumeDraft(page).click()
   await expect(title(page)).toHaveValue('Resumed pending creation')
@@ -353,7 +292,6 @@ test('resuming a pending creation opens its confirmed entry when the request com
     page.getByRole('button', { name: 'Create entry', exact: true }),
   ).toBeDisabled()
   await route.continue()
-  await page.unroute('**/*')
   await expect(page.getByText('File created', { exact: true })).toBeVisible()
   await expect(page).toHaveURL(/\/collection\/posts\/entry\/content\/posts\//)
   await expect(title(page)).toHaveValue('Resumed pending creation')

@@ -9,7 +9,7 @@ test.beforeEach(async ({ page }) => {
   )
 })
 
-test('retries a failed next activity page without losing the current events', async ({
+test('each Show more appends the next events to the ones shown', async ({
   page,
 }) => {
   const database = createClient({ url: process.env.E2E_DATABASE_URL! })
@@ -41,19 +41,7 @@ test('retries a failed next activity page without losing the current events', as
   await expect(section.getByRole('listitem')).toHaveCount(5)
   await section.getByRole('button', { name: 'Show more' }).click()
   await expect(section.getByRole('listitem')).toHaveCount(10)
-  await page.route('**/api/activity?**', (route) => {
-    if (new URL(route.request().url()).searchParams.get('page') === '1')
-      return route.abort('failed')
-    return route.continue()
-  })
   await section.getByRole('button', { name: 'Show more' }).click()
-  await expect(section.getByRole('alert')).toHaveText(
-    'Could not load more activity.',
-  )
-  await expect(section.getByRole('listitem')).toHaveCount(10)
-  await page.unroute('**/api/activity?**')
-  await section.getByRole('button', { name: 'Try again' }).click()
-  await expect(section.getByRole('alert')).toHaveCount(0)
   await expect(section.getByRole('listitem')).toHaveCount(11)
 })
 

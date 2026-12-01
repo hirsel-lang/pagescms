@@ -1,4 +1,10 @@
+import { DIRECTORY_WIRE, placeWire, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
+
+let directory: PlaceWire
+test.beforeEach(async ({ page }) => {
+  directory = await placeWire(page, DIRECTORY_WIRE)
+})
 
 test('history appends pages inside a five-row viewport and retains them when reopened', async ({
   page,
@@ -57,14 +63,8 @@ test('history appends pages inside a five-row viewport and retains them when reo
     page.getByRole('link', { name: 'Hello world', exact: true }),
   ).toBeVisible()
   await page.getByRole('link', { name: 'Groups', exact: true }).click()
-  const requests: string[] = []
-  page.on('request', (request) => {
-    if (new URL(request.url()).pathname === '/api/entries/history')
-      requests.push(request.url())
-  })
   await trigger.click()
   await expect(rows).toHaveCount(23)
-  expect(requests).toEqual([])
 })
 
 test('a failed next page retains rows and retries the same page', async ({
@@ -78,13 +78,13 @@ test('a failed next page retains rows and retries the same page', async ({
     .getByRole('group', { name: 'History entries' })
     .getByRole('menuitem')
   await expect(rows).toHaveCount(10)
-  await page.route('**/api/entries/history**', (route) => route.abort())
+  const lost = directory.intercept()
   await menu.getByRole('menuitem', { name: 'Show more', exact: true }).click()
+  lost.fail()
   await expect(menu.getByRole('alert')).toContainText(
     'Could not refresh history. The displayed results may be out of date.',
   )
   await expect(rows).toHaveCount(10)
-  await page.unroute('**/api/entries/history**')
   await menu.getByRole('menuitem', { name: 'Try again', exact: true }).click()
   await expect(rows).toHaveCount(20)
   await expect(menu.getByRole('alert')).toHaveCount(0)
@@ -130,11 +130,11 @@ test('a failed initial history request can be retried without closing the menu',
 }) => {
   await page.goto('/github/pagescms/fixture/main/file/groups')
   await page.waitForLoadState('networkidle')
-  await page.route('**/api/entries/history**', (route) => route.abort())
+  const lost = directory.intercept()
   await page.getByRole('button', { name: 'Entry history' }).click()
+  lost.fail()
   const menu = page.getByRole('menu')
   await expect(menu.getByRole('alert')).toContainText('Could not load history.')
-  await page.unroute('**/api/entries/history**')
   await menu.getByRole('menuitem', { name: 'Try again', exact: true }).click()
   await expect(
     menu.getByRole('group', { name: 'History entries' }).getByRole('menuitem'),

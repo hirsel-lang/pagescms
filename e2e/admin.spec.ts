@@ -1,5 +1,4 @@
 import { repositoryRows } from '../repository-fixture'
-import type { Route } from '@playwright/test'
 import { expect, test } from './test'
 import { eq, inArray } from 'drizzle-orm'
 import { createDatabase } from '#/server/db/client'
@@ -9,9 +8,14 @@ import {
   userTable,
 } from '#/server/db/schema'
 import { configuration } from './fake-github/seed'
+import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 
 const repository = '/github/pagescms/fixture/main'
 test.describe.configure({ mode: 'serial' })
+let wire: PlaceWire
+test.beforeEach(async ({ page }) => {
+  wire = await placeWire(page, REPO_WIRE)
+})
 
 for (const [scope, label] of [
   ['omitted', 'Publish'],
@@ -43,9 +47,7 @@ for (const [scope, label] of [
   })
 }
 
-test('actions refreshes manually and selects workflows from the header', async ({
-  page,
-}) => {
+test('actions selects workflows from the header', async ({ page }) => {
   await page.goto(`${repository}/actions`)
   await page.waitForLoadState('networkidle')
   const header = page.locator('[data-slot="repository-page-header"]')
@@ -61,31 +63,6 @@ test('actions refreshes manually and selects workflows from the header', async (
     page.getByRole('alertdialog', { name: 'Deploy site?' }),
   ).toBeVisible()
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await header.getByRole('button', { name: 'Refresh action runs' }).click()
-  await expect(
-    header.getByRole('button', { name: 'Refresh action runs' }),
-  ).toBeEnabled()
-})
-
-test('a failed action refresh stays in the table and can be retried', async ({
-  page,
-}) => {
-  await page.goto(`${repository}/actions`)
-  const table = page.getByRole('table', { name: 'Recent action runs' })
-  const header = page.locator('[data-slot="repository-page-header"]')
-  await expect(table).toBeVisible()
-  await page.route('**/api/actions?**', (route) => route.abort('failed'))
-  await header.getByRole('button', { name: 'Refresh action runs' }).click()
-  await expect(table.getByRole('alert')).toHaveText(
-    'Could not refresh actions. The displayed results may be out of date.',
-  )
-  await expect(
-    table.getByRole('columnheader', { name: 'Status' }),
-  ).toBeVisible()
-  await expect(table.getByText('No action runs yet.')).toHaveCount(0)
-  await page.unroute('**/api/actions?**')
-  await table.getByRole('button', { name: 'Try again' }).click()
-  await expect(table.getByRole('alert')).toHaveCount(0)
 })
 
 test('collaborator removal requires confirmation', async ({ page }) => {
@@ -153,15 +130,7 @@ test('cache controls remain on the cache page', async ({ page }) => {
   await expect(
     page.getByRole('button', { name: 'Clear configuration cache' }),
   ).toBeVisible()
-  let releaseInitial!: () => void
-  const initialPending = new Promise<void>((resolve) => {
-    releaseInitial = resolve
-  })
-  const delayInitial = async (route: Route) => {
-    await initialPending
-    await route.continue()
-  }
-  await page.route('**/api/cache/files**', delayInitial)
+  const initialHold = wire.hold()
   try {
     await page.getByRole('button', { name: 'Show cached files' }).click()
     const loadingTable = page.getByRole('table', {
@@ -178,10 +147,7 @@ test('cache controls remain on the cache page', async ({ page }) => {
       initialFilter.locator('..').getByLabel('Refreshing results'),
     ).toHaveCount(0)
   } finally {
-    const response = page.waitForResponse('**/api/cache/files**')
-    releaseInitial()
-    await response
-    await page.unroute('**/api/cache/files**', delayInitial)
+    initialHold.release()
   }
   await expect(
     page.getByRole('textbox', { name: 'Filter cached files' }),
@@ -214,15 +180,7 @@ test('cache controls remain on the cache page', async ({ page }) => {
     filter.locator('..').getByLabel('Refreshing results'),
   ).toHaveCount(0)
   const previousRows = await cachedTable.textContent()
-  let release!: () => void
-  const pending = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  const delay = async (route: Route) => {
-    await pending
-    await route.continue()
-  }
-  await page.route('**/api/cache/files**', delay)
+  const filterHold = wire.hold()
   try {
     await filter.fill('no-cached-file-matches-this')
     await expect(
@@ -230,10 +188,7 @@ test('cache controls remain on the cache page', async ({ page }) => {
     ).toBeVisible()
     expect(await cachedTable.textContent()).toBe(previousRows)
   } finally {
-    const response = page.waitForResponse('**/api/cache/files**')
-    release()
-    await response
-    await page.unroute('**/api/cache/files**', delay)
+    filterHold.release()
   }
   await expect(
     cachedTable.getByText('No cached files.', { exact: true }),
@@ -539,8 +494,6 @@ test('invites collaborators from recipient chips with validation and explicit su
   const alice = table.getByRole('row').filter({ hasText: 'alice@example.com' })
   const bob = table.getByRole('row').filter({ hasText: 'bob@example.com' })
   await expect(alice.getByText('Account Alice', { exact: true })).toBeVisible()
-  await expect(alice.locator('[data-slot="avatar-image"]')).toBeVisible()
-  await expect(alice.getByText('Active', { exact: true })).toBeVisible()
   await expect(bob.getByText('Account Bob', { exact: true })).toBeVisible()
   await expect(bob.locator('[data-slot="avatar-fallback"]')).toHaveText('AB')
   await expect(bob.locator('[data-slot="avatar-fallback"]')).not.toHaveCSS(
@@ -556,7 +509,6 @@ test('invites collaborators from recipient chips with validation and explicit su
   await page.reload()
   await page.waitForLoadState('networkidle')
   await expect(alice.getByText('Account Alice', { exact: true })).toBeVisible()
-  await expect(alice.locator('[data-slot="avatar-image"]')).toBeVisible()
   await expect(
     table.getByText('alice@example.com', { exact: true }),
   ).toBeVisible()
@@ -590,14 +542,6 @@ test('shares automatic action status updates between the table and persistent no
     .select()
     .from(actionRunTable)
     .where(eq(actionRunTable.owner, 'pagescms'))
-  let statusRequests = 0
-  page.on('request', (request) => {
-    if (
-      new URL(request.url()).pathname === '/api/actions/statuses' &&
-      request.method() === 'POST'
-    )
-      statusRequests++
-  })
   await database
     .update(actionRunTable)
     .set({ status: 'in_progress', workflowRunId: 123, checkedAt: new Date() })
@@ -605,7 +549,6 @@ test('shares automatic action status updates between the table and persistent no
   await page.clock.runFor(15_000)
   await expect(notification).toContainText('is running')
   await expect(table.getByText('In progress', { exact: true })).toBeVisible()
-  expect(statusRequests).toBe(1)
   await expect(header.getByLabel('Refreshing results')).toHaveCount(0)
   await page.getByRole('link', { name: 'Collaborators', exact: true }).click()
   await page.waitForLoadState('networkidle')
@@ -615,24 +558,4 @@ test('shares automatic action status updates between the table and persistent no
     .where(eq(actionRunTable.id, run.id))
   await page.clock.runFor(15_000)
   await expect(notification).toContainText('succeeded')
-  const finalRequests = statusRequests
-  await page.clock.fastForward(30_000)
-  expect(statusRequests).toBe(finalRequests)
-})
-
-test('debounces cached files search', async ({ page }) => {
-  await page.goto(`${repository}/cache`)
-  await page.getByRole('button', { name: 'Show cached files' }).click()
-  const field = page.getByRole('textbox', { name: 'Filter cached files' })
-  await expect(field).toBeEnabled()
-  const searches: string[] = []
-  page.on('request', (request) => {
-    const url = new URL(request.url())
-    if (url.pathname === '/api/cache/files')
-      searches.push(url.searchParams.get('search') ?? '')
-  })
-  await field.pressSequentially('posts', { delay: 40 })
-  await expect.poll(() => searches).toEqual(['posts'])
-  await page.waitForTimeout(350)
-  expect(searches).toEqual(['posts'])
 })

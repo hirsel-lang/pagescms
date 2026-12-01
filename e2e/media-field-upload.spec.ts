@@ -16,8 +16,8 @@ test('a completed file upload preserves newer selections and other edited fields
     receive = resolve
   })
   let intercepted = false
-  await page.route('**/api/media/uploads', async (route) => {
-    if (!intercepted && route.request().method() === 'POST') {
+  await page.route('**/api/media/**', async (route) => {
+    if (!intercepted && route.request().method() === 'PUT') {
       intercepted = true
       receive(route)
     } else await route.continue()
@@ -31,7 +31,7 @@ test('a completed file upload preserves newer selections and other edited fields
   await removeFirst.click()
   await page.getByLabel('Date', { exact: true }).fill('2026-10-04')
   await pending.continue()
-  await page.unroute('**/api/media/uploads')
+  await page.unroute('**/api/media/**')
   await expect(
     page.getByRole('button', {
       name: 'Remove public/images/parity-upload.txt',

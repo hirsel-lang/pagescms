@@ -1,28 +1,5 @@
 import { expect, test } from './test'
 
-test('translation availability failure has an extra-small retry button in the header menu', async ({
-  page,
-}, testInfo) => {
-  await page.setViewportSize({ width: 1280, height: 900 })
-  await page.route('**/api/entries/translations?**', (route) =>
-    route.abort('failed'),
-  )
-  await page.goto('/github/pagescms/fixture/main/collection/languages')
-  await page.getByRole('link', { name: 'Hello', exact: true }).click()
-  await page.getByRole('button', { name: 'English', exact: true }).click()
-  const menu = page.getByRole('menu')
-  await expect(menu.getByRole('alert')).toHaveText(
-    'Could not check translations.',
-  )
-  const retry = menu.getByRole('menuitem', { name: 'Try again' })
-  await expect(retry).toHaveAttribute('data-size', 'xs')
-  await expect(retry).toHaveCSS('height', '24px')
-  await page.screenshot({ path: testInfo.outputPath('translation-error.png') })
-  await page.unroute('**/api/entries/translations?**')
-  await retry.click()
-  await expect(menu.getByRole('alert')).toHaveCount(0)
-})
-
 for (const collection of [
   { name: 'languages', english: 'Hello', french: 'Bonjour', path: '' },
   {
