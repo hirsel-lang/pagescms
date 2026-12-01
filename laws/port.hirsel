@@ -26,15 +26,29 @@ pub type SignIn: codec + send {
     verifier: String
 }
 
+/// `collab.invite` by the session `sid`, with the op id the shell minted. Before the step the
+/// shell asks GitHub two things (§3.7 "Who manages"): with the user's token, whether the user
+/// can push (`push`), and as the App, which installation covers the repository (`app`: its id
+/// and its account's login, `None` when there is none).
+pub type InviteAsk: send {
+    sid: String,
+    op: iface.DirOp,
+    repo: iface.RepoId,
+    email: String,
+    push: bool,
+    app: Option[(u64, String)]
+}
+
 /// `Start` is every process start: the kernel re-arms from its rows. `Open(req, sid, owner,
 /// name)` is `repos.open` (§2.6 step 1) and `Token(req, sid, repo)` is `GET /api/token` for
 /// that repository's Place (step 2). `RevokeUser(req, sid, uid)` is `admin.revoke_user`.
 /// `Hook` is a verified, normalized delivery (§2.8) with the op id the shell minted for it. `Tick` is a `Wake` coming due.
 /// `JobDone(repo)` is the executor saying it finished, or gave up on, the `Job` of that Repo.
+/// `Invite` is `collab.invite` of one address (§3.7).
 pub type DirIn: send = Start(DirConfig) | SignIn(SignIn) | Open(u64, String, String, String)
     | Token(u64, String, iface.RepoId) | RevokeUser(u64, String, iface.Uid) | Hook(iface.Event,
     iface.DirOp)
-    | Answer(iface.Ticket, iface.Answer) | Tick | JobDone(iface.RepoId)
+    | Answer(iface.Ticket, iface.Answer) | Tick | JobDone(iface.RepoId) | Invite(InviteAsk)
 
 /// How a request ended. `Minted(req, uid, audience, expires_ms)` is the scoped token the shell
 /// mints (§2.6 step 2): its subject, its one audience and its expiry.
@@ -63,10 +77,13 @@ pub type BrowserCall: send = Visit(String, iface.EntryId, String) | FolderCreate
 pub type RepoIn: send = Start(iface.Seed) | Entry(iface.RepoCall) | Browser(iface.Uid, BrowserCall)
     | Tick
 
-/// `reply` is set for an `Entry`.
+/// `reply` is set for an `Entry`. `hold` is set for a `Claim` that answered `Idle` on a Repo
+/// that can come to have work by itself (§2.7): the shell keeps the claim, runs it again at
+/// that time or after a step that returned a `Queue` effect, and answers it only then.
 pub type RepoOut: send {
     reply: Option[iface.RepoReply],
-    effects: List[iface.RepoEffect]
+    effects: List[iface.RepoEffect],
+    hold: Option[u64]
 }
 
 /// `Unlanded` names an entry point no kernel has yet: the laws that need it are red.

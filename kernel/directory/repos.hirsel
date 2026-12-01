@@ -18,15 +18,15 @@ pub const INVITE_SENDER_DAILY: u32 = 100
 
 pub const INVITE_REPO_DAILY: u32 = 200
 
-/// How long one `claim` waits in a Repo for work (§2.4 Workers).
+/// The lease a `claim` asks for (§2.4 Workers).
 pub const CLAIM_MS: u64 = 25000
-
-/// A Repo that answered `Idle` is claimed once more after this long before it goes cold: an
-/// item whose `claim` reply was lost is free again by then.
-pub const COLD_MS: u64 = 900000
 
 /// An effect that got no answer is ordered again after this long.
 pub const RESEND_MS: u64 = 30000
+
+/// A `claim` that got no answer is ordered again after this long. A Repo holds a claim while
+/// a Caller is admitted, which is at most `ADMISSION_MS` (§2.7).
+pub const CLAIM_GUARD_MS: u64 = iface.ADMISSION_MS + RESEND_MS
 
 /// A mail the provider asked to retry waits this long, doubled per attempt up to an hour.
 pub const MAIL_RETRY_MS: u64 = 60000
@@ -54,13 +54,14 @@ pub type RepoWork: codec + send = Idle | MaybeWork | PollAt(u64)
 
 /// `repos[repo_id]`. `seq` is the version counter of admissions and of `identify`;
 /// `facts_seq` is its value when owner, name or default branch last changed, and `told_seq`
-/// the highest `facts_seq` the Repo has acknowledged. `quiet` is set once a claim has answered
-/// `Idle` with no one admitted; a second such answer, `COLD_MS` later, lets the Repo go cold.
-/// `claims` counts the claims sent, and `claim_open` says the last one has no answer yet: an
-/// answer to any other claim is a repeat or came too late, and hands out no job. `leased_ms`
-/// is when the last lease any claim answer named runs out. Until then the Repo may hold an
-/// item nobody finishes (the answer came too late, the executor died or gave up, or the
-/// `complete` was lost), so an `Idle` before then does not say the queue is empty.
+/// the highest `facts_seq` the Repo has acknowledged. `claims` counts the claims sent, and
+/// `claim_open` says the last one has no answer yet: an answer to any other claim is a repeat
+/// or came too late, and hands out no job. An open claim that has no answer at
+/// `claim_guard_ms` is taken for lost and sent again. `poked` says the Directory made the Repo queue
+/// something, or admitted someone, while that claim was open: its `Idle` may have been read
+/// before then, so the queue is claimed once more. Any other `Idle` says the Repo has no
+/// work and cannot come to have any before the Directory calls it again (§2.7), and the row
+/// goes `Idle` until then.
 pub type RepoRow: codec + send {
     owner_id: u64,
     owner: String,
@@ -75,10 +76,17 @@ pub type RepoRow: codec + send {
     seq: u64,
     facts_seq: u64,
     told_seq: u64,
-    quiet: bool,
     claims: u64,
     claim_open: bool,
-    leased_ms: u64
+    claim_guard_ms: u64,
+    poked: bool,
+    /// The `RevokeCollaborators` ops that still have this repository's Repo to call. While
+    /// there is one, membership admits nobody: the index still names members whose grant ended.
+    /// `was_installation` and `was_owner` are the installation and owner from before the first
+    /// of them: an invite that began then is still sent to the Repo under those.
+    revoking: u32,
+    was_installation: Option[u64],
+    was_owner: u64
 }
 
 /// `installations[installation_id]`.
@@ -225,7 +233,7 @@ pub type Turn: send {
 /// What a ticket of this lane names. `OpStep(op, 0)` is the op's own Repo call, and
 /// `OpStep(op, 1 + i)` the `collab_remove` that undoes item `i` of an invite.
 type Tag: codec = Ensure(iface.RepoId) | Told(iface.RepoId, u64) | Deliver(String) | Claim(
-    iface.RepoId, u64) | OpStep(iface.DirOp, u32) | MailOut(String) | Fire
+    iface.RepoId, u64) | OpStep(iface.DirOp, u32) | MailOut(String) | Admitted(iface.RepoId) | Fire
 
 /// The first byte of every ticket of this lane.
 const TICKET_K2: u8 = 0x32
@@ -331,7 +339,6 @@ fn refact(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, owner_id: u64, owne
         store.put(mut tx, t.repos_by_address, address(owner, name), id) ?=> Store
         if let Some(_) = row.reach {
             row.work = MaybeWork
-            row.quiet = false
         }
     }
     save_repo(mut tx, t, id, was, row)
@@ -415,10 +422,16 @@ fn source_of(tx: store.Tx, t: RepoTables, id: iface.RepoId, actor: Actor, push: 
     if let Granted = push {
         return Ok(Some(User))
     }
-    if actor.email_verified {
-        if let Some(_) = store.fetch(tx, t.memberships, (id, clone(actor.email))) ?=> Store {
-            return Ok(Some(Installation))
+    if !actor.email_verified {
+        return Ok(None)
+    }
+    if let Some(row) = store.fetch(tx, t.repos, id) ?=> Store {
+        if row.revoking > 0 {
+            return Ok(None)
         }
+    }
+    if let Some(_) = store.fetch(tx, t.memberships, (id, clone(actor.email))) ?=> Store {
+        return Ok(Some(Installation))
     }
     Ok(None)
 }
@@ -469,7 +482,8 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
                 let fresh = RepoRow(owner_id: seen.owner_id, owner: clone(seen.owner),
                     name: clone(seen.name), default_branch: clone(seen.default_branch),
                     installation_id: seen.installation_id, epoch: 0, reach: None, state: Live,
-                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, quiet: false, claims: 0, claim_open: false, leased_ms: 0)
+                    last_opened_ms: now_ms, work: Idle, seq: 1, facts_seq: 1, told_seq: 0, claims: 0, claim_open: false, claim_guard_ms: 0, poked: false,
+                    revoking: 0, was_installation: None, was_owner: 0)
                 store.put(mut tx, t.repos_by_address, address(seen.owner, seen.name), id) ?=> Store
                 save_repo(mut tx, t, id, Idle, fresh)?
             },
@@ -499,9 +513,9 @@ pub type Minted: codec + send {
     reach: iface.Reach
 }
 
-/// Repeats the admission decision, raises `repos.seq`, records the live admission and marks
-/// the Repo as having work, in one transaction. The effect is the `admit` the Repo must see
-/// before the token is used.
+/// Repeats the admission decision, raises `repos.seq` and records the live admission, in one
+/// transaction. The effect is the `admit` the Repo must see before the token is used; its
+/// answer has the queue claimed, since the user can enqueue from then on.
 pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result[(Minted, List[
     iface.DirectoryEffect]), Fault] {
     let mut row = repo_row(tx, t, input.repo_id)?
@@ -519,8 +533,6 @@ pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result
     }
     let was = row.work
     row.seq += 1
-    row.work = MaybeWork
-    row.quiet = false
     let version = row.seq
     let good_until = if now_ms + iface.ADMISSION_MS < input.until_ms {
         now_ms + iface.ADMISSION_MS
@@ -538,7 +550,7 @@ pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result
         github_login: clone(input.actor.github_login), source: source, version: version,
         good_until_ms: good_until)
     let mut effects: List[iface.DirectoryEffect] = list.new()
-    list.push(mut effects, CallRepo(ticket(Fire), id, Admit(clone(admission))))
+    list.push(mut effects, CallRepo(ticket(Admitted(id)), id, Admit(clone(admission))))
     Ok((Minted(admission: take admission, reach: take reach), take effects))
 }
 
@@ -639,7 +651,8 @@ fn drop_live(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, uid: iface.Uid) 
     Ok(())
 }
 
-/// Marks a live Repo as possibly having queue items: the Directory just made it queue some.
+/// Marks a live Repo as possibly having queue items: the Directory just made it queue some,
+/// or admitted a user who can. A claim that is open may have been answered before that.
 fn poke(mut tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[(), Fault] {
     let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
         return Ok(())
@@ -657,21 +670,12 @@ fn poke(mut tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[(), Fault] 
         return Ok(())
     }
     let was = row.work
-    row.work = MaybeWork
-    row.quiet = false
-    save_repo(mut tx, t, id, was, row)
-}
-
-/// Whether a user's admission to the repository is still good at `now_ms`.
-fn has_live(tx: store.Tx, t: RepoTables, id: iface.RepoId, now_ms: u64) -> Result[bool, Fault] {
-    for uid in live_of(tx, t, id)? {
-        if let Some(row) = store.fetch(tx, t.live_admissions, (clone(uid), id)) ?=> Store {
-            if row.good_until_ms > now_ms {
-                return Ok(true)
-            }
-        }
+    if row.claim_open {
+        row.poked = true
+    } else {
+        row.work = MaybeWork
     }
-    Ok(false)
+    save_repo(mut tx, t, id, was, row)
 }
 
 // ---- Installations (§3.8) ------------------------------------------------------------------
@@ -966,6 +970,14 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
         _ => return Error(Refused(Purged)),
     }
     let inst = manager(row, input.manage)?
+    // A repository with no Place has no collaborators table to put the members in.
+    if let None = row.reach {
+        return Error(Refused(Unavailable("This repository is not open yet")))
+    }
+    if row.revoking > 0 {
+        return Error(Refused(Unavailable(
+            "The GitHub App's access to this repository is changing. Try again shortly.")))
+    }
     let mut emails: List[iface.Email] = list.new()
     for text in input.emails {
         let Some(email) = invite_email(text) else {
@@ -1113,13 +1125,20 @@ fn invite_effects(tx: store.Tx, t: RepoTables, id: iface.DirOp, op_row: iface.Op
                     Some(who) => clone(who),
                     None => fail("an invite has no starter"),
                 }
-                let inst = match row.installation_id {
+                // An invite a grant's end overtook is put under the grant it began with, so
+                // the `collab_revoke` that waits for it ends its members too.
+                let (granted, owner_id) = if row.revoking > 0 {
+                    (row.was_installation, row.was_owner)
+                } else {
+                    (row.installation_id, row.owner_id)
+                }
+                let inst = match granted {
                     Some(n) => n,
                     None => 0,
                 }
                 list.push(mut put, iface.CollabItem(email: clone(item.email),
                     uid: clone(item.uid), name: None, invited_by: take by,
-                    installation_id: inst, owner_id: row.owner_id,
+                    installation_id: inst, owner_id: owner_id,
                     role: iface.collaborator()))
             },
             Failed(_) => {
@@ -1177,9 +1196,38 @@ fn op_effects(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, op_
     Ok(waiting)
 }
 
+/// Whether an invite to the repository still waits for the Repo's answer to its `collab_put`.
+fn invite_unanswered(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[bool, Fault] {
+    let mut running: List[iface.DirOp] = list.new()
+    {
+        let mut rows = store.range(tx, t.ops_by_state, Unbounded, Unbounded) ?=> Store
+        while let Some((k, _)) = store.next_in(tx, mut rows) ?=> Store {
+            list.push(mut running, clone(k))
+        }
+    }
+    for op in running {
+        let Some(op_row) = store.fetch(tx, t.ops, clone(op)) ?=> Store else {
+            continue
+        }
+        if let Invite(repo_id, items) = op_row.body {
+            if repo_id != id {
+                continue
+            }
+            for item in items {
+                if let Reserved = item.progress {
+                    return Ok(true)
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Calls the next repository of a `RevokeCollaborators` op, from position `from` of its list. A
 /// repository with no live Place holds no members and is passed over. The op's row is written
 /// here: `Running(n)` with the call to repository `n` out, or `Succeeded` past the last one.
+/// The call waits while an invite to that repository has no answer to its `collab_put`: a
+/// Repo applies each op once, so after the answer no send of that put can add a member.
 fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
     from: u32, mut effects: List[iface.DirectoryEffect]) -> Result[bool, Fault] {
     let mut next: iface.OpRow = take op_row
@@ -1192,6 +1240,7 @@ fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, ta
         if routable(tx, t, repos[at])? {
             break
         }
+        revoking_add(mut tx, t, repos[at], false)?
         at += 1
     }
     if at >= list.len(repos) {
@@ -1199,13 +1248,35 @@ fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, ta
         return Ok(false)
     }
     let step: u32 = int.truncate(at)
-    list.push(mut effects, CallRepo(ticket(OpStep(clone(id), step)), repos[at], CollabRevoke(clone(
-        id), take which)))
+    if !invite_unanswered(tx, t, repos[at])? {
+        list.push(mut effects, CallRepo(ticket(OpStep(clone(id), step)), repos[at], CollabRevoke(
+            clone(id), take which)))
+    }
     next.phase = Running(step)
     next.updated_ms = now_ms
     store.put(mut tx, t.ops, clone(id), take next) ?=> Store
     op_arm(mut tx, t, id, now_ms + RESEND_MS)?
     Ok(true)
+}
+
+/// Counts a `RevokeCollaborators` op that names the repository in, or out once its Repo
+/// answered or has no live Place.
+fn revoking_add(mut tx: store.Tx, t: RepoTables, id: iface.RepoId, more: bool) -> Result[(), Fault] {
+    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
+        return Ok(())
+    }
+    let mut row: RepoRow = take found
+    let was = row.work
+    if more {
+        if row.revoking == 0 {
+            row.was_installation = row.installation_id
+            row.was_owner = row.owner_id
+        }
+        row.revoking += 1
+    } else if row.revoking > 0 {
+        row.revoking -= 1
+    }
+    save_repo(mut tx, t, id, was, row)
 }
 
 /// Ends the members `which` names in each of `repos` (upstream's `revokeCollaborators`): the
@@ -1215,6 +1286,9 @@ fn revoke_members(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
     iface.DirectoryEffect]) -> Result[(), Fault] {
     if list.len(repos) == 0 {
         return Ok(())
+    }
+    for r in repos {
+        revoking_add(mut tx, t, r, true)?
     }
     let op_row = iface.OpRow(starter: None, body: RevokeCollaborators(which, take repos),
         phase: Running(0), created_ms: now_ms, updated_ms: now_ms)
@@ -1503,6 +1577,7 @@ fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step
             if step != running || at >= list.len(repos) {
                 return Ok(())
             }
+            revoking_add(mut tx, t, repos[at], false)?
             poke(mut tx, t, repos[at])?
             let _ = revoke_step(mut tx, t, now_ms, id, take op_row, step + 1, mut effects)?
             Ok(())
@@ -1684,11 +1759,11 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
                             }
                         }
                     }
+                    revoke_members(mut tx, t, now_ms, input.op, OfInstallation(e.installation_id),
+                        clone(theirs), mut effects)?
                     for r in theirs {
                         set_installation(mut tx, t, r, None, None)?
                     }
-                    revoke_members(mut tx, t, now_ms, input.op, OfInstallation(e.installation_id),
-                        take theirs, mut effects)?
                 },
                 Suspended => put_installation(mut tx, t, e.installation_id, e.account, Some(
                     e.selection), Some(true))?,
@@ -1710,10 +1785,12 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
             }
             let mut removed: List[iface.RepoId] = list.new()
             for r in e.removed {
-                set_installation(mut tx, t, r.id, None, Some(e.installation_id))?
                 list.push(mut removed, r.id)
             }
             revoke_members(mut tx, t, now_ms, input.op, AllMembers, take removed, mut effects)?
+            for r in e.removed {
+                set_installation(mut tx, t, r.id, None, Some(e.installation_id))?
+            }
         },
         InstallationTarget(e) => {
             put_installation(mut tx, t, e.installation_id, e.account, None, None)?
@@ -1744,15 +1821,15 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
                     Transferred => {
                         // The installation of the account that gave the repository away no
                         // longer covers it; `repos.open` asks GitHub for the new one.
+                        let mut moved: List[iface.RepoId] = list.new()
+                        list.push(mut moved, e.repo.id)
+                        revoke_members(mut tx, t, now_ms, input.op, NotOfOwner(e.repo.owner_id),
+                            take moved, mut effects)?
                         if before.owner_id != e.repo.owner_id {
                             set_installation(mut tx, t, e.repo.id, None, None)?
                         }
                         refact(mut tx, t, e.repo.id, e.repo.owner_id, e.repo.owner, e.repo.name,
                             e.default_branch)?
-                        let mut moved: List[iface.RepoId] = list.new()
-                        list.push(mut moved, e.repo.id)
-                        revoke_members(mut tx, t, now_ms, input.op, NotOfOwner(e.repo.owner_id),
-                            take moved, mut effects)?
                     },
                     _ => refact(mut tx, t, e.repo.id, e.repo.owner_id, e.repo.owner, e.repo.name,
                         e.default_branch)?,
@@ -1766,11 +1843,6 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
             about = Some(repo_id)
             if routable(tx, t, repo_id)? {
                 state = Pending
-                let mut row = repo_row(tx, t, repo_id)?
-                let was = row.work
-                row.work = MaybeWork
-                row.quiet = false
-                save_repo(mut tx, t, repo_id, was, row)?
             } else {
                 state = Dropped
             }
@@ -1840,7 +1912,9 @@ fn sooner(a: Option[u64], b: u64) -> Option[u64] {
     }
 }
 
-/// Tells each repository with due work its new facts and claims its queue once.
+/// Tells each repository with due work its new facts, and claims its queue once when the
+/// Repo has them. While a claim is open the queue is not claimed again before
+/// `claim_guard_ms`.
 fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
     iface.DirectoryEffect], mut wake: Option[u64]) -> Result[(), Fault] {
     let mut due: List[iface.RepoId] = list.new()
@@ -1859,17 +1933,31 @@ fn claim_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, mut effects: List[
         let was = row.work
         if !routable(tx, t, id)? {
             row.work = Idle
+            row.claim_open = false
             save_repo(mut tx, t, id, was, row)?
             continue
         }
         if row.told_seq < row.facts_seq {
+            // The answer of `identify` has the queue claimed.
             list.push(mut effects, identify(id, row))
+            row.work = PollAt(now_ms + RESEND_MS)
+            wake = sooner(wake, now_ms + RESEND_MS)
+            save_repo(mut tx, t, id, was, row)?
+            continue
+        }
+        if row.claim_open && now_ms < row.claim_guard_ms {
+            row.work = PollAt(row.claim_guard_ms)
+            wake = sooner(wake, row.claim_guard_ms)
+            save_repo(mut tx, t, id, was, row)?
+            continue
         }
         row.claims += 1
         row.claim_open = true
+        row.claim_guard_ms = now_ms + CLAIM_GUARD_MS
+        row.poked = false
         list.push(mut effects, CallRepo(ticket(Claim(id, row.claims)), id, Claim(CLAIM_MS)))
-        row.work = PollAt(now_ms + CLAIM_MS + RESEND_MS)
-        wake = sooner(wake, now_ms + CLAIM_MS + RESEND_MS)
+        row.work = PollAt(row.claim_guard_ms)
+        wake = sooner(wake, row.claim_guard_ms)
         save_repo(mut tx, t, id, was, row)?
     }
     Ok(())
@@ -1991,11 +2079,12 @@ fn ensured(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, said:
     if let None = row.reach {
         row.reach = Some(take reach)
     }
+    // The answer of `identify` has the queue claimed; `tick` sends it again until then.
     list.push(mut effects, identify(id, row))
     let was = row.work
-    row.work = MaybeWork
-    row.quiet = false
+    row.work = PollAt(now_ms + RESEND_MS)
     save_repo(mut tx, t, id, was, row)?
+    work(mut tx, t, now_ms, mut effects)?
     Ok(quiet(take effects))
 }
 
@@ -2009,41 +2098,19 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
     }
     let mut row: RepoRow = take found
     if !row.claim_open || row.claims != claim {
-        // Nobody runs what this answer hands out. Its lease runs out in the Repo, and the
-        // queue is claimed again then.
-        if let Ok(Claimed(Work(w))) = reply {
-            if w.until_ms > row.leased_ms {
-                let was = row.work
-                row.leased_ms = w.until_ms
-                let later = match row.work {
-                    Idle => true,
-                    MaybeWork => false,
-                    PollAt(at) => at > w.until_ms,
-                }
-                if later && !row.claim_open {
-                    row.work = PollAt(w.until_ms)
-                }
-                save_repo(mut tx, t, id, was, row)?
-                work(mut tx, t, now_ms, mut effects)?
-            }
-        }
         return Ok(quiet(take effects))
     }
     row.claim_open = false
     let was = row.work
     let mut job: Option[Job] = None
-    if let Ok(Claimed(Work(w))) = reply {
-        if w.until_ms > row.leased_ms {
-            row.leased_ms = w.until_ms
-        }
-    }
+    let poked = row.poked
+    row.poked = false
     match reply {
         Ok(Claimed(Work(w))) => match w.item {
             Membership(note) => {
                 note_membership(mut tx, t, id, note)?
                 list.push(mut effects, CallRepo(ticket(Fire), id, Complete(w.lease, Done)))
                 row.work = MaybeWork
-                row.quiet = false
             },
             Touched(ms) => {
                 if ms > row.last_opened_ms {
@@ -2051,7 +2118,6 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
                 }
                 list.push(mut effects, CallRepo(ticket(Fire), id, Complete(w.lease, Done)))
                 row.work = MaybeWork
-                row.quiet = false
             },
             _ => {
                 // The lease is the executor's until `job_done`, or until it runs out.
@@ -2060,20 +2126,14 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
             },
         },
         Ok(_) => {
-            // `Idle`: a Repo someone is admitted to is asked again; any other goes cold.
-            if has_live(tx, t, id, now_ms)? {
+            // `Idle`: the Repo held the claim for as long as it could come to have work.
+            if poked {
                 row.work = MaybeWork
-            } else if row.leased_ms > now_ms {
-                // A lease may still be out: its item is due again when it ends.
-                row.work = PollAt(row.leased_ms)
             } else if row.told_seq < row.facts_seq {
                 // The Repo has not acknowledged its facts yet: `tick` sends them again.
                 row.work = PollAt(now_ms + RESEND_MS)
-            } else if row.quiet {
-                row.work = Idle
             } else {
-                row.quiet = true
-                row.work = PollAt(now_ms + COLD_MS)
+                row.work = Idle
             }
         },
         Error(Refused(Purged)) => {
@@ -2095,14 +2155,7 @@ fn claimed(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, claim
 pub fn job_done(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId) -> Result[List[
     iface.DirectoryEffect], Fault] {
     let mut effects: List[iface.DirectoryEffect] = list.new()
-    let Some(take found) = store.fetch(tx, t.repos, id) ?=> Store else {
-        return Ok(take effects)
-    }
-    let mut row: RepoRow = take found
-    let was = row.work
-    row.work = MaybeWork
-    row.quiet = false
-    save_repo(mut tx, t, id, was, row)?
+    poke(mut tx, t, id)?
     work(mut tx, t, now_ms, mut effects)?
     Ok(take effects)
 }
@@ -2129,6 +2182,9 @@ pub fn answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Answered) -> 
                     row.told_seq = seq
                     save_repo(mut tx, t, id, was, row)?
                 }
+                // `identify` queues the first sync of a Repo, and the claim waited for it.
+                poke(mut tx, t, id)?
+                work(mut tx, t, now_ms, mut effects)?
             }
         },
         Deliver(id) => if let Repo(reply) = input.answer {
@@ -2160,6 +2216,11 @@ pub fn answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Answered) -> 
         },
         MailOut(id) => if let Mailed(outcome) = input.answer {
             mail_answer(mut tx, t, now_ms, id, outcome, mut effects)?
+        },
+        Admitted(id) => {
+            // Whatever the answer, the Repo may have admitted the user.
+            poke(mut tx, t, id)?
+            work(mut tx, t, now_ms, mut effects)?
         },
         Fire => {},
     }

@@ -172,7 +172,7 @@ its row type in that lane's kernel.
 | `allow_rules` | `(type, value)`; type ∈ `Email`, `Domain`, `Pattern` | `id`, `created_at` | — |
 | `settings` | cell | `default_language`, `admin_emails` (from deployment config, read at start), `methods` (which of GitHub, Google and email sign-in are offered) | — |
 | `installations` | `installation_id` | `account_id`, `account_login`, `account_type`, `selection` (`All`/`Selected`), `suspended`, `token_wrapped?`, `token_expires_at?` | `by_account` |
-| `repos` | `repo_id` (GitHub's opaque id, u64) | `owner_id`, `owner`, `name`, `default_branch`, `installation_id?`, `epoch`, `reach?` (opaque, from `ensure`), `state` (`Live`/`Purging`/`Purged`), `last_opened_at`, `work` (`Idle`/`MaybeWork`/`PollAt(ms)`), `seq` (version counter for admissions and for `identify`) | `by_address (lower(owner), lower(name))` unique; `by_work` |
+| `repos` | `repo_id` (GitHub's opaque id, u64) | `owner_id`, `owner`, `name`, `default_branch`, `installation_id?`, `epoch`, `reach?` (opaque, from `ensure`), `state` (`Live`/`Purging`/`Purged`), `last_opened_at`, `work` (`Idle`/`MaybeWork`/`PollAt(ms)`), `claim_open`, `claim_guard_ms` and `poked` (the one open `claim`, §2.7), `revoking` (member revokes still to reach the Repo, §2.6), `seq` (version counter for admissions and for `identify`) | `by_address (lower(owner), lower(name))` unique; `by_work` |
 | `memberships` | `(repo_id, lowercased email)` | `uid?`, `version`. Derived routing index (D4). | `by_user (uid)`, `by_email` |
 | `live_admissions` | `(uid, repo_id)` | `good_until_ms`, `version` | `by_repo` |
 | `deliveries` | GitHub delivery id | `event`, `repo_id?`, normalized event (≤64 KiB), `state` (`Pending`/`Routed`/`Dropped`), `received_at` | `by_state` |
@@ -249,7 +249,7 @@ restart resumes from the Store.
 | Worker | Driven by | Does |
 |---|---|---|
 | `fanout` | `deliveries.by_state = Pending` | Routes a normalized `push`, branch `delete` or `workflow_run` to `Repo.ingest`, keyed by delivery id. A rename, transfer or default-branch change updates `repos` and is sent as `Repo.identify` |
-| `github` | `repos.by_work` | For each repo with `MaybeWork` or a due `PollAt`: loops `claim("directory", 25 s)` on that Repo, executes, completes; sets `Idle` when the claim answers `Idle` and no admission is live |
+| `github` | `repos.by_work` | For each repo with `MaybeWork` or a due `PollAt`: sends one `claim` with a 25 s lease, executes, completes and claims again; sets `Idle` when the claim answers `Idle` (§2.7 "The queue costs nothing while idle") |
 | `mail` | `mail_outbox.by_next` | Sends through Resend; backoff; reports to the owning op |
 | `ops` | `ops.by_state` | Advances multi-step operations and their compensations |
 | `sweep` | `std.cron`, hourly | Deletes expired codes, rate windows, states, deliveries older than 7 days |
@@ -351,7 +351,7 @@ committed reply.
 | `mirror_apply(batch)` | `(branch, target, seq)` | One batch of ≤ 128 KiB of tree nodes and text parts. `Stage` rows wait for the seal; `Patch` rows replace the named paths at once (the latest text before a `Conflict`; an uploaded media file, attributed by `by`). Answers `Want`: the positions in the batch of the nodes whose text the Repo wants |
 | `mirror_seal(branch, target)` | `(branch, target)` | Makes the staged tree the branch's tree, deletes every row it does not name, moves `branches.head_sha` and derives `entries` |
 | `config_put(branch, sha, Option[Config], errors)` | `(branch, sha)` | Typed config for a config file revision. A typed config over 128 KiB is put as `None` with one error |
-| `claim(within_ms)`, `complete(lease, result)`, `release(lease, not_before)` | lease | The S&R 3953 task queue [S] on queue `"directory"`. `claim` answers `Idle` or `Work(lease, until, item)`; a lease is `(item, grant)` and `grant` changes at every claim. `claim` re-checks the op's author still has access and marks it `Dead(Denied)` if not |
+| `claim(within_ms)`, `complete(lease, result)`, `release(lease, not_before)` | lease | The S&R 3953 task queue [S] on queue `"directory"`. `claim` answers `Idle` or `Work(lease, until, item)`; `within_ms` is the lease it asks for; a lease is `(item, grant)` and `grant` changes at every claim. The shell keeps a claim that answered `Idle` while `claim_hold` gives a time (§2.7). `claim` re-checks the op's author still has access and marks it `Dead(Denied)` if not |
 | `outbox_op(op)`, `outbox_files(op, from)`, `outbox_part(op, file_no, n)` | — | Reads of a leased op: its row, its files from `file_no = from` (as many as fit one reply), one content part |
 | `authorize_media(uid, branch, media, path, verb, upload_key?, rename?)` (`rename`: the field's override of the root's policy, sent as the upload's `rename` query value) | — | Read: policy decision, the repository path after the rename policy, the blob there now, and for a write the commit message and author |
 | `cache_reset(scope)`, `keys(keyset, signature)`, `purge(op)` | op id / version | Admin reset; key rotation signed by a key of the current set; D12 |
@@ -401,8 +401,9 @@ SPA route /github/acme/site/main
       credential(): GET /api/token?aud=<place_key>
         Directory, in one transaction: verify cookie session; repeat step b from its cache
         (re-checked against GitHub when older than 60 s); version = ++repos.seq;
-        write live_admissions; set repos.work = MaybeWork
-        then: Repo.admit(Admission{…, version, good_until_ms = now + 300 s})   keyed (uid, version)
+        write live_admissions
+        then: Repo.admit(Admission{…, version, good_until_ms = now + 300 s})   keyed (uid, version);
+              its answer has the Repo's queue claimed (§2.7)
         then: auth.mint_scoped(signer, EdDSA, Scope{issuer, audience: place_key, action: "repo"},
                                session, ttl 300 s)  → compact token as the response body
  3. Repo bind_app: auth.scoped_credential verifies key, issuer, audience, action;
@@ -424,6 +425,7 @@ tab therefore re-proves access at most every 300 s.
 |---|---|---|
 | Sign-out, admin revoke, session expiry | `auth.revoke_and_notify` in the Directory; `Repo.revoke(uid, version)` to each repo in `live_admissions.by_user`; the Repo deletes `admissions[uid]`, every view of that Caller re-runs and ends, and the watched binding closes 4401 at its next probe (≤100 ms apart while idle [V RUNNER-SPEC §3]) | Normal: under a second. Worst case, if the Directory cannot reach the Repo: token expiry, ≤ 300 s |
 | Collaborator removed | `collab_remove` deletes `collaborators[email]` in the Repo. Streams end at that commit. The Directory drops `memberships` and `live_admissions`, so no new token is minted | At the commit |
+| Installation deleted, repository taken out of it, or transferred | Webhook → `RevokeCollaborators` op → `collab_revoke` in each Repo, which deletes the members that grant covered. From the webhook's commit until the Repo answers (`repos.revoking`), membership admits nobody to that repository, so no new token is minted for a member the index still names. The `collab_revoke` waits for the answer to any invite's `collab_put` to that repository, which is sent under the installation and owner the invite began with, and no invite starts meanwhile: an invitation the event overtook ends with the other members | Normal: under a second. Worst case, if the Directory cannot reach the Repo: token expiry, ≤ 300 s |
 | GitHub push access lost (direct user) | Found at the next token mint (≤ 300 s), or immediately when a GitHub write answers 403/404, which makes the executor complete the op `Denied` and call `revoke` | ≤ 300 s |
 | Account deleted | `DeleteAccount` op: revoke everywhere, then `forget(uid, email)` in each repo of `memberships.by_user` | Op completion |
 | Repository deleted on GitHub | Webhook → `PurgeRepo` op → `Repo.purge` | Op completion |
@@ -447,10 +449,27 @@ needed.
   data; no code inspects its shape.
 - **Repo → Directory:** never a connection. A Repo writes queue items; the Directory
   `github` worker claims them. The Directory knows which Repos may have work without
-  holding 10,000 sessions: `repos.work` is set to `MaybeWork` in the same transaction as
-  every token mint, every `ingest` routing and every op it starts, and a retry is a
-  `PollAt` row. A Repo with no live admission and an `Idle` claim is left alone and goes
-  cold.
+  holding 10,000 sessions: it claims a Repo when the answer to a call that can queue an
+  item arrives (`admit`, `identify`, a routed `ingest`, an op step), after each item it
+  was handed, and when a retry in a `PollAt` row is due.
+- **The queue costs nothing while idle.** A `claim` that answers `Idle` says the Repo has no
+  work and cannot come to have any before the Directory calls it again; the Directory then
+  sets `repos.work = Idle` and sends nothing until it has a reason above. To make that true
+  the Repo's shell does not answer `Idle` while the Repo can come to have work by itself:
+  `claim_hold` gives a time while an item is leased or waits for its release time, or
+  else while a Caller's admission is good. The shell keeps the claim, runs it again at that
+  time and after every commit that returned a `Queue` effect, and answers when it yields
+  `Work` or there is no hold. A Repo keeps one claim; a newer one closes the connection of
+  the older. The Directory's shell does not time out a claim the Repo has taken, and
+  reports a closed connection as `Unreachable`. So an item is claimed when it is queued,
+  and an item whose `Work` answer was lost, or whose holder died, is claimed again when
+  its lease ends (25 s), by the claim the Repo keeps or by the retry 30 s after the
+  failure: the bound is the lease, and no timer runs for a Repo nobody uses.
+  One claim is open per Repo. An answer the Directory hears while a claim is open
+  (`repos.poked`) has the queue claimed once more after that claim's `Idle`, since the
+  `Idle` may have been read first. A claim with no answer after `ADMISSION_MS + 30 s` is
+  taken for lost and sent again; a Repo keeps a claim that long only while it holds an
+  item that is not due.
 - **Executor rules** (ported from `src/server/access/repository.ts` [V]): a `User`-source
   op runs with that user's unwrapped token; an `Installation`-source op runs with the
   installation token. A single-file write rejected for the user token is retried once with
@@ -479,7 +498,7 @@ needed.
 | Body over 10,000,000 B | `413 {"error":"Payload too large"}` (route `body_max`) |
 | Signature | `secret.verify_hmac_sha256` of the raw body against `X-Hub-Signature-256`, once, in the Directory. Failure: `401 {"error":"Invalid signature"}` |
 | Missing `X-GitHub-Event` / bad JSON | `400` with upstream's messages |
-| Accept | One transaction: insert `deliveries[X-GitHub-Delivery]` with the normalized event (a duplicate id changes nothing), apply Directory-level effects, set `repos.work`. Then `200 {"accepted":true}` |
+| Accept | One transaction: insert `deliveries[X-GitHub-Delivery]` with the normalized event (a duplicate id changes nothing), apply Directory-level effects. Then `200 {"accepted":true}` |
 
 Normalization keeps only what the kernels use: event, action, repository id and names,
 installation and account, `ref`, `before`, `after`, per-commit added/modified/removed
@@ -1312,7 +1331,7 @@ documentation, never from the code under test.
 | **K5** Repo drafts and outbox | Sol | `drafts`, parts, `outbox`, `claim`/`complete`/`release`, conflicts, `action_runs`, `purge` | `repo_laws`: **one_commit_per_save** (under any interleaving of puts, saves, lease expiry, crash and duplicated `complete`, the model GitHub receives each op once and in order per path) · **edits_during_save_survive** · **conflict_keeps_local** · **denied_author_op_never_runs** · **purge_leaves_nothing** · **editor_reads_keep_to_locale_role_and_frame** (the entry, file and shell views: a fixed file in the locale asked, a draft only for its own user and locale, permissions of the caller's role, `TooLarge` past one image) |
 | **K6** `config/` and `index/` | Sol | Typed `Config`, YAML → `Config`, field extraction from YAML/TOML/JSON front matter | Corpus cases from upstream's configuration fixtures and docs: **config_matches_upstream** (a differential against upstream's parser output captured as data, per fixture). *Gated on the registry publish* |
 | **K7** `github/` and fakes | Sol | Request builders, decoders, the GitHub model for the sim, the fake GitHub and mail servers for e2e | The model is the oracle for other lanes; its own cases are recorded GitHub documentation examples |
-| **L1** sim and cross laws | Sol (Astra reviews the scheduler) | `laws/sim.hirsel`: N+1 stores, virtual clock, seeded scheduler, crash, the queue, `EnsureRepo` | `cross_laws`: **revocation_is_bounded** (no call by a revoked subject commits after the later of revoke delivery and token expiry) · **token_audience_is_one_repo** · **work_is_never_stranded** (a queued op is claimed whenever the Directory runs) |
+| **L1** sim and cross laws | Sol (Astra reviews the scheduler) | `laws/sim.hirsel`: N+1 stores, virtual clock, seeded scheduler, crash, the queue, `EnsureRepo` | `cross_laws`: **revocation_is_bounded** (no call by a revoked subject, or by a member whose grant ended, commits after the later of revoke delivery and token expiry) · **token_audience_is_one_repo** (and each op is committed with its author's credential) · **work_is_never_stranded** (a queued op is claimed whenever the Directory runs) · **idle_queue_is_not_polled** (no claim without a call since the last `Idle`, and one claim open per Repo) · **grant_end_ends_its_members** (a deleted installation, a repository taken out of one, or a transfer ends exactly the members it granted) |
 | **F1** SPA adapter | Opus | `src/place`, providers, generated SDK wiring; delete `src/client`, TanStack Query, the Better Auth client | Typecheck; Playwright `navigation`, `project-loading` |
 | **F2** SPA repository pages | Opus | Collections, entry editor, file, media listing, configuration, cache, activity, actions over views and actions | Playwright repository subset; the `optimistic-*` specs |
 | **F3** SPA drafts | Opus | §5.5 client side; delete the IndexedDB store | Playwright `local-drafts`, `draft-merge`, `draft-badge` retargeted, plus two contexts editing one entry |

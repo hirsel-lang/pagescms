@@ -9,8 +9,9 @@
 //   answer   `gh_handle(mut m, now_ms, request)` for `GitHub(ticket, request)`;
 //            `gh_token(mut m, now_ms, ask)` for `Token(ticket, ask)`
 //   disturb  `gh_push` (a commit made outside the CMS), `gh_delete_branch`, `gh_run_set`,
-//            `gh_revoke`, `gh_suspend`, `gh_fault` (the next request fails)
-//   deliver  `gh_take_events`: every head move, branch deletion and run change since the last
+//            `gh_revoke`, `gh_suspend`, `gh_uninstall`, `gh_unselect`, `gh_transfer`,
+//            `gh_fault` (the next request fails)
+//   deliver  `gh_take_events`: every head move, branch deletion, run change and installation or owner change since the last
 //            call, as the webhook bodies GitHub would send
 //   observe  `gh_head`, `gh_heads`, `gh_text`, `gh_nodes`, `gh_log`
 //
@@ -205,6 +206,94 @@ pub fn gh_suspend(mut m: GitHub, installation: u64, suspended: bool) {
         }
         i += 1
     }
+}
+
+fn gh_installation_index(m: GitHub, installation: u64) -> Option[u64] {
+    let mut i: u64 = 0
+    while i < list.len(m.installations) {
+        if m.installations[i].id == installation {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// The account removes the App: the installation is gone, its tokens stop working, and GitHub
+/// delivers `installation` with action `deleted`.
+pub fn gh_uninstall(mut m: GitHub, installation: u64) {
+    let Some(at) = gh_installation_index(m, installation) else {
+        return
+    }
+    let gone = std.list.remove(mut m.installations, at)
+    list.push(mut m.events, Installation(iface.InstallationEvent(action: Deleted,
+        installation_id: gone.id, account: clone(gone.account), selection: clone(gone.selection),
+        repos: list.new())))
+}
+
+/// The account takes one repository out of the installation, which from then on covers the
+/// others it covered by name. GitHub delivers `installation_repositories` with it removed.
+pub fn gh_unselect(mut m: GitHub, installation: u64, repo_id: u64) {
+    let Some(at) = gh_installation_index(m, installation) else {
+        return
+    }
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return
+    }
+    if !gh_covers(m.installations[at], m.repos[ri]) {
+        return
+    }
+    let mut rest: List[u64] = list.new()
+    for repo in m.repos {
+        if repo.id != repo_id && gh_covers(m.installations[at], repo) {
+            list.push(mut rest, repo.id)
+        }
+    }
+    m.installations[at].selection = Selected
+    m.installations[at].repos = take rest
+    let mut removed: List[iface.RepoRef] = list.new()
+    list.push(mut removed, gh_ref(m.repos[ri]))
+    list.push(mut m.events, InstallationRepos(iface.InstallationReposEvent(
+        installation_id: installation, account: clone(m.installations[at].account),
+        selection: Selected, added: list.new(), removed: take removed)))
+}
+
+/// The repository moves to another account and leaves every installation that named it.
+/// GitHub delivers `repository` with action `transferred` and the new owner.
+pub fn gh_transfer(mut m: GitHub, repo_id: u64, to: iface.Account) {
+    let Some(ri) = gh_repo_index(m, repo_id) else {
+        return
+    }
+    m.repos[ri].owner_id = to.id
+    m.repos[ri].owner = string.from(to.login)
+    m.repos[ri].owner_kind = clone(to.kind)
+    let mut i: u64 = 0
+    while i < list.len(m.installations) {
+        if m.installations[i].account.id != to.id {
+            let mut rest: List[u64] = list.new()
+            for id in m.installations[i].repos {
+                if id != repo_id {
+                    list.push(mut rest, id)
+                }
+            }
+            m.installations[i].repos = take rest
+        }
+        i += 1
+    }
+    list.push(mut m.events, Repository(iface.RepositoryEvent(action: Transferred, repo: gh_ref(
+        m.repos[ri]), default_branch: string.from(m.repos[ri].default_branch))))
+}
+
+/// The installation that covers the repository now, and its account's login: what GitHub
+/// answers the App about a repository.
+pub fn gh_installation_of(m: GitHub, repo_id: u64) -> Option[(u64, String)] {
+    let ri = gh_repo_index(m, repo_id)?
+    for inst in m.installations {
+        if !inst.suspended && gh_covers(inst, m.repos[ri]) {
+            return Some((inst.id, string.from(inst.account.login)))
+        }
+    }
+    None
 }
 
 /// A user token that already exists, as payload for `Cred.Wrapped`.

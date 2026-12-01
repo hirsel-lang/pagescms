@@ -10,8 +10,10 @@
 // wants, then seals it. The branch list is read and put. This executor has no YAML parser, so
 // a config parse ends with one error and no `Config`.
 //
-// Every GitHub request carries one credential the sim seeds. Choosing between a user's token
-// and an installation's is the Directory's (S3) and is not modelled here.
+// A `User`-source op runs with its author's GitHub token and an `Installation`-source op with
+// the installation's token (§2.7 "Executor rules"); an op whose credential the shell does not
+// hold ends `Denied`. Everything else runs with the installation's token, or with the
+// repository owner's when no installation covers the repository.
 const EXEC_RETRY_MS: u64 = 2000
 
 /// How often a commit is built again after the branch moved under it.
@@ -33,9 +35,24 @@ type ExecPhase = OpRow | OpFiles | OpPart | OpHead | OpTree | OpLatest | OpPatch
     | OpNewTree | OpCommit | OpMove | SyHead | SyTree | SyNodes(u64, u64) | SyBlob | SyText | SySeal
     | BrPage | BrPut | CfPut | Ending
 
+/// A signed-in user's GitHub token, as the Directory holds it.
+pub type ExecUser {
+    uid: iface.Uid,
+    cred: Bytes
+}
+
+/// The credentials a run may use: every user's token, the token of the installation that
+/// covers the repository, and its owner's token.
+pub type ExecCreds {
+    users: List[ExecUser],
+    app: Option[Bytes],
+    own: Bytes
+}
+
 pub type ExecRun {
     repo: iface.RepoId,
     work: iface.Work,
+    creds: ExecCreds,
     cred: iface.Cred,
     phase: ExecPhase,
     branch: String,
@@ -123,9 +140,14 @@ fn exec_failed(mut run: ExecRun, now_ms: u64, why: github.Failure) -> ExecStep {
     }
 }
 
-pub fn exec_begin(repo: iface.RepoId, work: iface.Work, take cred: iface.Cred) -> Option[(ExecRun,
+pub fn exec_begin(repo: iface.RepoId, work: iface.Work, take creds: ExecCreds) -> Option[(ExecRun,
     ExecStep)] {
-    let mut run = ExecRun(repo: repo, work: clone(work), cred: take cred, phase: Ending,
+    let cred: iface.Cred = match creds.app {
+        Some(token) => Wrapped(clone(token)),
+        None => Wrapped(clone(creds.own)),
+    }
+    let mut run = ExecRun(repo: repo, work: clone(work), creds: take creds, cred: take cred,
+        phase: Ending,
         branch: string.new(), row: None, files: list.new(), texts: list.new(), data: list.new(),
         part: 0, head: iface.Sha(hex: string.new()), tree: iface.Sha(hex: string.new()), at: 0,
         blobs: list.new(), commit: iface.Sha(hex: string.new()), tries: 0, latest: None,
@@ -359,6 +381,21 @@ fn exec_told(mut run: ExecRun, now_ms: u64, take told: iface.RepoReply) -> ExecS
             if let ActionCancel(_) = row.kind {
                 return exec_reject(mut run, "The sim's executor dispatches no workflow.")
             }
+            let mut held: Option[Bytes] = None
+            match row.source {
+                User => for u in run.creds.users {
+                    if u.uid == row.uid {
+                        held = Some(clone(u.cred))
+                    }
+                },
+                Installation => {
+                    held = clone(run.creds.app)
+                },
+            }
+            let Some(take token) = take held else {
+                return exec_finish(mut run, Op(Denied))
+            }
+            run.cred = Wrapped(take token)
             run.branch = string.from(row.branch)
             run.row = Some(clone(row))
             let call: iface.RepoCall = OutboxFiles(exec_op_id(run), 0)

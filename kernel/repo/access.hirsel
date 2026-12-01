@@ -265,6 +265,24 @@ pub fn revoke(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, version: u64) -
     Ok(Done)
 }
 
+/// When the last admission that is good at `now_ms` runs out: until then a Caller can still
+/// enqueue work. `None` when nobody is admitted.
+pub fn admitted_until(tx: store.Tx, t: AccessTables, now_ms: u64) -> Result[Option[u64],
+    store.Error] {
+    let mut last: Option[u64] = None
+    let mut rows = store.range(tx, t.admissions, Unbounded, Unbounded)?
+    while let Some((_, a)) = store.next_in(tx, mut rows)? {
+        let later = match last {
+            Some(at) => a.good_until_ms > at,
+            None => a.good_until_ms > now_ms,
+        }
+        if later {
+            last = Some(a.good_until_ms)
+        }
+    }
+    Ok(last)
+}
+
 // ---- Collaborators ---------------------------------------------------------------------------
 /// `CollabPut(op, items)`: adds each email that is not a member yet and answers `Added` or
 /// `Duplicate` per item. A retry of `op` answers what the first run answered and changes

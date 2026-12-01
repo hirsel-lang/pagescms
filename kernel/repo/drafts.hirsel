@@ -1060,6 +1060,45 @@ pub fn claim(mut tx: store.Tx, t: DraftTables, now: u64, within_ms: u64) -> Resu
     Ok(Out(reply: take got, effects: take fx))
 }
 
+/// How long the shell keeps a `claim` that answered `Idle` (§2.7). `None`: the Repo cannot come
+/// to have work unless the Directory calls it first, so the shell answers `Idle` now.
+/// `Some(at)`: an item is handed out or waits for its release time, or a Caller is admitted and
+/// can enqueue; the shell keeps the claim and runs it again at `at`, or as soon as a commit
+/// returns a `Queue` effect, and answers when it yields `Work` or this yields `None`. `at` is
+/// the first time a held item is due again, or else the end of the last admission.
+pub fn claim_hold(tx: store.Tx, t: DraftTables, now: u64) -> Result[Option[u64], Fault] {
+    if let Error(_) = ob_live(tx, t) {
+        return Ok(None)
+    }
+    let mut next: Option[u64] = None
+    {
+        let mut hits = store.lookup(tx, t.outbox_by_state, Included(0u8), Included(1u8)) ?=> |e| Store(take e)
+        while let Some((_, row)) = st(store.next_indexed(mut hits))? {
+            let at = match row.state {
+                Leased(until, _) => until,
+                _ => row.not_before_ms,
+            }
+            if at > now {
+                next = ob_sooner(next, at)
+            }
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.queue, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((_, row)) = st(store.next_in(tx, mut rows))? {
+            if row.until_ms > now {
+                next = ob_sooner(next, row.until_ms)
+            } else if row.not_before_ms > now {
+                next = ob_sooner(next, row.not_before_ms)
+            }
+        }
+    }
+    if let Some(at) = next {
+        return Ok(Some(at))
+    }
+    st(admitted_until(tx, t.deps.access, now))
+}
+
 fn ob_claim(mut tx: store.Tx, t: DraftTables, now: u64, within_ms: u64) -> Result[iface.Claimed,
     Fault] {
     if let Error(_) = ob_live(tx, t) {

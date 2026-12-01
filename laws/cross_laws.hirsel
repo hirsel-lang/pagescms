@@ -13,9 +13,9 @@ fn reached(n: u64, what: String) -> Result[(), String] {
     Ok(())
 }
 
-fn sized(revokes: bool, hooks: bool) -> Shape {
-    Shape(browsers: 4, repos: 3, revokes: revokes, hooks: hooks, calm_ms: 1200000, end_ms: 2400000,
-        children: 8)
+fn sized(revokes: bool, hooks: bool, members: bool) -> Shape {
+    Shape(browsers: 4, repos: 3, revokes: revokes, hooks: hooks, members: members,
+        calm_ms: 1200000, end_ms: 2400000, children: 8)
 }
 
 /// Bug: a revoked user keeps working. The Directory mints a token for a request made after
@@ -23,43 +23,60 @@ fn sized(revokes: bool, hooks: bool) -> Shape {
 /// so the Repo ignores it; or the Repo lets an `admit` that arrives after the `revoke` grant
 /// again. Access ends at the Repo's commit of the `revoke`, and when the Directory cannot
 /// reach the Repo it ends at the expiry of the last token minted before the revoke (§2.6).
-/// Oracle: the times at which the sim's wire delivered each `revoke`, the tokens the sim's
-/// Runner model holds, and the calls that committed.
+/// The same holds for a member when what granted them access ends (the App is removed, the
+/// repository leaves the installation or changes owner): the Directory admits a member again
+/// while its `collab_revoke` has not reached the Repo, or an invitation still on its way adds
+/// a member after it. Oracle: the times at which the sim's wire delivered each `revoke` and
+/// `collab_revoke` and each webhook, the tokens the sim's Runner model holds, and the calls
+/// that committed.
 @test
 fn revocation_is_bounded() -> Result[(), String] waits {
     let mut late: u64 = 0
     let mut before: u64 = 0
+    let mut member_late: u64 = 0
+    let mut member_before: u64 = 0
     for seed in 1000u64 .. 1000 + SEEDS {
-        let r = play(seed, sized(true, false))
+        let r = play(seed, sized(true, false, true))
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.revocation)?
         late += r.after_revoke
         before += r.before_revoke
+        member_late += r.member_after
+        member_before += r.member_before
     }
     reached(late, "revocation_is_bounded, a call after the revoke was applied")?
-    reached(before, "revocation_is_bounded, a call while the revoke was on its way")
+    reached(before, "revocation_is_bounded, a call while the revoke was on its way")?
+    reached(member_late, "revocation_is_bounded, a member's call after the Repo ended the members")?
+    reached(member_before,
+        "revocation_is_bounded, a member's call while the collab_revoke was on its way")
 }
 
 /// Bug: admission to one repository opens another. The Directory decides admission per user
 /// and not per repository, mints a token whose audience is another Repo's Place, or gives a
-/// token a subject other than its user. Oracle: the GitHub model's push lists and the
-/// `PlaceKey` the host model gave each repository.
+/// token a subject other than its user. Or a Repo queues an op under another user or source
+/// than its caller's, so it is committed to GitHub with a credential that is not the author's:
+/// a user's own token for a user who can push, the installation's for a member (§2.7).
+/// Oracle: the GitHub model's push lists, the `PlaceKey` the host model gave each repository,
+/// and the credential the GitHub model recorded for each commit.
 @test
 fn token_audience_is_one_repo() -> Result[(), String] waits {
     let mut denied: u64 = 0
     let mut strayed: u64 = 0
     let mut commits: u64 = 0
+    let mut authored: u64 = 0
     for seed in 2000u64 .. 2000 + SEEDS {
-        let r = play(seed, sized(false, false))
+        let r = play(seed, sized(false, false, true))
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.audience)?
         denied += r.denied
         strayed += r.strayed
         commits += r.commits
+        authored += r.authored
     }
     reached(commits, "token_audience_is_one_repo, a call that committed")?
     reached(denied, "token_audience_is_one_repo, a token asked for a repository out of reach")?
-    reached(strayed, "token_audience_is_one_repo, a call at a Repo other than the token's")
+    reached(strayed, "token_audience_is_one_repo, a call at a Repo other than the token's")?
+    reached(authored, "token_audience_is_one_repo, a commit of a CMS op in GitHub's log")
 }
 
 /// Bug: a Repo holds work nobody comes for. The Directory forgets that a Repo may have work
@@ -72,7 +89,7 @@ fn work_is_never_stranded() -> Result[(), String] waits {
     let mut queued: u64 = 0
     let mut completed: u64 = 0
     for seed in 3000u64 .. 3000 + SEEDS {
-        let r = play(seed, sized(false, true))
+        let r = play(seed, sized(false, true, false))
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.stranded)?
         queued += r.queued
@@ -92,10 +109,53 @@ fn work_is_never_stranded() -> Result[(), String] waits {
 fn open_waits_for_github() -> Result[(), String] waits {
     let mut unanswered: u64 = 0
     for seed in 4000u64 .. 4000 + SEEDS {
-        let r = play(seed, sized(false, false))
+        let r = play(seed, sized(false, false, false))
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.open)?
         unanswered += r.unanswered
     }
     reached(unanswered, "open_waits_for_github, an installation question without an answer")
+}
+
+/// Bug: an idle queue costs calls. The Directory claims a Repo's queue again after the Repo
+/// answered `Idle`, on a timer or because a user is admitted, although the Repo keeps a claim
+/// for as long as it can come to have work by itself and nothing the Directory did since can
+/// have queued an item (§2.7); or it sends a second claim while one is open. Oracle: the sim's
+/// record of what the Directory sent each Repo and heard back.
+@test
+fn idle_queue_is_not_polled() -> Result[(), String] waits {
+    let mut rested: u64 = 0
+    let mut roused: u64 = 0
+    for seed in 5000u64 .. 5000 + SEEDS {
+        let r = play(seed, sized(false, true, false))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.polled)?
+        rested += r.rested
+        roused += r.roused
+    }
+    reached(rested, "idle_queue_is_not_polled, a claim that answered Idle")?
+    reached(roused, "idle_queue_is_not_polled, a kept claim that a queued item answered")
+}
+
+/// Bug: membership outlives its grant, or ends without one ending. After a deleted
+/// installation, a repository taken out of one, or a transfer, the Directory's membership
+/// index keeps a member the Repo removed, so it admits them for good; an invitation on its way
+/// when the grant ended leaves a member behind; or the members of a repository the delivery
+/// did not name are ended too. This is `installation_end_revokes_members` with both kernels:
+/// there the Repo is a model, here `collab_revoke` and the Repo's notices are the kernel's.
+/// Oracle: the webhook deliveries the sim's wire handed the Directory, against the tokens it
+/// minted and refused long after.
+@test
+fn grant_end_ends_its_members() -> Result[(), String] waits {
+    let mut ousted: u64 = 0
+    let mut kept: u64 = 0
+    for seed in 6000u64 .. 6000 + SEEDS {
+        let r = play(seed, sized(false, true, true))
+        seeded_breach(seed, r.unlanded)?
+        seeded_breach(seed, r.members)?
+        ousted += r.ousted
+        kept += r.kept
+    }
+    reached(ousted, "grant_end_ends_its_members, a token refused to a member whose grant ended")?
+    reached(kept, "grant_end_ends_its_members, a call by a member whose grant did not end")
 }
