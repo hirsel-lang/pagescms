@@ -849,7 +849,7 @@ Net(Listen(...))   // the group's own listener, as the launcher assigns it
 | `api.github.com` | REST and GraphQL, user profile, App endpoints | [V upstream `github/api.ts`, `account.ts`, `app.ts`] |
 | `github.com` | `POST /login/oauth/access_token` | The authorize step is a browser redirect |
 | `oauth2.googleapis.com` | Token exchange | |
-| `www.googleapis.com` | Google JWKS (`/oauth2/v3/certs`) | **Added** to the task's list because the port verifies the id token. **[U]** against Google's live discovery document |
+| `www.googleapis.com` | Google JWKS (`/oauth2/v3/certs`) | **Added** to the task's list because the port verifies the id token. Confirmed against Google's live discovery document (§7.3, S3) |
 | `openidconnect.googleapis.com` | Userinfo | **Dropped**: not called (§3.4). Add it back only if userinfo is wanted |
 | `api.resend.com` | Mail | |
 | SMTP host, 587/465 | Mail | **Not granted:** `core/std` has no SMTP client [V directory listing]. Gap G3 |
@@ -893,18 +893,17 @@ Secret grants of the Directory:
 | `github_app_key` | `sign(rs256)` | App JWT |
 | `github_client_secret` | `tls_send(github.com)` | Code exchange |
 | `google_client_secret` | `tls_send(oauth2.googleapis.com)` | Code exchange |
-| `github_webhook_secret` | `verify_hmac_sha256` | Webhook |
+| `github_webhook_secret` | `verify` | Webhook |
 | `resend_api_key` | `tls_send(api.resend.com)` | Mail |
-| `token_kek` | `wrap`, `unwrap` | Stored user and installation tokens |
-| `mac_key` | `hmac_sha256` | Receipts, rate keys |
-| `code_key` | `aead_seal`, `aead_open` | Email codes |
-| `scoped_signing_key` | `sign(eddsa)` | Tokens for Places (§2.6) |
+| `token_kek` | `wrap` | Stored user and installation tokens (`wrap` covers `secret.unwrap`) |
+| `mac_key` | `mac` | Receipts, rate keys |
+| `code_key` | `aead(chacha20-poly1305)` | Email codes |
+| `scoped_signing_key` | `sign(ed25519)` | Tokens for Places (§2.6) |
 
 Any `Secret` grant makes the group a dedicated process [S launch.md], which is what D1
-relies on to keep them out of the packed class. **[U]** The exact policy strings for
-`wrap`, `hmac_sha256` and the AEAD sink were not read character for character; spike S3
-writes the grant block against `tls.md` and runs a wrap → restart → unwrap → GitHub call
-round trip.
+relies on to keep them out of the packed class. The policy strings above are the ones the
+pin's CLI accepts; spike S3 ran them (§7.3, S3). Several uses on one secret are joined by
+single spaces (`mac wrap`).
 
 ---
 
@@ -1322,12 +1321,12 @@ Wave 1.
 | # | Item | How it is settled |
 |---|---|---|
 | ~~U1~~ | **Closed [V] by W0-d, 2026-12-01.** Cookie names, 7-day / 1-day numbers (no token rotation), limiter rules (429 + `X-Retry-After`), `account_not_linked` (302 `?error=`), `TOO_MANY_ATTEMPTS` (403) are in §3.3–§3.5, §3.9 and §3.10. Two findings: implicit linking by verified email *is* on upstream, and "Connect GitHub" does not bind to the session (P10, for the lead to ratify) | §3.10 |
-| U2 | Which 9012 slice lets one Place own wire and raw routes | S1 |
-| U3 | Delivery of 32 KiB rows and a 512 KiB view at default settings; steps for a 10,000-row scan | S2 |
-| U4 | A DER file grant accepted for `sign(rs256)`; exact policy strings for `wrap`, `hmac_sha256`, AEAD | S3 |
-| U5 | Google's JWKS host | S3 |
-| U6 | Two generated SDKs in one app; `openPlace` on `/place/<key>/hirsel` under `hirsel dev` | S4 |
-| U7 | Streaming a 27 MB outbound request body | S5 |
+| ~~U2~~ | **Settled by S1: not on the pin.** Runtime 9012 slice 2 (`PlaceConfig.http`) delivers it; gap H1 below | S1 |
+| ~~U3~~ | **Closed by S2.** 64 KiB rows pass; a view's first image is capped at 220,904 B, so a 512 KiB view is refused; a 10,000-row scan takes 769,061 steps | S2 |
+| ~~U4~~ | **Closed by S3.** PKCS#8 DER file grant signs RS256; strings are `wrap`, `mac`, `verify`, `aead(chacha20-poly1305)` (§4.3 corrected) | S3 |
+| ~~U5~~ | **Closed by S3.** `www.googleapis.com` (`/oauth2/v3/certs`) | S3 |
+| ~~U6~~ | **Closed by S4.** Two SDKs and nested providers work; `hirsel dev` has no `/place/<key>` route, so the Vite dev server maps it (gap H3) | S4 |
+| ~~U7~~ | **Closed by S5.** 27 MiB streamed in 64 KiB writes under an 8 MiB root limit | S5 |
 | U8 | The wiring of `auth.revoke_and_notify` / `auth.invalidate` / `auth.monitor` across two Places. The functions exist [V]; the design also pushes `Repo.revoke`, which does not depend on them | Lane S1 |
 | ~~U9~~ | **Closed [V] by W0-d, 2026-12-01: no.** Neither upstream nor Better Auth refreshes GitHub user tokens in upstream's setup. Tokens are overwritten at each GitHub sign-in, and an expired token gives "GitHub credentials have expired. Reconnect GitHub." The port matches and drops the unread refresh columns (§3.4 Tokens) | §3.10 G1–G3 |
 | U10 | `src/routes/github.$owner.$repo.$branch.$page.tsx` was not read | F2 |
@@ -1335,5 +1334,117 @@ Wave 1.
 | U12 | `@hirsel/react` published to npm | F1 |
 | U13 | Upstream files not read in full: `github/webhook.ts` (1,013 lines), `access/policy.ts`, `cache/*`, `actions/actions.ts`, `content/entry-editor.ts`. The kernels' behaviour for these comes from the upstream documentation and tests during K3–K5 | The lane that ports each |
 
-Nothing in this document was executed. Every Hirsel claim marked **[V]** was read at
-`28422f41`; every upstream claim at `e23a34b`.
+Outside the spike results below, nothing in this document was executed. Every Hirsel claim
+marked **[V]** was read at `28422f41`; every upstream claim at `e23a34b`.
+
+#### W0-c spike results (2026-12-01, toolchain `5479a2c2`)
+
+Every command ran with the `hirsel` of the pin, `5479a2c27673c1be229cde3ca248fe7917a0fac7`.
+The spike programs are scratch and are not in this repository; each block gives the
+command shape and what it printed. Gaps are named H*n* (Hirsel upstream, with the owning
+orchestrator) or P*n* (pagescms, user space).
+
+**S1 (U2): one Place cannot serve wire and raw HTTP routes on the pin.**
+- Evidence: `hirsel new s1 --place`, `hirsel dev . -- --origin '{origin}'`, then `curl`
+  against the printed address. `GET /` 200 `text/html`, `GET /app.js` 200,
+  `GET /hirsel/status` 200, WebSocket upgrade on `/hirsel` answered; `GET /api/x` and
+  `POST /api/x` 404. In source, the wire listener's route table is `/hirsel`,
+  `/hirsel/status` and the `WireConfig.site` files; `runner.PlaceConfig` has no route
+  field, and `HttpPlaceConfig` has routes but no wire.
+- What works today: wire plus static files from one Place, through
+  `session.site = Some(std.wsock.Site(dir, find, sdk))`. `std.assets` is an HTTP router
+  handler, so it waits on the same change.
+- **H1 (Runtime, lane 9012 front-place-route, slice 2):** `PlaceConfig.http` with a raw
+  route table per Place. Slice 1 (`/place/<key>/hirsel*` in the launcher Front) is in the
+  pin; slice 2 is in progress and not landed. Until it lands, a Place that needs raw
+  routes (OAuth callbacks, the webhook, media bytes) is a second, HTTP-only Place.
+
+**S2 (U3): rows pass; one view image is capped at 220,904 B.**
+- Evidence: `hirsel test . --test-timeout 300 --rerun --json` on a fixture Place with
+  `runner.wire_defaults` and `store.default_settings()`, a `Table[u64, Bytes]`, and a raw
+  `runner.wire_client` reader for the `Ended` outcomes.
+
+| Case | Result |
+|---|---|
+| Write one 64 KiB row, view it | `Returned(Ok)`, view `Complete` |
+| View of one row, 220,000 B / 230,000 B | pass / `Refused(Budget(requested 230030, available 220904))` |
+| View of 3 × 64 KiB / 4 × 64 KiB / 8 × 64 KiB (512 KiB) | pass / refused / `Refused(Budget(requested 524528, available 220904))` |
+| Call argument of 64 KiB / 128 KiB / 262,000 B | pass; 262,090 B and above closes the connection |
+| 10,000-row scan (256 B rows) in a `transact` entry | pass; least step bound 769,061 (about 77 per row) against `DEFAULT_STEPS` 2^30 |
+| The same scan in a query with byte bound 1 MiB | `Failed(OutOfBytes(requested 917504, available 327168))` |
+| Query registered with byte bound 8 MiB | `Refused(Budget(requested …, available 1670752))` |
+| View of 700 / 800 rows of 256 B | pass / refused (228,800 B) |
+
+- The refusing setting is `session.socket.max_frame`. Its default, 262,144, is also its
+  ceiling (`WIRE_FRAME_MAX`), and the first image must fit one frame after the outcome
+  reserve: 262,144 − 5 × (8,192 + 48) − 24 − 16 = 220,904 B. No setting raises it.
+- **P1 (pagescms):** every view pages so that its first image stays under about 215 KiB,
+  and a value larger than that is read through a call or stored in chunks. A file at
+  `FILE_MAX` = 512 KiB (§2.10) can be stored as one row but not delivered in one view.
+- **H4 (Runtime):** a view's first image cannot span frames. Confirm this is the intended
+  limit; pagescms designs to it either way.
+
+**S3 (U4, U5): signing, wrap across a restart, protected outbound calls and host reachability all pass.**
+- Evidence: `hirsel run . --grant 'Secret:<param>=file:<abs path> <policy>' --grant 'Net=…'`
+  with throwaway keys and a loopback fake; no real credential was used.
+- RS256: a PKCS#8 DER file under `sign(rs256)` signs a JWT that
+  `openssl dgst -sha256 -verify` accepts. Using that key for HMAC is `Denied`.
+- `secret.seal(token, "tls_send(localhost)")`, `secret.wrap` (113-byte blob), a new
+  process, `secret.unwrap`: the token then goes out as `Protected(b"Bearer ", token)` over
+  verified TLS (status 200, the fake saw the expected header). Unwrapping to a wider policy
+  is `Denied`; sending the same header over plain HTTP is `Uncertain(Write(Denied))` and
+  nothing reaches the peer.
+- Policy strings accepted: `mac`, `verify`, `wrap`, `aead(chacha20-poly1305)`,
+  `aead(aes256-gcm)`, `open(chacha20-poly1305)`, `sign(rs256)`, `sign(ed25519)`,
+  `tls_send(<host>)`. Refused: `hmac_sha256`, `verify_hmac_sha256`, `aead_seal`,
+  `aead_open`, `unwrap`, `sign(eddsa)`. §4.3 now uses the accepted ones.
+- Reachability under the §4.2 rules (name-gated `Resolve` and `Tls`, system trust, no
+  credentials): `api.github.com` 403 (no `User-Agent` sent), `github.com` 404,
+  `oauth2.googleapis.com` 404, `www.googleapis.com/oauth2/v3/certs` 200,
+  `api.resend.com` 200. Each completed a verified TLS handshake.
+- Google's discovery document names `https://www.googleapis.com/oauth2/v3/certs` as
+  `jwks_uri` and `https://oauth2.googleapis.com/token` as the token endpoint.
+- A loopback TLS fake needs a local root plus a leaf with `CA:FALSE`; a self-signed leaf
+  used as its own root is refused (`Http(Connect(Tls))`).
+
+**S4 (U6): two generated SDKs and nested providers work; `/place/<key>/hirsel` needs a dev-server mapping.**
+- Evidence: a workspace of two `hirsel new --place` members with
+  `dev: Some([("alpha", DevPlace(sdk: Some([Ts("web/src/sdk/alpha")]), arguments: …)), …])`,
+  `hirsel dev .`, one Vite 8 / React 19 app with `@hirsel/react` at `b8767f6`, checked in
+  headless Chrome for Testing. `tsc --noEmit` is clean. Both sockets
+  (`/place/alpha/hirsel`, `/place/beta/hirsel`) answered 101, both Places reached `Ready`,
+  each panel wrote a row (`Returned(Ok(1))`) and saw it in its own live query.
+- `hirsel dev` writes one shared `sdk/client/` beside the per-Place directories, so two
+  SDKs do not duplicate the client.
+- Nested `PlaceProvider`s shadow: hooks read the nearest one. A component that needs the
+  outer Place sits between the two providers.
+- `hirsel dev` gives each member its own loopback port (`<member>/.hirsel-dev/addresses.json`)
+  and answers 404 on `/place/<key>/hirsel`. The generated `openPlace` refuses a URL of
+  another origin (`InvalidPlaceOrigin`), so the member's own address cannot be opened
+  from the Vite page. A Vite proxy from `/place/<key>` to each member's address, with the
+  prefix removed and `ws: true`, makes the production path work unchanged; each member is
+  started with `--origin` set to the Vite origin.
+- **H3 (DevEx):** `hirsel dev` has no `/place/<key>/hirsel` route; only the launcher Front
+  has it. pagescms uses the proxy above until it does.
+- **P2 (pagescms, F1):** `@hirsel/react` `b8767f6` targets another SDK generation than the
+  pin's. On the pin, `Client.open` takes no `onState` / `onDiagnostic` (state comes from
+  `client.observeState`), and subscriptions take no change callback (changes come from
+  `signals(client).track`). The app needs about ten lines of glue in its `open` and
+  `useLive` openers, or an adapter revision matched to the pin.
+- **P3 (pagescms):** the generated `openPlace` defaults to `crashDurable: true`, which
+  needs its own `BrowserStorage`; with another storage it fails `CapabilityUnavailable`.
+
+**S5 (U7): a 27 MiB request body streams in bounded memory.**
+- Evidence: `hirsel run .` with `root_limit` 8 MiB: 28,311,552 bytes sent as 432 writes of
+  64 KiB with a fixed `Content-Length`, over verified TLS with a protected bearer header.
+  The loopback sink answered 201, counted 28,311,552 bytes, and its SHA-256 equals the
+  value computed independently of the program.
+- The pin has the connection-level API only: `std.http_client.https` (or `open_tls`),
+  `start` with `body: Fixed(n)`, `write`, `finish_request`, `head`, `read`. The pooled
+  `std.http_client.upload` / `upload_write` / `upload_finish` arrive with `765bc495`,
+  after the pin.
+- **P4 (pagescms):** media upload uses the connection-level calls until the pin moves.
+- **H2 (Hirsel main):** `origin/main` does not build a toolchain from `9d5e002a` to
+  `921ecc94` (`buck2 build //:hirsel-toolchain`: `platform-classes.hirsel:142`, `LANG-7 name
+  std.base32.encode was not found`), so the pin cannot move to `765bc495` or anything
+  later (U11).
