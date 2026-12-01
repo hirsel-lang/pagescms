@@ -8,7 +8,10 @@ import { useRepositoryCoordinates } from '#/hooks/use-repository-coordinates'
 import { pageTitle } from '#/lib/page-title'
 import { createFileRoute, notFound } from '@tanstack/react-router'
 import { useRepositoryResource } from '#/features/repository/repository-route-resource'
-import { RepositoryUnavailableError } from '#/features/repository/repository-unavailable-error'
+import {
+  isRepositoryUnavailable,
+  RepositoryUnavailableError,
+} from '#/features/repository/repository-unavailable-error'
 import { useEditedEntry } from '#/features/content/use-edited-entry'
 import { RepoOpenError, refusalMessage, type Refusal } from '#/place'
 
@@ -45,22 +48,21 @@ function FixedFileEditor() {
   useRepositoryResource(params.name, 'file')
   const edited = useEditedEntry(params.name, undefined, search.locale)
   if (!edited.schema) throw notFound()
-  if (edited.view.status === 'refused' || edited.view.status === 'ended')
-    return (
-      <RepositoryUnavailableError
-        error={
-          new RepoOpenError(
-            (edited.view.status === 'refused'
-              ? edited.view.refusal
-              : undefined) as Refusal | undefined,
-            edited.view.status === 'refused'
-              ? refusalMessage(edited.view.refusal)
-              : 'The repository closed',
-          )
-        }
-        reset={() => {}}
-      />
+  if (edited.view.status === 'refused' || edited.view.status === 'ended') {
+    const error = new RepoOpenError(
+      (edited.view.status === 'refused' ? edited.view.refusal : undefined) as
+        Refusal | undefined,
+      edited.view.status === 'refused'
+        ? refusalMessage(edited.view.refusal)
+        : 'The repository closed',
     )
+    // A file that is absent and may not be created is this page's error, as upstream showed it.
+    return isRepositoryUnavailable(error) ? (
+      <RepositoryUnavailableError error={error} reset={() => {}} />
+    ) : (
+      <RepositoryError error={error} reset={() => {}} />
+    )
+  }
   if (!edited.entry) return <ContentEntrySkeleton />
   const store = {
     schema: edited.schema,

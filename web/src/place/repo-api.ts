@@ -254,12 +254,16 @@ export interface RepoViews {
     value: EntryView & WithDraft
   }
   'media.list': {
-    /** `search` keeps names containing it; `sort` is `name` (also when empty) or `size`. */
+    /**
+     * `search` keeps names containing it; `sort` is `name` (also when empty) or `size`.
+     * `extensions` keeps only the files with one of them; the root's `extensions` always apply.
+     */
     args: {
       branch: string
       name: string
       folder: string
       search: string
+      extensions: Option<string[]>
       sort: string
       dir: Order
     } & Paging

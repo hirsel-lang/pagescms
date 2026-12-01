@@ -1661,7 +1661,47 @@ const RF_T: u64 = 5000000
 
 type RfEnv: send {
     t: RdSimTables,
-    part: u64
+    part: u64,
+    /// The signatures of `rf_next_keys(1)` and `rf_next_keys(2)` by the genesis key.
+    signed: (Bytes, Bytes)
+}
+
+/// RFC 8032 §7.1 TEST 1: the private key (its seed in an RFC 8410 PKCS#8 envelope) and the
+/// public key it derives, the seed's genesis key, so a law can sign as the Directory.
+const RF_GENESIS_PRIVATE: String =
+    "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+const RF_GENESIS_PUBLIC: String =
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+fn rf_unhex(s: String) -> Bytes {
+    match std.hex.decode(string.as_bytes(s)) {
+        Some(take b) => take b,
+        None => list.new(),
+    }
+}
+
+/// The key set a rotation names: the Directory's issuer and one new key.
+fn rf_next_keys(version: u64) -> iface.KeySet {
+    let mut keys: List[iface.VerifyKey] = list.new()
+    list.push(mut keys, iface.VerifyKey(kid: "next", ed25519: rf_key(9)))
+    iface.KeySet(issuer: "https://directory.example", keys: take keys, version: version)
+}
+
+/// Ed25519 by the genesis key over the encoded `rf_next_keys(version)`; empty if it fails.
+fn rf_sign_keys(r: Random, version: u64) -> Bytes {
+    let mut message: Bytes = list.new()
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[iface.KeySet]),
+        rf_next_keys(version), mut message) {
+        return list.new()
+    }
+    let mut sig: Bytes = list.with_capacity(64)
+    let Ok(key) = secret.seal(rf_unhex(RF_GENESIS_PRIVATE), "sign(ed25519)") else {
+        return list.new()
+    }
+    if let Error(_) = secret.sign(key, Ed25519, r, message, mut sig) {
+        return list.new()
+    }
+    take sig
 }
 
 fn rf_text(s: String) -> Bytes {
@@ -1684,6 +1724,11 @@ fn rf_action(name: String, label: String, workflow: String) -> iface.Action {
 /// `about`: the single file `about.json`, localized the same way.
 /// `uploads`: PNG only, `safe` names, its own create template, commits as the user.
 fn rf_config() -> iface.Config {
+    rf_config_of(true)
+}
+
+/// `rf_config` with `about`'s `create` operation as given.
+fn rf_config_of(about_create: bool) -> iface.Config {
     let mut langs: List[iface.Locale] = list.new()
     list.push(mut langs, iface.Locale(code: "en", label: None))
     list.push(mut langs, iface.Locale(code: "fr", label: None))
@@ -1708,7 +1753,7 @@ fn rf_config() -> iface.Config {
     list.push(mut items, iface.ContentItem(name: "about", label: "About", icon: None, kind: File,
         path: "about.json", format: Json, extension: "json", delimiters: None, filename: None,
         filename_field: None, subfolders: false, exclude: list.new(), large: false,
-        operations: iface.Operations(create: true, rename: true, delete: true),
+        operations: iface.Operations(create: about_create, rename: true, delete: true),
         listing: iface.View(layout: None, folders_first: None, node: None, fields: list.new(),
         primary: None, sort: list.new(), search: list.new(), default_search: None,
         default_sort: None, default_order: None), fields: list.new(), list: false,
@@ -1742,7 +1787,7 @@ fn rf_key(n: u8) -> Bytes {
 
 fn rf_seed(repo: u64) -> iface.Seed {
     iface.Seed(repo_id: iface.RepoId(id: repo), epoch: 1, issuer: "https://directory.example",
-        directory_store: list.new(), genesis_key: rf_key(7), origin: "https://cms.example")
+        directory_store: list.new(), genesis_key: rf_unhex(RF_GENESIS_PUBLIC), origin: "https://cms.example")
 }
 
 fn rf_facts(name: String, version: u64) -> iface.RepoFacts {
@@ -1843,7 +1888,8 @@ fn rf_queues(effects: List[iface.RepoEffect]) -> (u64, u64, u64) {
 }
 
 /// Genesis, `identify`, `keys` and `authorize_media`.
-fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result[String,
+    repo_kernel.Fault] {
     let first = rf_setup(mut tx, t)?
     let q = rf_queues(first)
     if q.0 != 1 || q.1 != 1 || q.2 != 0 {
@@ -1874,7 +1920,7 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fau
     }
     let held = match rd_sto(store.cell_fetch(tx, t.k.deps.directory_keys))? {
         Some(k) => k.issuer == "https://directory.example" && k.version == 0 && list.len(k.keys)
-            == 1 && k.keys[0].ed25519 == rf_key(7),
+            == 1 && k.keys[0].ed25519 == rf_unhex(RF_GENESIS_PUBLIC),
         None => false,
     }
     if !held {
@@ -1942,6 +1988,23 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fau
     if let Ok(_) = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rf_stranger(), "logo.png",
         Read)) {
         return Ok("a user who was never admitted was granted a media read")
+    }
+    // A set the genesis key signed replaces it: the Repo then trusts only the new key, so the
+    // genesis key can no longer name the set after it.
+    match repo_kernel.rotate_keys(mut tx, t.k, rf_next_keys(1), clone(signed.0))? {
+        Done => {},
+        _ => return Ok("a key set signed by the current key was not taken"),
+    }
+    let rotated = match rd_sto(store.cell_fetch(tx, t.k.deps.directory_keys))? {
+        Some(k) => k.version == 1 && list.len(k.keys) == 1 && k.keys[0].ed25519 == rf_key(9),
+        None => false,
+    }
+    if !rotated {
+        return Ok("directory_keys is not the signed key set after a rotation")
+    }
+    match repo_kernel.rotate_keys(mut tx, t.k, rf_next_keys(2), clone(signed.1)) {
+        Error(Refused(PermissionDenied(_))) => {},
+        _ => return Ok("a key the Repo rotated away still signed the next key set"),
     }
     Ok(string.new())
 }
@@ -2323,6 +2386,19 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     if let Ok(_) = rf_about(tx, t, rf_stranger(), "about", None) {
         return Ok("a user who was never admitted read a fixed file")
     }
+    // Without `create`, a file the mirror does not hold is refused as upstream's editor refused
+    // it, not opened empty to be created on save; a file it holds still reads.
+    rf_file(mut tx, t, RF_T + 40, ".pages.yml", 40, "content: [about]")?
+    let _ = repo_kernel.config_put(mut tx, t.k.deps.mirror, RF_T + 40, iface.ConfigPut(branch:
+        rd_branch(), sha: rd_sha_n(40), config: Some(rf_config_of(false)), errors: list.new()),
+        repo_kernel.json_fields)?
+    let barred = match rf_about(tx, t, rd_uid_of(1), "about", Some("de")) {
+        Error(Refused(Invalid(why))) => why == "This file does not exist and creating it is disabled",
+        _ => false,
+    }
+    if !barred || !rf_sha_is(clone(rf_about(tx, t, rd_uid_of(1), "about", None)?.sha), 30) {
+        return Ok("a fixed file that may not be created was not refused only while it is absent")
+    }
     Ok(string.new())
 }
 
@@ -2354,9 +2430,18 @@ fn rf_posts(tx: store.Tx, t: RdSimTables, tongue: Option[String]) -> Result[Stri
 
 fn rf_media(tx: store.Tx, t: RdSimTables, search: String, sort: String, take dir: iface.Order)
     -> Result[String, repo_kernel.Fault] {
+    rf_media_of(tx, t, search, sort, take dir, None)
+}
+
+/// The paths of the first page; a `total` other than the rows listed (they all fit) is named.
+fn rf_media_of(tx: store.Tx, t: RdSimTables, search: String, sort: String, take dir: iface.Order,
+    take only: Option[List[String]]) -> Result[String, repo_kernel.Fault] {
     let page = repo_kernel.media_page(tx, t.k.deps.mirror, 131072, repo_kernel.MediaArgs(
         branch: rd_branch(), name: "uploads", folder: string.new(), search: string.from(search),
-        sort: string.from(sort), dir: take dir, page: 0, size: 10))?
+        extensions: take only, sort: string.from(sort), dir: take dir, page: 0, size: 10))?
+    if page.total != list.len(page.items) {
+        return Ok(string.from("total differs from the rows"))
+    }
     let mut out = string.new()
     for row in page.items {
         if string.byte_len(out) > 0 {
@@ -2389,6 +2474,7 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.F
     let mut pics: List[iface.MirrorItem] = list.new()
     list.push(mut pics, rf_node("static/uploads/a-big.png", 24, 900))
     list.push(mut pics, rf_node("static/uploads/b-small.png", 25, 10))
+    list.push(mut pics, rf_node("static/uploads/notes.txt", 27, 5))
     rf_patch(mut tx, t, RF_T, 26, None, take pics)?
     // One locale to a listing: the unmarked files are the default's.
     if rf_posts(tx, t, None)? != "posts/hello.json posts/other.json" {
@@ -2426,6 +2512,18 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.F
     if rf_media(tx, t, "BIG", "", Asc)? != big {
         return Ok("a media search did not keep exactly the file whose name contains it")
     }
+    // The root allows only png: its other files are neither listed nor counted (a page filtered
+    // in the browser came up short). A field's own extensions narrow it further.
+    let mut jpg: List[String] = list.new()
+    list.push(mut jpg, "JPG")
+    let mut png: List[String] = list.new()
+    list.push(mut png, "png")
+    let mut txt: List[String] = list.new()
+    list.push(mut txt, "txt")
+    if rf_media_of(tx, t, "", "", Asc, Some(take png))? != down || rf_media_of(tx, t, "", "",
+        Asc, Some(take jpg))? != "" || rf_media_of(tx, t, "", "", Asc, Some(take txt))? != "" {
+        return Ok("a field's extensions did not keep exactly the root's files they name")
+    }
     if let Ok(_) = rf_media(tx, t, "", "date", Asc) {
         return Ok("media was listed under a sort it does not have")
     }
@@ -2438,14 +2536,14 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.F
     if found.total != 1 || rf_paths(found) != "posts/other.json" {
         return Ok("looking references up by value did not find exactly the entry that has one")
     }
-    // What the mirror holds: six files, the configuration, and the files a search names.
+    // What the mirror holds: seven files, the configuration, and the files a search names.
     let held = repo_kernel.cache_status(tx, t.k.deps.mirror, 131072, rd_branch(), "HELLO", 0, 10)?
     let config_ok = match view held.configuration {
         Some(cfg) => rf_sha_is(Some(clone(cfg.sha)), 20) && cfg.checked_ms == RF_T,
         None => false,
     }
-    if held.files != 6 || !config_ok {
-        return Ok("the cache status does not count the six mirrored files or name the configuration")
+    if held.files != 7 || !config_ok {
+        return Ok("the cache status does not count the seven mirrored files or name the configuration")
     }
     if held.total != 2 || list.len(held.items) != 2 || held.items[0].path != "posts/hello.fr.json"
         || held.items[1].path != "posts/hello.json" || !rf_sha_is(Some(clone(held.items[1].sha)),
@@ -2483,10 +2581,15 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
         ?=> |_| string.from("harness: no memory store")
     let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
         "harness: schema refused")
-    let env = RfEnv(t: take t, part: part)
+    let signed = if part == 0 {
+        (rf_sign_keys(r, 1), rf_sign_keys(r, 2))
+    } else {
+        (list.new(), list.new())
+    }
+    let env = RfEnv(t: take t, part: part, signed: take signed)
     let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[String, repo_kernel.Fault] {
         if e.part == 0 {
-            rf_grants(mut tx, e.t)
+            rf_grants(mut tx, e.t, clone(e.signed))
         } else if e.part == 1 {
             rf_feed(mut tx, e.t)
         } else if e.part == 3 {

@@ -35,20 +35,6 @@ export interface MediaDirectoryData {
 }
 export type MediaView = 'grid' | 'list'
 
-/** The rows a field restricted to `extensions` may pick; folders stay navigable. */
-export function allowedMediaEntries(
-  entries: MediaEntry[],
-  extensions?: string[],
-) {
-  if (!extensions) return entries
-  const allowed = extensions.map((value) => value.toLocaleLowerCase())
-  return entries.filter(
-    (entry) =>
-      entry.type === 'dir' ||
-      allowed.includes(entry.name.split('.').at(-1)?.toLowerCase() ?? ''),
-  )
-}
-
 export function parentMediaPath(path: string, rootPath: string) {
   if (path === rootPath) return rootPath
   const parent = path.split('/').slice(0, -1).join('/')

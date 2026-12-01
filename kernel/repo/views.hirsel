@@ -220,6 +220,14 @@ fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.U
         }
         pending = vw_pending(tx, t, path)?
     }
+    if let None = sha {
+        if let File(name) = entry {
+            if !file_creatable(cfg, name) {
+                return refuse(Invalid(string.from(
+                    "This file does not exist and creating it is disabled")))
+            }
+        }
+    }
     let key: (iface.Uid, String, EntryKey) = (clone(who.uid), string.from(branch), entry_key(id))
     let draft: Option[DraftView] = match st(store.fetch(tx, t.drafts, clone(key)))? {
         Some(take row) => {
@@ -248,6 +256,8 @@ pub fn entry_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: i
 }
 
 /// The `file` view: the fixed file `name` in `locale`, `None` being the item's default locale.
+/// A file the mirror does not hold is answered without a `sha` when the item allows creating
+/// it, and refused `Invalid` otherwise, as upstream's editor refused it.
 /// An item whose locales are not separate files has one file and ignores `locale`; a locale the
 /// item does not configure is refused by the policy as a path the item does not own. In a
 /// locale other than the default the answer is that of `entry.read` for `Entry(name, path)`,

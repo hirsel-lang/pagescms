@@ -85,7 +85,7 @@ import { MediaBrowserSkeleton, mediaGridClassName } from './media-skeleton'
 import { MediaMoveDialog } from './media-move-dialog'
 import { MediaDragOverlay } from './media-drag-overlay'
 import { MediaGridEntry, MediaTableRow } from './media-entry'
-import { allowedMediaEntries, parentMediaPath } from './media-model'
+import { parentMediaPath } from './media-model'
 import { MediaUploadError, useMediaUpload } from './media-upload'
 import { useRepository } from '#/features/repository/repository-context'
 
@@ -217,6 +217,7 @@ export function MediaBrowser({
     shownFolder,
     page,
     query,
+    extensions,
   )
   const operations = useMediaOperations(coordinates.name, folderView.view)
   const upload = useMediaUpload(coordinates.name)
@@ -313,15 +314,10 @@ export function MediaBrowser({
           ],
     [folderPending, data, uploads, directoryPath],
   )
-  const visible = useMemo(
-    () => allowedMediaEntries(entries, extensions),
-    [entries, extensions],
-  )
   const total = data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / MEDIA_PAGE_SIZE))
   const first = page * MEDIA_PAGE_SIZE + 1
   const last = Math.min((page + 1) * MEDIA_PAGE_SIZE, total)
-  const pageEntries = visible
   const changePage = (next: number) => {
     setPagination({ scope: pageScope, page: next })
     resultsRef.current?.scrollIntoView({ block: 'start' })
@@ -674,7 +670,7 @@ export function MediaBrowser({
         </TableRow>
       </TableHeader>
       <TableBody>
-        {!visible.length && !loadError ? (
+        {!entries.length && !loadError ? (
           <TableRow className="hover:bg-transparent">
             <TableCell
               colSpan={3}
@@ -686,7 +682,7 @@ export function MediaBrowser({
             </TableCell>
           </TableRow>
         ) : null}
-        {pageEntries.map((entry) => (
+        {entries.map((entry) => (
           <MediaTableRow key={entry.path} {...entryProps(entry)} />
         ))}
         {loadError ? (
@@ -733,7 +729,7 @@ export function MediaBrowser({
   )
   const gridResults = (
     <div className={mediaGridClassName}>
-      {pageEntries.map((entry) => (
+      {entries.map((entry) => (
         <MediaGridEntry key={entry.path} {...entryProps(entry)} />
       ))}
     </div>
@@ -741,7 +737,7 @@ export function MediaBrowser({
   const centerEmptyGrid =
     view === 'grid' &&
     (manifestUnavailable ||
-      (!folderPending && Boolean(data) && !visible.length))
+      (!folderPending && Boolean(data) && !entries.length))
   const mediaResults = (
     <div
       ref={resultsRef}
@@ -797,7 +793,7 @@ export function MediaBrowser({
         <MediaBrowserSkeleton view={view} />
       ) : view === 'list' ? (
         tableResults
-      ) : visible.length ? (
+      ) : entries.length ? (
         gridResults
       ) : (
         emptyResults

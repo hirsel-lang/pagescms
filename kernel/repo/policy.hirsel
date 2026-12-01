@@ -612,6 +612,17 @@ fn content_of(config: iface.Config, name: String) -> Result[u64, iface.Refusal] 
     }
 }
 
+/// Whether the fixed file `name` may be created; `false` when it is not configured.
+pub fn file_creatable(config: Option[iface.Config], name: String) -> bool {
+    let Some(c) = view config else {
+        return false
+    }
+    match find_content(c, name) {
+        Some(at) => c.content[at].operations.create,
+        None => false,
+    }
+}
+
 fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Allowed, iface.Refusal] {
     match verb {
         Create => if !item.operations.create {
@@ -690,16 +701,16 @@ fn extension_allowed(root: iface.MediaRoot, path: String) -> bool {
     let Some(allowed) = view root.extensions else {
         return true
     }
-    if list.len(allowed) == 0 {
-        return true
-    }
+    list.len(allowed) == 0 || extension_in(allowed, path)
+}
+
+/// Whether the extension of `path` is one of `allowed`, ASCII letters compared lowercased.
+pub fn extension_in(allowed: List[String], path: String) -> bool {
     let ext = extension(path)
-    let mut i = 0u64
-    while i < list.len(allowed) {
-        if string.to_lower(allowed[i]) == ext {
+    for a in allowed {
+        if string.to_lower(a) == ext {
             return true
         }
-        i += 1
     }
     false
 }

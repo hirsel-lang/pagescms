@@ -75,12 +75,14 @@ pub type CollectionPage: codec + send {
 }
 
 /// `search` keeps the rows whose name contains it, ASCII letters compared lowercased. `sort` is
-/// `name` (also when empty) or `size`.
+/// `name` (also when empty) or `size`. `extensions`, when present, keeps only the files whose
+/// extension is one of them (a field's picker); the root's own `extensions` always apply.
 pub type MediaArgs: codec + send {
     branch: String,
     name: String,
     folder: String,
     search: String,
+    extensions: Option[List[String]],
     sort: String,
     dir: iface.Order,
     page: u32,
@@ -541,11 +543,11 @@ pub fn references_lookup(tx: store.Tx, t: MirrorTables, image_max: u64, branch: 
     Ok(CollectionPage(items: take items, total: total))
 }
 
-fn media_root(cfg: Option[iface.Config], name: String) -> Result[String, Fault] {
+fn media_root(cfg: Option[iface.Config], name: String) -> Result[iface.MediaRoot, Fault] {
     if let Some(c) = cfg {
         for m in c.media {
             if m.name == name {
-                return Ok(string.from(m.input))
+                return Ok(clone(m))
             }
         }
     }
@@ -566,8 +568,24 @@ fn media_by_size(a: MediaItem, b: MediaItem) -> Order {
     order.compare(a.path, b.path)
 }
 
+/// Folders always; a file when the root and `only` (when present) allow its extension.
+fn shown_file(media: iface.MediaRoot, only: Option[List[String]], kind: iface.NodeKind,
+    path: String) -> bool {
+    match kind {
+        Dir => return true,
+        File => {},
+    }
+    if !extension_allowed(media, path) {
+        return false
+    }
+    let Some(allowed) = view only else {
+        return true
+    }
+    extension_in(allowed, path)
+}
+
 /// `media` (§2.5): one page of the rows directly in a folder of a media root whose name
-/// contains `search`. Folders come first, then files; each group is ordered by path, or by size
+/// contains `search`, without the files the root's or the asked `extensions` exclude. Folders come first, then files; each group is ordered by path, or by size
 /// and then path, and `Desc` is the exact reverse of each group. `.gitkeep` is not listed.
 pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs) -> Result[
     MediaPage, Fault] {
@@ -584,7 +602,8 @@ pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs
         Asc => false,
     }
     let cfg = load_config(tx, t, args.branch)?
-    let root = media_root(cfg, args.name)?
+    let media = media_root(cfg, args.name)?
+    let root = string.from(media.input)
     let parent: String = if string.byte_len(args.folder) == 0 {
         string.from(root)
     } else {
@@ -604,6 +623,9 @@ pub fn media_page(tx: store.Tx, t: MirrorTables, image_max: u64, args: MediaArgs
             continue
         }
         if string.byte_len(needle) > 0 && !std.string.contains(lower(name), needle) {
+            continue
+        }
+        if !shown_file(media, args.extensions, row.kind, k.1) {
             continue
         }
         let entry = MediaItem(path: string.from(k.1), sha: iface.Sha(hex: string.from(
