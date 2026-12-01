@@ -5,9 +5,7 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useState } from 'react'
 import { useRouter } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
 import GitBranch from '@hugeicons/core-free-icons/GitBranchIcon'
-import { LoadError } from '#/components/operation-error'
 import {
   Command,
   CommandDialog,
@@ -16,8 +14,7 @@ import {
   CommandItem,
   CommandList,
 } from '#/components/ui/command'
-import { Skeleton } from '#/components/ui/skeleton'
-import { repositoryBranchesQueryOptions } from '#/client/queries/repository'
+import { useRepository } from '#/features/repository/repository-context'
 
 export function BranchManager({
   open,
@@ -25,24 +22,19 @@ export function BranchManager({
   owner,
   repo,
   branch,
-  repoId,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   owner: string
   repo: string
   branch: string
-  repoId?: string
 }) {
   const { t: _t } = useUiMessages()
 
   const router = useRouter()
   const [search, setSearch] = useState('')
-  const query = useQuery({
-    ...repositoryBranchesQueryOptions({ owner, repo, branch, repoId }),
-    enabled: open,
-  })
-  const branches = query.data ?? []
+  // The shell view's branches, live: a branch created or deleted elsewhere shows here.
+  const { branches } = useRepository()
   const filtered = branches.filter((value) =>
     value.toLowerCase().includes(search.toLowerCase()),
   )
@@ -58,13 +50,6 @@ export function BranchManager({
         }
       }}
     >
-      <LoadError
-        error={query.error}
-        message={_t({ message: 'Could not load branches.' })}
-        stale={Boolean(query.data)}
-        onRetry={() => void query.refetch()}
-        retrying={query.isFetching}
-      />
       <Command shouldFilter={false}>
         <CommandInput
           aria-label={_t({ message: 'Search branches' })}
@@ -73,20 +58,7 @@ export function BranchManager({
           onValueChange={setSearch}
         />
         <CommandList aria-label={_t({ message: 'Branches' })}>
-          {query.isLoading ? (
-            <div
-              role="status"
-              aria-label={_t({ message: 'Loading branches' })}
-              className="space-y-2 p-2"
-            >
-              {[0, 1, 2].map((value) => (
-                <div key={value} className="flex h-8 items-center gap-2 px-2">
-                  <Skeleton className="size-4" />
-                  <Skeleton className="h-4 w-32" />
-                </div>
-              ))}
-            </div>
-          ) : filtered.length ? (
+          {filtered.length ? (
             <CommandGroup>
               {filtered.map((value) => (
                 <CommandItem
@@ -106,11 +78,11 @@ export function BranchManager({
                 </CommandItem>
               ))}
             </CommandGroup>
-          ) : !query.isError ? (
+          ) : (
             <p className="py-6 text-center text-sm text-muted-foreground">
               <UiTrans>No branches found.</UiTrans>
             </p>
-          ) : null}
+          )}
         </CommandList>
       </Command>
     </CommandDialog>

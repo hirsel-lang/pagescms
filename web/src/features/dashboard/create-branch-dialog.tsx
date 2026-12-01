@@ -3,14 +3,8 @@ import {
   useLingui as useUiMessages,
 } from '@lingui/react/macro'
 import { Spinner } from '#/components/ui/spinner'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from '@tanstack/react-router'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button } from '#/components/ui/button'
 import {
   Dialog,
@@ -22,13 +16,10 @@ import {
 } from '#/components/ui/dialog'
 import { Field, FieldLabel } from '#/components/ui/field'
 import { Input } from '#/components/ui/input'
-import { LoadError } from '#/components/operation-error'
-import { createRepositoryBranch } from '#/client/api/repository'
-import { queryKeys } from '#/client/queries/keys'
-import {
-  repositoryBranchesQueryOptions,
-  repositoryQueryOptions,
-} from '#/client/queries/repository'
+import { useDirectoryCall } from '#/place'
+import { notifyError, toast } from '#/lib/notifications'
+import { settled } from '#/features/account/directory-session'
+import { useRepository } from '#/features/repository/repository-context'
 import { canCreateBranch } from './branch-picker'
 
 export function CreateBranchDialog({
@@ -37,18 +28,15 @@ export function CreateBranchDialog({
   owner,
   repo,
   branch,
-  repoId,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   owner: string
   repo: string
   branch: string
-  repoId?: string
 }) {
   const { t: _t } = useUiMessages()
 
-  const params = { owner, repo, branch, repoId }
   const [name, setName] = useState('')
   const mounted = useRef(false)
   useEffect(() => {
@@ -59,17 +47,12 @@ export function CreateBranchDialog({
   }, [])
   const openRef = useRef(open)
   openRef.current = open
-  const operation = useOperation<
-    Awaited<ReturnType<typeof createRepositoryBranch>>
-  >(operationKey('branch-create', params))
-  const creating = operation.pending
+  // The shell view's branches, live: the new branch appears there once GitHub has it.
+  const { repoId, branches } = useRepository()
+  const call = useDirectoryCall('repos.branch_create')
+  const creating = call.busy
   const router = useRouter()
-  const queryClient = useQueryClient()
-  const query = useQuery({
-    ...repositoryBranchesQueryOptions(params),
-    enabled: open,
-  })
-  const valid = !!query.data && !creating && canCreateBranch(name, query.data)
+  const valid = !creating && canCreateBranch(name, branches)
   function changeOpen(next: boolean) {
     onOpenChange(next)
     if (!next) {
@@ -79,48 +62,32 @@ export function CreateBranchDialog({
   async function create() {
     if (!valid) return
     const origin = router.state.location.href
+    const created = name.trim()
     try {
-      await operation.run({
-        failureMessage: _t({ message: 'Could not create the branch.' }),
-        successMessage: (result) => `Branch “${result.branch}” created`,
-        run: () =>
-          createRepositoryBranch({
-            ...params,
-            branch: name.trim(),
-            source: branch,
-          }),
-        confirmed: async (result, active) => {
-          if (!active()) return
-          if (!active()) return
-          refreshQueries(queryClient, [queryKeys.repository(params)])
-          refreshQueries(queryClient, [repositoryQueryOptions(params).queryKey])
-          for (const [key, branches] of queryClient.getQueriesData<string[]>({
-            queryKey: queryKeys.repository(params),
-          })) {
-            if (
-              key.at(-1) === 'branches' &&
-              branches &&
-              !branches.includes(result.branch)
-            )
-              queryClient.setQueryData(key, [...branches, result.branch])
-          }
-          if (
-            !mounted.current ||
-            !openRef.current ||
-            router.state.location.href !== origin
-          )
-            return
-          onOpenChange(false)
-          setName('')
-          await router.navigate({
-            to: '/github/$owner/$repo/$branch',
-            params: { owner, repo, branch: result.branch },
-          })
-        },
-      })
-    } catch {
-      // The operation boundary reports this failure.
+      settled(
+        await call.run({
+          repo: { id: BigInt(repoId) },
+          name: created,
+          from: branch,
+        }),
+      )
+    } catch (cause) {
+      notifyError(cause, _t({ message: 'Could not create the branch.' }))
+      return
     }
+    toast.success(`Branch “${created}” created`)
+    if (
+      !mounted.current ||
+      !openRef.current ||
+      router.state.location.href !== origin
+    )
+      return
+    onOpenChange(false)
+    setName('')
+    await router.navigate({
+      to: '/github/$owner/$repo/$branch',
+      params: { owner, repo, branch: created },
+    })
   }
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
@@ -153,13 +120,6 @@ export function CreateBranchDialog({
               placeholder={_t({ message: 'feature/new-branch' })}
             />
           </Field>
-          <LoadError
-            error={query.error}
-            message={_t({ message: 'Could not load branches.' })}
-            stale={Boolean(query.data)}
-            retrying={query.isFetching}
-            onRetry={() => void query.refetch()}
-          />
           <DialogFooter>
             <Button
               variant="outline"
