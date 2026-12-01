@@ -214,7 +214,7 @@ may call GitHub outside the transaction).
 
 Note (F4, SPA pages): the pages call `admin_allowlist(search, page)` (upstream's allowlist search box), `repos.search(account, query)` with the account's `RepoAccount` record (installation id and collaborator-only flag), and `repos.from_template(account, name, template_owner, template_name)` (the dashboard's "use a template", granted, answers `owner, name, default_branch`); `account.delete` refuses a stale session with `PermissionDenied("reauthentication-required")`. Types in `web/src/place/directory-api.ts`.
 
-Note (11027, iface): `iface.image_max_of(max_frame)` is the one frame bound both kernels page under, and `AuthError.OAuthCallback(CallbackFailure)` carries the §3.10 E5 codes `invalid_code`, `unable_to_get_user_info`, `email_not_found` and `internal_server_error`.
+Note (11027, iface): `iface.image_max_of(max_frame)` is the one frame bound both kernels page under, and `AuthError.OAuthCallback(CallbackFailure)` carries the §3.10 E5 codes `invalid_code`, `unable_to_get_user_info`, `email_not_found` and `internal_server_error`. `RepoCall.CollabRevoke(op, CollabMatch)` and the op body `RevokeCollaborators(CollabMatch, repos)` end the members of a repository whose installation was removed, or that was transferred, in the Repo's own transaction (D4), as upstream's `revokeCollaborators` does; §2.8 did not list it.
 
 #### Raw HTTP routes
 

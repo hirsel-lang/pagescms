@@ -238,6 +238,10 @@ pub type CollabItem: codec + send {
     owner_id: u64
 }
 
+/// Which members a `CollabRevoke` removes: everyone, those invited under one installation, or
+/// those invited while the repository had another owner than the one named.
+pub type CollabMatch: codec + send = AllMembers | OfInstallation(u64) | NotOfOwner(u64)
+
 pub type CollabOutcome: codec + send = Added | Duplicate
 
 pub type CollabResult: codec + send {
@@ -326,13 +330,15 @@ pub type MediaGrant: codec + send {
 /// every row it does not name; `BranchesPut(heads, version)` replaces the branch list;
 /// `Claim(within_ms)`; `Release(lease, not_before_ms)`; `OutboxFiles(op, from)` reads the op's
 /// files from `file_no = from`, as many as fit one reply; `OutboxPart(op, file_no, n)`;
-/// `Keys(keyset, signature)` is signed by a key of the current set.
+/// `Keys(keyset, signature)` is signed by a key of the current set; `CollabRevoke(op, which)`
+/// removes every member `which` names, when the installation that granted their access ended.
 pub type RepoCall: codec + send = Identify(RepoFacts) | Admit(Admission) | Revoke(Uid, u64)
     | CollabPut(DirOp, List[CollabItem]) | CollabRemove(DirOp, Email) | Forget(Uid, Email) | Ingest(
     String, RepoEvent) | MirrorApply(MirrorBatch) | MirrorSeal(String, Sha) | BranchesPut(List[
     BranchHead], u64) | ConfigPut(ConfigPut) | Claim(u64) | Complete(Lease, ItemResult) | Release(
     Lease, u64) | OutboxOp(OpId) | OutboxFiles(OpId, u32) | OutboxPart(OpId, u32, u32)
     | AuthorizeMedia(MediaAsk) | CacheReset(CacheScope) | Keys(KeySet, Bytes) | Purge(DirOp)
+    | CollabRevoke(DirOp, CollabMatch)
 
 /// `Superseded` answers a call whose `version` is not newer than the row's: nothing changed.
 /// `Want` answers `MirrorApply`; `Op`, `Files` and `Part` the three outbox reads; `Media`
