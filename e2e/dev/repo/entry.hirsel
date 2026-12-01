@@ -62,21 +62,31 @@ fn resolve(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: R
     repo.op_out(mut tx, t, now, take got)
 }
 
+/// `path` is where the entry goes; when it is taken, the copy's `-n` goes at byte `number_at`.
 pub type CreateArgs: codec + send {
     key: DraftKey,
     rev: u64,
     path: String,
+    number_at: u32,
     message: Option[String]
 }
 
+/// The create's op and the path it writes, numbered when `path` was taken.
+pub type Created: codec + send {
+    op: iface.OpId,
+    path: String
+}
+
 fn create(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CreateArgs) -> Result[
-    iface.OpId, iface.Refusal] {
+    Created, iface.Refusal] {
     let now = repo.now_of(tx, t)?
+    let path = repo_kernel.create_path(tx, t.k, a.key.branch, a.path, a.number_at) ?=> repo.fault
     let ok = repo.allowed(tx, t, p, a.key.branch, repo.entry_ask(tx, t, p, a.key.branch,
-        a.key.entry_id, Some(string.from(a.path)))?)?
+        a.key.entry_id, Some(string.from(path)))?)?
     let got = repo_kernel.entry_save(mut tx, t.k, now, ok, a.key.entry_id, a.rev, message_of(
         a.message))
-    repo.op_out(mut tx, t, now, take got)
+    let op = repo.op_out(mut tx, t, now, take got)?
+    Ok(Created(op: take op, path: take path))
 }
 
 pub type DeleteArgs: codec + send {

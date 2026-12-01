@@ -228,9 +228,9 @@ export function useContentDraft<T>({
     session,
     setValue: session?.setValue ?? (() => {}),
     flush: () => session?.flush() ?? Promise.resolve(),
-    save: (message?: string) =>
+    save: (message?: string, value?: T) =>
       session
-        ? session.save(message)
+        ? session.save(message, value)
         : Promise.reject(new Error('The draft is not ready.')),
     discard: () => session?.discard() ?? Promise.resolve(),
     download: session?.download ?? (() => {}),

@@ -370,15 +370,19 @@ export interface RepoCalls {
     }
     reply: OpId
   }
-  /** Commits a `New` draft at `path`. */
+  /**
+   * Commits a `New` draft at `path`, or, when `path` is taken, at the copy numbered at byte
+   * `number_at` (`hello-1.md`). The reply says which.
+   */
   'entry.create': {
     args: {
       key: DraftKey
       rev: bigint
       path: string
+      number_at: number
       message: Option<string>
     }
-    reply: OpId
+    reply: { op: OpId; path: string }
   }
   'entry.delete': {
     args: { branch: string; collection: string; file: Based }

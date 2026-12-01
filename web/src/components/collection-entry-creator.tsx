@@ -56,7 +56,7 @@ import type {
   CollectionMedia,
   CollectionSchema,
 } from '#/features/collections/collection-data'
-import { creationPath, serializeEntry } from '#/features/content/entry-data'
+import { creationTarget, serializeEntry } from '#/features/content/entry-data'
 import { useRepository } from '#/features/repository/repository-context'
 import { useRepoOperation } from '#/features/repository/use-repo-operation'
 import { textPatches } from '#/features/drafts/draft-text'
@@ -222,6 +222,9 @@ export function CollectionEntryCreator({
     const key = { branch: coordinates.branch, entry_id: entryId }
     /** The revision holding the file text while the form is not stored back. */
     let fileRev: bigint | undefined
+    // The draft holds the file text from the first put until the create lands or the form is
+    // stored back: the form keeps showing what was typed.
+    const release = session.hold()
     try {
       const message = await commitMessage.request()
       if (message === null) return
@@ -229,7 +232,7 @@ export function CollectionEntryCreator({
       const submitted = session.getSnapshot().value
       if (fields.length && !validation.validate(submitted.content)) return
       const schema = initial.collection.schema
-      const path = creationPath(
+      const target = creationTarget(
         schema,
         creationParent,
         locale,
@@ -254,8 +257,8 @@ export function CollectionEntryCreator({
           { failureMessage },
         )
       fileRev = rev
-      await create.run(
-        { key, rev, path, message: maybe(message || undefined) },
+      const { path } = await create.run(
+        { key, rev, ...target, message: maybe(message || undefined) },
         {
           failureMessage,
           successMessage: _t({ message: 'File created' }),
@@ -285,6 +288,7 @@ export function CollectionEntryCreator({
             )
             .catch(() => rev)
       }
+      release()
       requestLock.current = false
       setMessagePending(false)
     }

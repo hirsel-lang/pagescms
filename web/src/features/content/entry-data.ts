@@ -11,7 +11,10 @@ import {
 import { schemaActions } from '#/lib/actions'
 import { resolveContentOperations } from '#/lib/content-operations'
 import { allowsCustomCommitMessage } from '#/lib/commit-message'
-import { getContentPrimaryField } from '#/lib/content-filename'
+import {
+  filenameTemplatePath,
+  getContentPrimaryField,
+} from '#/lib/content-filename'
 import {
   projectContentFields,
   transformContentFields,
@@ -328,13 +331,17 @@ export function structuredEntryCodec(
 
 /**
  * Where a new entry of `schema` goes (as upstream's create did): the typed `filename`, or the
- * collection's template filled from `content` in `locale`, under `parent` and localized.
+ * collection's template filled from `content` in `locale`, under `parent` and localized. A
+ * `copy` names a copy for a path already taken: `-copy` ends the file's stem, or a bundle's
+ * folder when the template's last part is a fixed index file, before the locale is applied
+ * (`hello-1.fr.md`).
  */
 export function creationPath(
   schema: ContentSchema,
   parent: string,
   locale: string,
   input: { filename: string } | { content: JsonValue },
+  copy?: string,
 ) {
   let filename: string
   let template = ''
@@ -358,6 +365,7 @@ export function creationPath(
           : content,
     )
   }
+  if (copy !== undefined) filename = numberedFilename(filename, template, copy)
   const directory = template.startsWith('/')
     ? collectionDirectoryPath(schema)
     : parent
@@ -374,4 +382,39 @@ export function creationPath(
   )
     throw new Error('Entry extension does not match its content schema')
   return path
+}
+
+/**
+ * Where a create writes and where the Repo puts a copy's number when that path is taken: the
+ * UTF-8 byte offset the `-n` goes at, as upstream numbered a taken name.
+ */
+export function creationTarget(
+  schema: ContentSchema,
+  parent: string,
+  locale: string,
+  input: { filename: string } | { content: JsonValue },
+) {
+  const path = creationPath(schema, parent, locale, input)
+  const marked = creationPath(schema, parent, locale, input, '0')
+  let at = 0
+  while (at < path.length && path[at] === marked[at]) at++
+  return { path, number_at: new TextEncoder().encode(path.slice(0, at)).length }
+}
+
+function numberedFilename(filename: string, template: string, copy: string) {
+  const parts = filename.split('/')
+  const templateParts = filenameTemplatePath(template).split('/')
+  const last = parts.length - 1
+  const bundle = templateParts
+    .map((part) => /\{(?:primary|slug|fields\.[^}]+)\}/.test(part))
+    .lastIndexOf(true)
+  const index =
+    bundle >= 0 && !templateParts[last]?.includes('{') ? bundle : last
+  const segment = parts[index]
+  const dot = index === last ? segment.lastIndexOf('.') : -1
+  parts[index] =
+    dot > 0
+      ? `${segment.slice(0, dot)}-${copy}${segment.slice(dot)}`
+      : `${segment}-${copy}`
+  return parts.join('/')
 }

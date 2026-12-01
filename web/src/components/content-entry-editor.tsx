@@ -297,11 +297,13 @@ function RawEntryEditor({
     requestLock.current = true
     setMessagePending(true)
     merge.clearError()
+    // The form as submitted: what is typed while the message is asked for stays a draft.
+    const submitted = draft.session.getSnapshot().value
     try {
       const requested = await commitMessage.request()
       if (requested === null) return
       message.current = requested || undefined
-      await draft.save(message.current)
+      await draft.save(message.current, submitted)
     } catch (cause) {
       if (!draft.reportSaveError(cause))
         notifyError(cause, _t({ message: 'Could not save changes.' }))
@@ -566,12 +568,14 @@ function StructuredEntryEditor({
     setMessagePending(true)
     setSaveError(null)
     merge.clearError()
+    // The form as submitted: what is typed while the message is asked for stays a draft.
+    const submitted = draft.session.getSnapshot().value
     try {
       const requested = await commitMessage.request()
       if (requested === null) return
       message.current = requested || undefined
-      validation.assert(draft.session.getSnapshot().value)
-      await draft.save(message.current)
+      validation.assert(submitted)
+      await draft.save(message.current, submitted)
     } catch (cause) {
       if (validation.accept(cause)) return
       setSaveError(cause)

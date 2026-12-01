@@ -242,6 +242,8 @@ test('a lost save response reconciles newer edits on reload without another writ
       'Could not complete the file operation. Your local draft is retained.',
     ),
   ).toHaveCount(0)
+  // Leaving the editor completes once the later edit is stored.
+  await expect(page).toHaveURL(/\/main$/)
   await page.reload()
   await resumeDraft(page).click()
   await expect(title(page)).toHaveValue('Later edit retained across reload')

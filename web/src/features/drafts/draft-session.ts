@@ -94,6 +94,8 @@ export class DraftSession<T> {
   private typed = false
   /** A `Local` the current configuration cannot read; kept for download. */
   private unreadable: string | undefined
+  /** Writes of a text other than the value's are under way: the value stays as shown. */
+  private holds = 0
   private mirrorSha: string | null
   private state: DraftState<T>
 
@@ -175,9 +177,11 @@ export class DraftSession<T> {
       if (this.state.rev !== 0n || !this.state.ready) {
         this.stored = undefined
         this.unreadable = undefined
-        if (!this.typed) next.value = mirror.value
         if (this.state.error && !this.typed) next.error = null
       }
+      // With no draft, what was not typed is the branch's text: a file that lands after the
+      // page opened (a create answered in the background) shows its committed value.
+      if (!this.typed && !this.holds) next.value = mirror.value
       Object.assign(next, {
         rev: 0n,
         phase: 'editing',
@@ -222,7 +226,7 @@ export class DraftSession<T> {
       if (row.rev !== this.state.rev) {
         const local = joinParts(view.local)
         this.stored = local
-        if (!this.typed) {
+        if (!this.typed && !this.holds) {
           next.value = this.codec.decode(local)
           this.unreadable = undefined
           next.error = null
@@ -251,6 +255,19 @@ export class DraftSession<T> {
     if (next.error === undefined && !this.unreadable && !this.typed)
       next.status = phase === 'saving' ? 'Saving…' : 'Draft saved'
     this.set(next)
+  }
+
+  /**
+   * Keeps the value as shown while the caller writes another text to the draft (a create stores
+   * the file it commits over the form); the returned function ends the hold.
+   */
+  hold() {
+    this.holds++
+    let held = true
+    return () => {
+      if (held) this.holds--
+      held = false
+    }
   }
 
   setValue = (value: T | ((current: T) => T)) => {
@@ -338,26 +355,37 @@ export class DraftSession<T> {
   }
 
   /**
-   * Enqueues one commit of the value as it is now (`entry.save`), as upstream saved the form
-   * as submitted: what is typed while earlier puts are under way stays a draft. The view
-   * reports the outcome.
+   * Enqueues one commit of `value`, the form as it was when Save was pressed (the value as it is
+   * now when not given), as upstream saved the form as submitted: what is typed after stays a
+   * draft. The view reports the outcome.
    */
-  async save(message?: string): Promise<OpId> {
+  async save(message?: string, value?: T): Promise<OpId> {
     clearTimeout(this.timer)
-    const submitted =
-      this.typed && !this.unreadable
-        ? this.codec.encode(this.state.value)
-        : undefined
+    const submitted = this.unreadable
+      ? undefined
+      : value !== undefined
+        ? this.codec.encode(value)
+        : this.typed
+          ? this.codec.encode(this.state.value)
+          : undefined
     try {
-      if (submitted !== undefined)
-        await this.enqueue(() => this.storeText(submitted))
+      // One task stores and commits the submitted text, so an edit stored meanwhile (typed
+      // after Save was pressed) lands after the commit and stays a draft.
       return await this.enqueue(async () => {
+        if (submitted !== undefined) {
+          // The view echoing the submitted text must not replace what was typed since.
+          if (this.codec.encode(this.state.value) !== submitted) this.typed = true
+          await this.storeText(submitted)
+        }
         if (this.state.rev === 0n)
           throw new Error('There are no changes to save.')
         for (let attempt = 0; ; attempt++) {
           try {
             const op = check(await this.transport.save(this.state.rev, message))
             this.set({ phase: 'saving', status: 'Saving…', outcome: undefined })
+            // What was typed after Save was pressed is stored next, not after a pause: the
+            // page may be left before one ends.
+            if (this.typed) void this.flush().catch(() => {})
             return op
           } catch (error) {
             const newer = stale(error)

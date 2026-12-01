@@ -708,6 +708,15 @@ fn ob_op_live(s: iface.OpState) -> bool {
 
 /// One live op per `(branch, path)`: a second writer waits for the first to end.
 fn ob_path_free(tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[(), Fault] {
+    if ob_path_written(tx, t, branch, path)? {
+        return refuse(Busy(string.from("Another change to this file is being saved.")))
+    }
+    Ok(())
+}
+
+/// Whether a live op of `branch` writes `path`.
+fn ob_path_written(tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[bool,
+    Fault] {
     let mut ops: List[u64] = list.new()
     let mut hits = store.lookup(tx, t.outbox_by_path, Included(string.from(path)), Included(
         string.from(path))) ?=> |e| Store(take e)
@@ -717,11 +726,92 @@ fn ob_path_free(tx: store.Tx, t: DraftTables, branch: String, path: String) -> R
     for op in ops {
         if let Some(row) = st(store.fetch(tx, t.outbox, op))? {
             if ob_op_live(row.state) && row.branch == branch {
-                return refuse(Busy(string.from("Another change to this file is being saved.")))
+                return Ok(true)
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Whether `path` of `branch` is taken: the mirror holds it or a live op writes it.
+fn ob_path_taken(tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[bool,
+    Fault] {
+    if let Some(_) = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(
+        path))))? {
+        return Ok(true)
+    }
+    ob_path_written(tx, t, branch, path)
+}
+
+/// The decimal number `s` holds, when it is only digits and at most nine of them.
+fn ob_number(s: String) -> Option[u64] {
+    let digits = string.as_bytes(s)
+    let size = list.len(digits)
+    if size == 0 || size > 9 {
+        return None
+    }
+    let mut n: u64 = 0
+    for i in 0u64 .. size {
+        let b = digits[i]
+        if b < 48 || b > 57 {
+            return None
+        }
+        let digit: u64 = int.widen(b - 48)
+        n = n * 10 + digit
+    }
+    Some(n)
+}
+
+/// Where `entry.create` writes, as upstream's create chose: `path` when it is free, else the copy
+/// one above the highest numbered sibling in the mirror, its `-n` at byte `number_at` of `path`
+/// (`hello-1.fr.md`, or `post-1/index.md` for a bundle).
+pub fn create_path(tx: store.Tx, t: DraftTables, branch: String, path: String, number_at: u32) ->
+    Result[String, Fault] {
+    if !ob_path_taken(tx, t, branch, path)? {
+        return Ok(string.from(path))
+    }
+    let size = string.byte_len(path)
+    let at = to_u64(number_at)
+    if at == 0 || at > size {
+        return refuse(Invalid(string.from("The copy's number has no place in the path.")))
+    }
+    let mut prefix = string.from(string.slice(path, 0, at))
+    string.push(mut prefix, "-")
+    let tail = string.from(string.slice(path, at, size))
+    let dir = parent_of(prefix)
+    let lead = name_of(prefix)
+    let end: String = match std.string.find(tail, 0, "/") {
+        Some(cut) => string.from(string.slice(tail, 0, cut)),
+        None => string.from(tail),
+    }
+    let mut highest: u64 = 0
+    let mut rows = store.lookup_prefix(tx, t.deps.mirror.by_parent, (string.from(branch),
+        string.from(dir)), (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(
+        take e)
+    while let Some((k, _)) = st(store.next_indexed(mut rows))? {
+        let name = name_of(k.1)
+        let n = string.byte_len(name)
+        let lo = string.byte_len(lead)
+        let hi = string.byte_len(end)
+        if n > lo + hi && std.string.starts_with(name, lead) && std.string.ends_with(name, end) {
+            if let Some(number) = ob_number(string.from(string.slice(name, lo, n - hi))) {
+                if number > highest {
+                    highest = number
+                }
+            }
+        }
+    }
+    for attempt in 1u64 .. 4u64 {
+        let mut candidate = string.from(prefix)
+        string.push_u64(mut candidate, highest + attempt)
+        string.push(mut candidate, tail)
+        if !ob_path_taken(tx, t, branch, candidate)? {
+            return Ok(take candidate)
+        }
+    }
+    let mut taken = string.from("An entry already exists at ")
+    string.push(mut taken, path)
+    refuse(Conflict(take taken))
 }
 
 fn ob_author(a: Checked) -> iface.Author {
