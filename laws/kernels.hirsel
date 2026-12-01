@@ -6,11 +6,13 @@
 // `kernel/directory` serves `Hook`, `Tick`, the re-arm of `Start` and the answers under its own
 // tickets (K2: `repos.hirsel`); sign-in, sessions, `admin.revoke_user` and the start settings
 // are K1's, and `Open` and `Token` wait on its sessions to name the Caller. `kernel/repo` maps
-// the mirror entries (`Ingest`, `MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4);
-// its access half (`admit`, `revoke`, `caller`: K3) is not mapped yet, and it lacks genesis, the
-// queue's `claim`, `complete` and `release` and the browser calls (K5). A lane that lands an
-// entry replaces the matching arm here, adds its tables to `DirTables` or `RepoTables`, and
-// declares them in `dir_declare` or `repo_declare`.
+// the access entries (`Admit`, `Revoke`, `CollabPut`, `CollabRemove`: K3), the mirror entries
+// (`MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4) and the drafts, outbox and
+// queue half (`Ingest` with its workflow runs, `Forget`, `Claim`, `Complete`, `Release`, the
+// outbox reads, `Purge`, the two browser calls and `Tick`: K5). It lacks genesis (`Start`),
+// `Identify`, `AuthorizeMedia`, `CacheReset` and `Keys`. A lane that lands an entry replaces
+// the matching arm here, adds its tables to `DirTables` or `RepoTables`, and declares them in
+// `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
     repos: directory_kernel.RepoTables
 }
@@ -79,45 +81,156 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
 }
 
 pub type RepoTables: shareable + send {
-    access: repo_kernel.AccessTables,
-    mirror: repo_kernel.MirrorTables
+    k: repo_kernel.DraftTables
 }
 
 pub fn repo_declare(mut d: store.Declare) -> Result[RepoTables, store.Error] {
-    let access = repo_kernel.declare_access(mut d)?
-    let mirror = repo_kernel.declare_mirror(mut d)?
-    Ok(RepoTables(access: access, mirror: mirror))
+    let k = repo_kernel.declare_repo(mut d)?
+    Ok(RepoTables(k: take k))
 }
 
-fn rm_port(take r: Result[repo_kernel.Out[iface.RepoReply], repo_kernel.Fault]) -> Result[RepoOut,
-    PortError] {
+fn rk[T](take r: Result[T, repo_kernel.Fault]) -> Result[T, PortError] {
     match take r {
-        Ok(out) => Ok(RepoOut(reply: Some(clone(out.reply)), effects: clone(out.effects))),
+        Ok(take v) => Ok(take v),
         Error(Refused(take why)) => Error(Refused(take why)),
         Error(Store(take e)) => Error(Store(take e)),
     }
 }
 
-/// The mirror half of the Directory-only entries (K4). `Ingest` hands a workflow run to the
-/// actions half, which has not landed: the sim drops it.
-fn rm_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) -> Result[RepoOut,
+fn rk_sto[T](take r: Result[T, store.Error]) -> Result[T, PortError] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+/// The reply of an access or mirror entry, with the queue row behind each `Queue` effect it
+/// returned, so `claim` hands the item out.
+fn rk_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, take reply: iface.RepoReply,
+    take effects: List[iface.RepoEffect]) -> Result[RepoOut, PortError] {
+    rk(repo_kernel.queued(mut tx, t.k, now_ms, effects))?
+    Ok(RepoOut(reply: Some(take reply), effects: take effects))
+}
+
+fn rk_pair(mut tx: store.Tx, t: RepoTables, now_ms: u64, take r: Result[(iface.RepoReply, List[
+    iface.RepoEffect]), store.Error]) -> Result[RepoOut, PortError] {
+    match take r {
+        Ok((take reply, take effects)) => rk_out(mut tx, t, now_ms, take reply, take effects),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+fn rk_mirror(mut tx: store.Tx, t: RepoTables, now_ms: u64, take r: Result[repo_kernel.Out[
+    iface.RepoReply], repo_kernel.Fault]) -> Result[RepoOut, PortError] {
+    let repo_kernel.Out(reply: take reply, effects: take effects) = rk(take r)?
+    rk_out(mut tx, t, now_ms, take reply, take effects)
+}
+
+fn rk_done(take effects: List[iface.RepoEffect]) -> RepoOut {
+    let reply: iface.RepoReply = Done
+    RepoOut(reply: Some(take reply), effects: take effects)
+}
+
+/// The Directory-only entries of a Repo (§2.5).
+fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) -> Result[RepoOut,
     PortError] {
     match call {
-        Ingest(delivery, event) => match repo_kernel.ingest(mut tx, t.mirror, t.access, delivery,
-            clone(event)) {
-            Ok(done) => Ok(RepoOut(reply: Some(clone(done.reply)), effects: clone(done.effects))),
-            Error(Refused(take why)) => Error(Refused(take why)),
-            Error(Store(take e)) => Error(Store(take e)),
+        Admit(a) => {
+            let got = repo_kernel.admit(mut tx, t.k.deps.access, a)
+            rk_pair(mut tx, t, now_ms, take got)
         },
-        MirrorApply(batch) => rm_port(repo_kernel.mirror_apply(mut tx, t.mirror, clone(batch),
-            repo_kernel.json_fields)),
-        MirrorSeal(branch, target) => rm_port(repo_kernel.mirror_seal(mut tx, t.mirror, now_ms,
-            branch, clone(target), repo_kernel.json_fields)),
-        BranchesPut(heads, version) => rm_port(repo_kernel.branches_put(mut tx, t.mirror, clone(
-            heads), version)),
-        ConfigPut(put) => rm_port(repo_kernel.config_put(mut tx, t.mirror, now_ms, clone(put),
-            repo_kernel.json_fields)),
-        _ => Error(Unlanded("kernel/repo has no entry for this Directory call")),
+        Revoke(uid, version) => {
+            let reply = rk_sto(repo_kernel.revoke(mut tx, t.k.deps.access, uid, version))?
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
+        CollabPut(op, items) => {
+            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, op, items, now_ms)
+            rk_pair(mut tx, t, now_ms, take got)
+        },
+        CollabRemove(op, email) => {
+            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, op, email, now_ms)
+            rk_pair(mut tx, t, now_ms, take got)
+        },
+        Forget(uid, email) => {
+            let (take reply, take effects) = rk(repo_kernel.forget_user(mut tx, t.k, uid, email))?
+            Ok(RepoOut(reply: Some(take reply), effects: take effects))
+        },
+        Ingest(delivery, event) => {
+            let repo_kernel.Out(reply: take reply, effects: take effects) = rk(
+                repo_kernel.ingest_event(mut tx, t.k, now_ms, delivery, event))?
+            Ok(RepoOut(reply: Some(take reply), effects: take effects))
+        },
+        MirrorApply(batch) => {
+            let got = repo_kernel.mirror_apply(mut tx, t.k.deps.mirror, clone(batch),
+                repo_kernel.json_fields)
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
+        MirrorSeal(branch, target) => {
+            let got = repo_kernel.mirror_seal(mut tx, t.k.deps.mirror, now_ms, branch, clone(
+                target), repo_kernel.json_fields)
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
+        BranchesPut(heads, version) => {
+            let got = repo_kernel.branches_put(mut tx, t.k.deps.mirror, clone(heads), version)
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
+        ConfigPut(put) => {
+            let got = repo_kernel.config_put(mut tx, t.k.deps.mirror, now_ms, clone(put),
+                repo_kernel.json_fields)
+            rk_mirror(mut tx, t, now_ms, take got)
+        },
+        Claim(within_ms) => {
+            let repo_kernel.Out(reply: take got, effects: take effects) = rk(repo_kernel.claim(
+                mut tx, t.k, now_ms, within_ms))?
+            let reply: iface.RepoReply = Claimed(take got)
+            Ok(RepoOut(reply: Some(take reply), effects: take effects))
+        },
+        Complete(lease, result) => {
+            rk(repo_kernel.complete(mut tx, t.k, now_ms, lease, result, repo_kernel.json_fields))?
+            Ok(rk_done(list.new()))
+        },
+        Release(lease, not_before_ms) => Ok(rk_done(rk(repo_kernel.release(mut tx, t.k, now_ms,
+            lease, not_before_ms))?)),
+        OutboxOp(op) => {
+            let reply: iface.RepoReply = Op(rk(repo_kernel.outbox_op(tx, t.k, op))?)
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
+        OutboxFiles(op, from) => {
+            let reply: iface.RepoReply = Files(rk(repo_kernel.outbox_files(tx, t.k, op, from))?)
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
+        OutboxPart(op, file_no, n) => {
+            let reply: iface.RepoReply = Part(rk(repo_kernel.outbox_part(tx, t.k, op, file_no, n))?)
+            Ok(RepoOut(reply: Some(take reply), effects: list.new()))
+        },
+        Purge(_) => Ok(rk_done(rk(repo_kernel.purge(mut tx, t.k, now_ms, repo_kernel.PURGE_ROWS))?)),
+        Identify(_) => Error(Unlanded("kernel/repo has no identify entry")),
+        AuthorizeMedia(_) => Error(Unlanded("kernel/repo has no authorize_media entry")),
+        CacheReset(_) => Error(Unlanded("kernel/repo has no cache_reset entry")),
+        Keys(_, _) => Error(Unlanded("kernel/repo has no keys entry")),
+    }
+}
+
+/// The two browser calls the sim makes: a visit, and a folder as one commit of its `.gitkeep`.
+fn rk_browser(mut tx: store.Tx, t: RepoTables, now_ms: u64, uid: iface.Uid, call: BrowserCall) ->
+    Result[RepoOut, PortError] {
+    match call {
+        Visit(branch, entry, title) => {
+            rk(repo_kernel.visit_put(mut tx, t.k, now_ms, uid, branch, entry, title))?
+            Ok(RepoOut(reply: None, effects: list.new()))
+        },
+        FolderCreate(branch, path) => {
+            let mut keep = string.from(path)
+            string.push(mut keep, "/.gitkeep")
+            let mut files: List[repo_kernel.NewFile] = list.new()
+            list.push(mut files, repo_kernel.NewFile(path: take keep, base: None, change: Write(
+                list.new())))
+            let repo_kernel.Out(effects: take effects, ..) = rk(repo_kernel.submit(mut tx, t.k,
+                now_ms, repo_kernel.NewOp(uid: clone(uid), kind: FolderCreate,
+                branch: string.from(branch), message: string.from("Create folder"),
+                files: take files)))?
+            Ok(RepoOut(reply: None, effects: take effects))
+        },
     }
 }
 
@@ -125,8 +238,9 @@ pub fn repo_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: RepoIn) ->
     PortError] {
     match input {
         Start(_) => Error(Unlanded("kernel/repo has no start entry")),
-        Entry(call) => rm_entry(mut tx, t, now_ms, call),
-        Browser(_, _) => Error(Unlanded("kernel/repo has no browser-call entry")),
-        Tick => Error(Unlanded("kernel/repo has no wake entry")),
+        Entry(call) => rk_entry(mut tx, t, now_ms, call),
+        Browser(uid, call) => rk_browser(mut tx, t, now_ms, uid, call),
+        Tick => Ok(RepoOut(reply: None, effects: rk(repo_kernel.wake(mut tx, t.k, now_ms,
+            repo_kernel.PURGE_ROWS))?)),
     }
 }

@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("mirror.hirsel", "repo_kernel"),
         ("mirror_views.hirsel", "repo_kernel"),
         ("extract_json.hirsel", "repo_kernel"),
+        ("drafts.hirsel", "repo_kernel"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

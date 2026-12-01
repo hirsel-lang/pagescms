@@ -1,0 +1,1651 @@
+// The laws of drafts and the outbox (docs/DESIGN.md §5.5, §6.4 K5), as cases of one seeded
+// simulation over a `memory@1` store.
+//
+// The oracle is a model written from §5.5: what each draft holds after `draft.put`, `entry.save`,
+// `entry.resolve`, `draft.discard` and each completion, which op `claim` hands out, and a model
+// GitHub that commits a file only when the blob the author saw is still the current one. The
+// kernel is never asked what it should have done: after every call its rows are compared with
+// the model's.
+//
+// The Directory executor is modelled as jobs that each hold a lease and advance one step per
+// turn (read the op, send the PUT, complete), so puts, saves, lease expiry and a second executor
+// interleave with them. A crash drops a job at any step, among them after the PUT and before
+// `complete`. A completion is sent again at any later time.
+//
+// A case owns a seed range and requires that its own law's situation arose in it, so a law
+// cannot pass on schedules that never reach it.
+
+const RD_SEEDS: u64 = 10
+const RD_TURNS: u64 = 500
+const RD_LEASE_MS: u64 = 1000
+const RD_PURGE_BUDGET: u64 = 7
+
+type RdSimTables: shareable + send {
+    k: repo_kernel.DraftTables
+}
+
+fn rd_schema(mut d: store.Declare) -> Result[RdSimTables, store.Error] {
+    let k = repo_kernel.declare_repo(mut d)?
+    Ok(RdSimTables(k: take k))
+}
+
+// ---- The two users, the two files --------------------------------------------------------------
+
+fn rd_branch() -> String {
+    string.from("main")
+}
+
+fn rd_path_of(p: u64) -> String {
+    if p == 0 {
+        return string.from("posts/a.md")
+    }
+    string.from("posts/b.md")
+}
+
+fn rd_uid_of(u: u64) -> iface.Uid {
+    if u == 0 {
+        return iface.Uid(ulid: string.from("01HZZZZZZZZZZZZZZZZZZZZZZA"))
+    }
+    iface.Uid(ulid: string.from("01HZZZZZZZZZZZZZZZZZZZZZZB"))
+}
+
+fn rd_email_of(u: u64) -> iface.Email {
+    if u == 0 {
+        return iface.Email(lower: string.from("a@example.com"))
+    }
+    iface.Email(lower: string.from("b@example.com"))
+}
+
+fn rd_dref(u: u64, p: u64) -> repo_kernel.DraftRef {
+    repo_kernel.DraftRef(uid: rd_uid_of(u), branch: rd_branch(), entry: Entry(string.from("posts"),
+        rd_path_of(p)), path: None)
+}
+
+/// User 0 holds a GitHub token of their own; user 1 is a collaborator by membership.
+fn rd_admission(u: u64) -> iface.Admission {
+    let source: iface.Source = if u == 0 {
+        User
+    } else {
+        Installation
+    }
+    iface.Admission(uid: rd_uid_of(u), name: string.from("Person"), image: string.new(),
+        email: rd_email_of(u), email_verified: true, github_login: None, source: take source,
+        version: 1, good_until_ms: 4611686018427387904)
+}
+
+// ---- One call, one commit ----------------------------------------------------------------------
+
+type RdCall: send = Setup | Put(u64, u64, u64, Bytes) | PutPart(u64, u64, u64, u32, u32, Bytes) |
+    Save(u64, u64, u64) | Resolve(u64, u64, u64, Option[Bytes]) | Discard(u64, u64) | Claim(u64) |
+    Read(u64) | Mirror(u64, iface.Sha, Bytes) | Complete(iface.Lease, iface.OpResult) | Release(
+    iface.Lease, u64) | Access(u64, bool) | Visit(u64, u64) | Forget(u64) | Move(u64, u64, u64) |
+    Delete(u64, u64, Option[iface.Sha]) | Purge | PurgeStep | Look
+
+type RdSeen: send {
+    row: iface.DraftRow,
+    local: Bytes,
+    base: Bytes,
+    latest: Bytes
+}
+
+type RdOpSeen: send {
+    path: String,
+    base: Option[iface.Sha],
+    text: Bytes
+}
+
+type RdReply: send {
+    rev: u64,
+    op: u64,
+    claimed: Option[iface.Work],
+    read: Option[RdOpSeen],
+    more: bool,
+    drafts: List[Option[RdSeen]],
+    ops: List[(u64, iface.OutboxRow)],
+    mirror: List[Option[(iface.Sha, Bytes)]],
+    rows: u64,
+    named: List[u64],
+    purged: bool
+}
+
+type RdEnv: send {
+    t: RdSimTables,
+    now: u64,
+    call: RdCall
+}
+
+fn rd_empty_reply() -> RdReply {
+    RdReply(rev: 0, op: 0, claimed: None, read: None, more: false, drafts: list.new(),
+        ops: list.new(), mirror: list.new(), rows: 0, named: list.new(), purged: false)
+}
+
+fn rd_sto[T](take r: Result[T, store.Error]) -> Result[T, repo_kernel.Fault] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(Store(take e)),
+    }
+}
+
+fn rd_joined(parts: List[Bytes]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for p in parts {
+        list.append(mut out, p)
+    }
+    take out
+}
+
+/// What the executor's `mirror_apply` and a `Committed` completion leave: the file's text.
+fn rd_mirror_write(mut tx: store.Tx, t: RdSimTables, p: u64, sha: iface.Sha, text: Bytes) -> Result[(),
+    repo_kernel.Fault] {
+    let old: u32 = match rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), rd_path_of(p))))? {
+        Some(row) => row.parts,
+        None => 0,
+    }
+    let parts = repo_kernel.text_parts(text)
+    let mut n: u32 = 0
+    for part in parts {
+        let piece: Bytes = clone(part)
+        rd_sto(store.put(mut tx, t.k.deps.mirror.file_parts, (rd_branch(), rd_path_of(p), n), take piece))?
+        n += 1
+    }
+    let mut gone = n
+    while gone < old {
+        let _ = rd_sto(store.delete(mut tx, t.k.deps.mirror.file_parts, (rd_branch(), rd_path_of(p), gone)))?
+        gone += 1
+    }
+    rd_sto(store.put(mut tx, t.k.deps.mirror.tree, (rd_branch(), rd_path_of(p)), iface.TreeRow(sha: clone(sha),
+        size: list.len(text), kind: File, area: Content(string.from("posts")), parts: n)))
+}
+
+fn rd_mirror_read(tx: store.Tx, t: RdSimTables, p: u64) -> Result[Option[(iface.Sha, Bytes)],
+    repo_kernel.Fault] {
+    let Some(row) = rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), rd_path_of(p))))? else {
+        return Ok(None)
+    }
+    let mut text: Bytes = list.new()
+    let mut n: u32 = 0
+    while n < row.parts {
+        if let Some(part) = rd_sto(store.fetch(tx, t.k.deps.mirror.file_parts, (rd_branch(), rd_path_of(p), n)))? {
+            list.append(mut text, part)
+        }
+        n += 1
+    }
+    let sha: iface.Sha = clone(row.sha)
+    Ok(Some((take sha, take text)))
+}
+
+fn rd_access_write(mut tx: store.Tx, t: RdSimTables, u: u64, on: bool) -> Result[(),
+    repo_kernel.Fault] {
+    if u == 0 {
+        if on {
+            return rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(u), rd_admission(u)))
+        }
+        let _ = rd_sto(store.delete(mut tx, t.k.deps.access.admissions, rd_uid_of(u)))?
+        return Ok(())
+    }
+    if on {
+        return rd_sto(store.put(mut tx, t.k.deps.access.collaborators, rd_email_of(u), iface.CollaboratorRow(
+            uid: Some(rd_uid_of(u)), name: None, invited_by: None, created_ms: 0, installation_id: 7,
+            owner_id: 9)))
+    }
+    let _ = rd_sto(store.delete(mut tx, t.k.deps.access.collaborators, rd_email_of(u)))?
+    Ok(())
+}
+
+fn rd_setup(mut tx: store.Tx, t: RdSimTables) -> Result[(), repo_kernel.Fault] {
+    rd_sto(store.cell_set(mut tx, t.k.deps.identity, iface.RepoIdentity(repo_id: iface.RepoId(id: 42),
+        facts: None, state: Live)))?
+    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(0), rd_admission(0)))?
+    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(1), rd_admission(1)))?
+    rd_access_write(mut tx, t, 1, true)?
+    rd_mirror_write(mut tx, t, 0, rd_sha_n(0), rd_first_text())
+}
+
+fn rd_read_op(tx: store.Tx, t: RdSimTables, op: u64) -> Result[RdOpSeen, repo_kernel.Fault] {
+    let id = iface.OpId(n: op)
+    let _ = repo_kernel.outbox_op(tx, t.k, id)?
+    let files = repo_kernel.outbox_files(tx, t.k, id, 0)?
+    let mut seen = RdOpSeen(path: string.new(), base: None, text: list.new())
+    for f in files {
+        seen.path = string.from(f.path)
+        seen.base = clone(f.base)
+        if let Put(count, _) = f.change {
+            let mut n: u32 = 0
+            while n < count {
+                let part = repo_kernel.outbox_part(tx, t.k, id, 0, n)?
+                list.append(mut seen.text, part)
+                n += 1
+            }
+        }
+    }
+    Ok(take seen)
+}
+
+fn rd_rows_of[K, V](tx: store.Tx, table: store.Table[K, V]) -> Result[u64,
+    repo_kernel.Fault] {
+    rd_sto(store.count(tx, table, Unbounded, Unbounded))
+}
+
+fn rd_prefix_rows[K, V](tx: store.Tx, table: store.Table[K, V], u: u64) -> Result[u64,
+    repo_kernel.Fault] {
+    let mut n: u64 = 0
+    let mut rows = store.range_prefix(tx, table, rd_uid_of(u), (std.codec.key_of() : std.codec.Key[
+        iface.Uid])) ?=> |e| Store(take e)
+    while let Some(_) = rd_sto(store.next_in(tx, mut rows))? {
+        n += 1
+    }
+    Ok(n)
+}
+
+fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_kernel.Fault] {
+    if let Some(id) = rd_sto(store.cell_fetch(tx, t.k.deps.identity))? {
+        out.purged = match id.state {
+            Purged => true,
+            Live => false,
+        }
+    }
+    for i in 0u64 .. 4 {
+        let r = rd_dref(i / 2, i % 2)
+        let k: (iface.Uid, String, repo_kernel.EntryKey) = (clone(r.uid), string.from(r.branch),
+            repo_kernel.entry_key(r.entry))
+        let held: Option[iface.DraftRow] = if out.purged {
+            None
+        } else {
+            rd_sto(store.fetch(tx, t.k.drafts, clone(k)))?
+        }
+        match take held {
+            Some(take row) => {
+                let local = rd_joined(repo_kernel.draft_text(tx, t.k, k, Local, row.local_parts)?)
+                let base = rd_joined(repo_kernel.draft_text(tx, t.k, k, Base, row.base_parts)?)
+                let latest = rd_joined(repo_kernel.draft_text(tx, t.k, k, Latest, row.latest_parts)?)
+                list.push(mut out.drafts, Some(RdSeen(row: take row, local: take local,
+                    base: take base, latest: take latest)))
+            },
+            None => list.push(mut out.drafts, None),
+        }
+    }
+    {
+        let mut rows = store.range(tx, t.k.outbox, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((id, take row)) = rd_sto(store.next_in(tx, mut rows))? {
+            list.push(mut out.ops, (id, take row))
+        }
+    }
+    list.push(mut out.mirror, rd_mirror_read(tx, t, 0)?)
+    list.push(mut out.mirror, rd_mirror_read(tx, t, 1)?)
+    let mut n = rd_rows_of(tx, t.k.drafts)? + rd_rows_of(tx, t.k.draft_parts)? + rd_rows_of(tx,
+        t.k.outbox)? + rd_rows_of(tx, t.k.outbox_files)? + rd_rows_of(tx, t.k.outbox_parts)?
+    n += rd_rows_of(tx, t.k.queue)? + rd_rows_of(tx, t.k.action_runs)? + rd_rows_of(tx, t.k.visits)?
+    n += rd_rows_of(tx, t.k.deps.mirror.tree)? + rd_rows_of(tx, t.k.deps.mirror.file_parts)?
+    n += rd_rows_of(tx, t.k.deps.access.admissions)? + rd_rows_of(tx, t.k.deps.access.collaborators)?
+    n += rd_rows_of(tx, t.k.deps.access.admission_floor)? + rd_rows_of(tx, t.k.deps.access.activity)?
+    n += rd_rows_of(tx, t.k.deps.access.seen)?
+    n += rd_rows_of(tx, t.k.deps.mirror.branches)? + rd_rows_of(tx, t.k.deps.mirror.configs)?
+    n += rd_rows_of(tx, t.k.deps.mirror.entries)? + rd_rows_of(tx, t.k.deps.mirror.entry_order)?
+    n += rd_rows_of(tx, t.k.deps.mirror.dir_meta)? + rd_rows_of(tx, t.k.deps.mirror.stage)?
+    n += rd_rows_of(tx, t.k.deps.mirror.stage_tree)? + rd_rows_of(tx, t.k.deps.mirror.stage_parts)?
+    if let Some(_) = rd_sto(store.cell_fetch(tx, t.k.deps.mirror.branches_version))? {
+        n += 1
+    }
+    if let Some(_) = rd_sto(store.cell_fetch(tx, t.k.counters))? {
+        n += 1
+    }
+    if let Some(_) = rd_sto(store.cell_fetch(tx, t.k.deps.access.access_seq))? {
+        n += 1
+    }
+    out.rows = n
+    // Every row that names a user: by key, by the op's author, and the two access rows.
+    for u in 0u64 .. 2 {
+        let mut named = rd_prefix_rows(tx, t.k.drafts, u)? + rd_prefix_rows(tx, t.k.draft_parts, u)?
+            + rd_prefix_rows(tx, t.k.visits, u)?
+        let me = rd_uid_of(u)
+        for op in out.ops {
+            if op.1.uid.ulid == me.ulid {
+                named += 1
+            }
+        }
+        if let Some(_) = rd_sto(store.fetch(tx, t.k.deps.access.admissions, rd_uid_of(u)))? {
+            named += 1
+        }
+        if let Some(_) = rd_sto(store.fetch(tx, t.k.deps.access.collaborators, rd_email_of(u)))? {
+            named += 1
+        }
+        list.push(mut out.named, named)
+    }
+    Ok(())
+}
+
+fn rd_transact(mut tx: store.Tx, e: RdEnv) -> Result[RdReply, repo_kernel.Fault] {
+    let mut out = rd_empty_reply()
+    match e.call {
+        Setup => rd_setup(mut tx, e.t)?,
+        Put(u, p, expected, text) => {
+            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, rd_dref(u, p), expected, Whole(clone(
+                text)))?
+        },
+        PutPart(u, p, expected, n, of, data) => {
+            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, rd_dref(u, p), expected, Part(n, of,
+                clone(data)))?
+        },
+        Save(u, p, rev) => {
+            let done = repo_kernel.entry_save(mut tx, e.t.k, e.now, rd_dref(u, p), rev, "Update")?
+            out.op = done.reply.n
+        },
+        Resolve(u, p, rev, merged) => {
+            let done = repo_kernel.entry_resolve(mut tx, e.t.k, e.now, rd_dref(u, p), rev, clone(
+                merged), "Merge")?
+            out.op = done.reply.n
+        },
+        Discard(u, p) => repo_kernel.draft_discard(mut tx, e.t.k, e.now, rd_dref(u, p))?,
+        Claim(within) => {
+            let got = repo_kernel.claim(mut tx, e.t.k, e.now, within)?
+            match got.reply {
+                Idle => {},
+                Work(work) => {
+                    let held: iface.Work = clone(work)
+                    out.claimed = Some(take held)
+                },
+            }
+        },
+        Read(op) => {
+            out.read = Some(rd_read_op(tx, e.t, op)?)
+        },
+        Mirror(p, sha, text) => rd_mirror_write(mut tx, e.t, p, sha, text)?,
+        Complete(lease, result) => repo_kernel.complete(mut tx, e.t.k, e.now, lease, Op(clone(
+            result)), repo_kernel.json_fields)?,
+        Release(lease, not_before) => {
+            let _ = repo_kernel.release(mut tx, e.t.k, e.now, lease, not_before)?
+        },
+        Access(u, on) => rd_access_write(mut tx, e.t, u, on)?,
+        Visit(u, p) => repo_kernel.visit_put(mut tx, e.t.k, e.now, rd_uid_of(u), rd_branch(), Entry(
+            string.from("posts"), rd_path_of(p)), "A post")?,
+        Forget(u) => {
+            let _ = repo_kernel.forget_user(mut tx, e.t.k, rd_uid_of(u), rd_email_of(u))?
+        },
+        Move(u, from, to) => {
+            let mut files: List[repo_kernel.NewFile] = list.new()
+            list.push(mut files, repo_kernel.NewFile(path: rd_path_of(to), base: None,
+                change: MoveFrom(rd_path_of(from))))
+            let done = repo_kernel.submit(mut tx, e.t.k, e.now, repo_kernel.NewOp(uid: rd_uid_of(u),
+                kind: EntryRename, branch: rd_branch(), message: string.from("Rename"),
+                files: take files))?
+            out.op = done.reply.n
+        },
+        Delete(u, p, base) => {
+            let mut files: List[repo_kernel.NewFile] = list.new()
+            list.push(mut files, repo_kernel.NewFile(path: rd_path_of(p), base: clone(base),
+                change: Remove))
+            let done = repo_kernel.submit(mut tx, e.t.k, e.now, repo_kernel.NewOp(uid: rd_uid_of(u),
+                kind: EntryDelete, branch: rd_branch(), message: string.from("Delete"),
+                files: take files))?
+            out.op = done.reply.n
+        },
+        Purge => {
+            let fx = repo_kernel.purge(mut tx, e.t.k, e.now, RD_PURGE_BUDGET)?
+            out.more = list.len(fx) > 0
+        },
+        PurgeStep => {
+            out.more = repo_kernel.purge_step(mut tx, e.t.k, e.now, RD_PURGE_BUDGET)?
+        },
+        Look => {},
+    }
+    rd_look(tx, e.t, mut out)?
+    Ok(take out)
+}
+
+// ---- The model ---------------------------------------------------------------------------------
+
+/// A draft per §5.5. `state`: 0 `Editing`, 1 `Saving(op, saved_rev)`, 2 `Conflict(latest_sha)`.
+type RdMDraft: send {
+    live: bool,
+    rev: u64,
+    local: Bytes,
+    base: Bytes,
+    base_sha: Option[iface.Sha],
+    state: u8,
+    op: u64,
+    saved_rev: u64,
+    latest: Bytes,
+    latest_sha: Option[iface.Sha]
+}
+
+/// An accepted save. `fate`: 0 live, 1 committed, 2 conflict, 3 denied.
+type RdMOp: send {
+    id: u64,
+    u: u64,
+    p: u64,
+    text: Bytes,
+    base: Option[iface.Sha],
+    fate: u8,
+    held: bool,
+    grant: u64,
+    until: u64,
+    not_before: u64
+}
+
+/// An executor holding a lease: it has read the op and, once `result` is set, has the answer of
+/// GitHub in hand.
+type RdJob: send {
+    lease: iface.Lease,
+    op: u64,
+    p: u64,
+    base: Option[iface.Sha],
+    text: Bytes,
+    result: Option[iface.OpResult]
+}
+
+type RdSent: send {
+    lease: iface.Lease,
+    result: iface.OpResult
+}
+
+/// How often each law's situation arose.
+type RdTally {
+    commits: u64,
+    relanded: u64,
+    reclaimed: u64,
+    dups: u64,
+    survived: u64,
+    conflicts: u64,
+    resolved: u64,
+    denied_claim: u64,
+    denied_done: u64,
+    purge_steps: u64,
+    purged_live: u64,
+    forgot_rows: u64,
+    forgot_live: u64
+}
+
+type RdWorld {
+    t: RdSimTables,
+    rng: std.rand.Pcg,
+    now: u64,
+    last: RdReply,
+    code: u8,
+    stale_at: u64,
+    drafts: List[RdMDraft],
+    ops: List[RdMOp],
+    mirror_text: List[Bytes],
+    mirror_sha: List[Option[iface.Sha]],
+    access: List[bool],
+    forgotten: List[bool],
+    hub_text: List[Bytes],
+    hub_sha: List[Option[iface.Sha]],
+    log: List[(u64, u64)],
+    next_n: u64,
+    max_op: u64,
+    jobs: List[RdJob],
+    sent: List[RdSent],
+    tally: RdTally
+}
+
+fn rd_empty_tally() -> RdTally {
+    RdTally(commits: 0, relanded: 0, reclaimed: 0, dups: 0, survived: 0, conflicts: 0, resolved: 0,
+        denied_claim: 0, denied_done: 0, purge_steps: 0, purged_live: 0, forgot_rows: 0,
+        forgot_live: 0)
+}
+
+fn rd_add(mut total: RdTally, t: RdTally) {
+    total.commits += t.commits
+    total.relanded += t.relanded
+    total.reclaimed += t.reclaimed
+    total.dups += t.dups
+    total.survived += t.survived
+    total.conflicts += t.conflicts
+    total.resolved += t.resolved
+    total.denied_claim += t.denied_claim
+    total.denied_done += t.denied_done
+    total.purge_steps += t.purge_steps
+    total.purged_live += t.purged_live
+    total.forgot_rows += t.forgot_rows
+    total.forgot_live += t.forgot_live
+}
+
+fn rd_sha_n(n: u64) -> iface.Sha {
+    let mut hex = string.from("c")
+    string.push_u64(mut hex, n)
+    iface.Sha(hex: take hex)
+}
+
+fn rd_first_text() -> Bytes {
+    string.into_bytes(string.from("the first text of a.md"))
+}
+
+fn rd_no_draft() -> RdMDraft {
+    RdMDraft(live: false, rev: 0, local: list.new(), base: list.new(), base_sha: None, state: 0,
+        op: 0, saved_rev: 0, latest: list.new(), latest_sha: None)
+}
+
+fn rd_same_sha(a: Option[iface.Sha], b: Option[iface.Sha]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x.hex == y.hex,
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+fn rd_fault(law: String, what: String, n: u64) -> String {
+    let mut m = string.from(law)
+    string.push(mut m, ": ")
+    string.push(mut m, what)
+    string.push(mut m, " (")
+    string.push_u64(mut m, n)
+    string.push(mut m, ")")
+    take m
+}
+
+/// 1 denied, 2 stale, 3 busy, 4 not found, 5 conflict or invalid, 6 purged.
+fn rd_code_of(r: iface.Refusal) -> u8 {
+    match r {
+        Unauthenticated => 1,
+        PermissionDenied(_) => 1,
+        Stale(_) => 2,
+        Busy(_) => 3,
+        NotFound(_) => 4,
+        Conflict(_) => 5,
+        Invalid(_) => 5,
+        Purged => 6,
+        _ => 9,
+    }
+}
+
+/// Runs one call as one commit. A refusal aborts the commit and leaves `w.last` as it was,
+/// which is what the Store then holds.
+fn rd_act(mut db: store.Db, mut w: RdWorld, take call: RdCall) -> Result[(), String] waits {
+    let env = RdEnv(t: store.copy_env(w.t), now: w.now, call: take call)
+    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[RdReply,
+        repo_kernel.Fault] {
+        rd_transact(mut tx, e)
+    }) ?=> |_| string.from("harness: store.run failed")
+    match take outcome {
+        Committed(take done) => {
+            let mut d = take done
+            w.last = replace(mut d.value, rd_empty_reply())
+            w.code = 0
+            Ok(())
+        },
+        Aborted(take undone) => match undone.value {
+            Refused(r) => {
+                w.code = rd_code_of(r)
+                w.stale_at = match r {
+                    Stale(at) => at,
+                    _ => 0,
+                }
+                Ok(())
+            },
+            Store(_) => Error(string.from("harness: a Store error aborted the commit")),
+        },
+        _ => Error(string.from("harness: the store refused a commit")),
+    }
+}
+
+fn rd_expect(w: RdWorld, want: u8, law: String, what: String) -> Result[(), String] {
+    if w.code != want {
+        let mut m = string.from(what)
+        string.push(mut m, ": the model answers ")
+        string.push_u64(mut m, int.widen(want))
+        string.push(mut m, ", the kernel")
+        return Error(rd_fault(law, m, int.widen(w.code)))
+    }
+    Ok(())
+}
+
+fn rd_state_tag(s: iface.DraftState) -> u8 {
+    match s {
+        Editing => 0,
+        Saving(_, _) => 1,
+        Conflict(_) => 2,
+    }
+}
+
+/// Every draft, op and mirrored file the kernel holds is the model's.
+fn rd_check(w: RdWorld, law: String) -> Result[(), String] {
+    for i in 0u64 .. 4 {
+        let m = w.drafts[i]
+        match w.last.drafts[i] {
+            None => {
+                if m.live {
+                    return Error(rd_fault(law, "a draft the model keeps is gone", i))
+                }
+            },
+            Some(k) => {
+                if !m.live {
+                    return Error(rd_fault(law, "a draft the model deleted is there", i))
+                }
+                if k.row.rev != m.rev {
+                    return Error(rd_fault(law, "the draft's rev differs", i))
+                }
+                if k.local != m.local {
+                    return Error(rd_fault(law, "Local is not the user's last text", i))
+                }
+                if k.base != m.base {
+                    return Error(rd_fault(law, "Base differs", i))
+                }
+                if !rd_same_sha(k.row.base_sha, m.base_sha) {
+                    return Error(rd_fault(law, "base_sha differs", i))
+                }
+                if k.latest != m.latest {
+                    return Error(rd_fault(law, "Latest differs", i))
+                }
+                if rd_state_tag(k.row.state) != m.state {
+                    return Error(rd_fault(law, "the draft's state differs", i))
+                }
+                match k.row.state {
+                    Saving(op, rev) => {
+                        if op.n != m.op || rev != m.saved_rev {
+                            return Error(rd_fault(law, "Saving names another op or rev", i))
+                        }
+                    },
+                    Conflict(sha) => {
+                        if !rd_same_sha(Some(clone(sha)), m.latest_sha) {
+                            return Error(rd_fault(law, "Conflict names another blob", i))
+                        }
+                    },
+                    Editing => {},
+                }
+                if k.row.size != list.len(m.local) {
+                    return Error(rd_fault(law, "size is not Local's", i))
+                }
+            },
+        }
+    }
+    if list.len(w.last.ops) != list.len(w.ops) {
+        return Error(rd_fault(law, "the outbox holds another number of ops", list.len(w.last.ops)))
+    }
+    for i in 0u64 .. list.len(w.ops) {
+        let m = w.ops[i]
+        let k = w.last.ops[i]
+        let tag = repo_kernel.op_state_tag(k.1.state)
+        if k.0 != m.id {
+            return Error(rd_fault(law, "an op id differs", m.id))
+        }
+        if (m.fate == 0) != (tag < 2) {
+            return Error(rd_fault(law, "an op is live on one side and ended on the other", m.id))
+        }
+        if m.fate == 0 && m.held != (tag == 1) {
+            return Error(rd_fault(law, "an op is leased on one side only", m.id))
+        }
+    }
+    for u in 0u64 .. 2 {
+        if w.forgotten[u] && w.last.named[u] != 0 {
+            return Error(rd_fault("purge_leaves_nothing", "rows name a forgotten user",
+                w.last.named[u]))
+        }
+    }
+    for p in 0u64 .. 2 {
+        match w.last.mirror[p] {
+            None => {
+                if let Some(_) = w.mirror_sha[p] {
+                    return Error(rd_fault(law, "a mirrored file is gone", p))
+                }
+            },
+            Some(k) => {
+                if !rd_same_sha(Some(clone(k.0)), w.mirror_sha[p]) || k.1 != w.mirror_text[p] {
+                    return Error(rd_fault(law, "the mirror is not the committed text", p))
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn rd_fresh(mut w: RdWorld, big: bool) -> Bytes {
+    w.next_n += 1
+    let mut text: Bytes = list.new()
+    if big {
+        list.fill(mut text, iface.PART_MAX + 17, 120u8)
+    }
+    let mut label = string.from("text ")
+    string.push_u64(mut label, w.next_n)
+    list.append(mut text, string.as_bytes(label))
+    take text
+}
+
+fn rd_path_busy(w: RdWorld, p: u64) -> bool {
+    for op in w.ops {
+        if op.fate == 0 && op.p == p {
+            return true
+        }
+    }
+    false
+}
+
+fn rd_set_draft(mut w: RdWorld, i: u64, take d: RdMDraft) {
+    let _ = list.set(mut w.drafts, i, take d)
+}
+
+fn rd_set_op(mut w: RdWorld, i: u64, take op: RdMOp) {
+    let _ = list.set(mut w.ops, i, take op)
+}
+
+fn rd_drop_job(mut w: RdWorld, j: u64) {
+    let last = list.len(w.jobs) - 1
+    list.swap(mut w.jobs, j, last)
+    let _ = list.pop(mut w.jobs)
+}
+
+// ---- A person's actions ------------------------------------------------------------------------
+
+fn rd_do_put(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool, big: bool) -> Result[(),
+    String] waits {
+    let i = u * 2 + p
+    let mut d: RdMDraft = clone(w.drafts[i])
+    let text = rd_fresh(mut w, big)
+    let behind = stale && d.live
+    let expected = if behind {
+        d.rev - 1
+    } else {
+        d.rev
+    }
+    let want: u8 = if !w.access[u] {
+        1
+    } else if behind {
+        2
+    } else {
+        0
+    }
+    let sent: Bytes = clone(text)
+    rd_act(mut db, mut w, Put(u, p, expected, take sent))?
+    rd_expect(w, want, "draft.put", "a put")?
+    if want == 2 && w.stale_at != d.rev {
+        return Error(rd_fault("draft.put", "Stale names another rev", w.stale_at))
+    }
+    if want == 0 {
+        if !d.live {
+            d = rd_no_draft()
+            d.live = true
+            d.base = clone(w.mirror_text[p])
+            d.base_sha = clone(w.mirror_sha[p])
+        }
+        d.local = take text
+        d.rev += 1
+        if w.last.rev != d.rev {
+            return Error(rd_fault("draft.put", "the reply is not the new rev", w.last.rev))
+        }
+        rd_set_draft(mut w, i, take d)
+    }
+    rd_check(w, "draft.put")
+}
+
+/// A text of two parts, sent as two calls: the rev moves at the last part only.
+fn rd_do_put_parts(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
+    let i = u * 2 + p
+    let mut d: RdMDraft = clone(w.drafts[i])
+    if !d.live || !w.access[u] {
+        return Ok(())
+    }
+    let text = rd_fresh(mut w, true)
+    let mut head: Bytes = list.new()
+    list.append(mut head, list.slice(text, 0, iface.PART_MAX))
+    let mut tail: Bytes = list.new()
+    list.append(mut tail, list.slice(text, iface.PART_MAX, list.len(text)))
+    rd_act(mut db, mut w, PutPart(u, p, d.rev, 0, 2, take head))?
+    rd_expect(w, 0, "draft.put", "the first part")?
+    if w.last.rev != d.rev {
+        return Error(rd_fault("draft.put", "a part upload under way moved the rev", w.last.rev))
+    }
+    rd_check(w, "draft.put")?
+    rd_act(mut db, mut w, PutPart(u, p, d.rev, 1, 2, take tail))?
+    rd_expect(w, 0, "draft.put", "the last part")?
+    d.local = take text
+    d.rev += 1
+    rd_set_draft(mut w, i, take d)
+    rd_check(w, "draft.put")
+}
+
+/// The model's `save`: the op carries `Local` and the blob the draft is based on.
+fn rd_saved(mut w: RdWorld, i: u64, take d: RdMDraft, law: String) -> Result[(), String] {
+    let id = w.last.op
+    if id <= w.max_op {
+        return Error(rd_fault(law, "an op id was used before", id))
+    }
+    w.max_op = id
+    let mut next = take d
+    list.push(mut w.ops, RdMOp(id: id, u: i / 2, p: i % 2, text: clone(next.local), base: clone(
+        next.base_sha), fate: 0, held: false, grant: 0, until: 0, not_before: w.now))
+    next.state = 1
+    next.op = id
+    next.saved_rev = next.rev
+    rd_set_draft(mut w, i, take next)
+    Ok(())
+}
+
+fn rd_do_save(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool) -> Result[(),
+    String] waits {
+    let i = u * 2 + p
+    let d: RdMDraft = clone(w.drafts[i])
+    let want: u8 = if !w.access[u] {
+        1
+    } else if !d.live {
+        4
+    } else if d.state == 1 {
+        3
+    } else if d.state == 2 {
+        5
+    } else if stale {
+        2
+    } else if rd_path_busy(w, p) {
+        3
+    } else {
+        0
+    }
+    let rev = if stale && d.rev > 0 {
+        d.rev - 1
+    } else if stale {
+        d.rev + 1
+    } else {
+        d.rev
+    }
+    rd_act(mut db, mut w, Save(u, p, rev))?
+    rd_expect(w, want, "one_commit_per_save", "a save")?
+    if want == 0 {
+        rd_saved(mut w, i, take d, "one_commit_per_save")?
+    }
+    rd_check(w, "one_commit_per_save")
+}
+
+fn rd_do_resolve(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, merge: bool) -> Result[(),
+    String] waits {
+    let i = u * 2 + p
+    let mut d: RdMDraft = clone(w.drafts[i])
+    let want: u8 = if !w.access[u] {
+        1
+    } else if !d.live {
+        4
+    } else if d.state != 2 {
+        5
+    } else if rd_path_busy(w, p) {
+        3
+    } else {
+        0
+    }
+    let merged: Option[Bytes] = if merge {
+        Some(rd_fresh(mut w, false))
+    } else {
+        None
+    }
+    let sent: Option[Bytes] = clone(merged)
+    rd_act(mut db, mut w, Resolve(u, p, d.rev, take sent))?
+    rd_expect(w, want, "conflict_keeps_local", "a resolve")?
+    if want == 0 {
+        if let Some(text) = merged {
+            d.local = clone(text)
+            d.rev += 1
+        }
+        d.base = replace(mut d.latest, list.new())
+        d.base_sha = replace(mut d.latest_sha, None)
+        rd_saved(mut w, i, take d, "conflict_keeps_local")?
+        w.tally.resolved += 1
+    }
+    rd_check(w, "conflict_keeps_local")
+}
+
+fn rd_do_discard(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
+    let i = u * 2 + p
+    let saving = w.drafts[i].live && w.drafts[i].state == 1
+    let want: u8 = if !w.access[u] {
+        1
+    } else if saving {
+        3
+    } else {
+        0
+    }
+    rd_act(mut db, mut w, Discard(u, p))?
+    rd_expect(w, want, "draft.discard", "a discard")?
+    if want == 0 {
+        rd_set_draft(mut w, i, rd_no_draft())
+    }
+    rd_check(w, "draft.discard")
+}
+
+fn rd_do_access(mut db: store.Db, mut w: RdWorld, u: u64, on: bool) -> Result[(), String] waits {
+    if w.forgotten[u] {
+        return Ok(())
+    }
+    rd_act(mut db, mut w, Access(u, on))?
+    rd_expect(w, 0, "harness", "an access change")?
+    let _ = list.set(mut w.access, u, on)
+    Ok(())
+}
+
+// ---- The executor and the model GitHub ---------------------------------------------------------
+
+/// `claim` per §2.5: the oldest op that is due. One whose author lost access ends
+/// `Dead(Denied)` and its draft is editable again; it is not handed out.
+fn rd_do_claim(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+    let mut handed: Option[u64] = None
+    for i in 0u64 .. list.len(w.ops) {
+        if let None = handed {
+            let mut op: RdMOp = clone(w.ops[i])
+            if op.fate == 0 && op.until <= w.now && op.not_before <= w.now {
+                if w.access[op.u] {
+                    handed = Some(i)
+                } else {
+                    op.fate = 3
+                    let at = op.u * 2 + op.p
+                    let mut d: RdMDraft = clone(w.drafts[at])
+                    d.state = 0
+                    rd_set_draft(mut w, at, take d)
+                    rd_set_op(mut w, i, take op)
+                    w.tally.denied_claim += 1
+                }
+            }
+        }
+    }
+    rd_act(mut db, mut w, Claim(RD_LEASE_MS))?
+    rd_expect(w, 0, "denied_author_op_never_runs", "a claim")?
+    let law = "denied_author_op_never_runs"
+    let Some(i) = handed else {
+        if let Some(work) = w.last.claimed {
+            return Error(rd_fault(law, "claim handed out an op the model holds back",
+                work.lease.item))
+        }
+        return rd_check(w, law)
+    }
+    let mut op: RdMOp = clone(w.ops[i])
+    let claimed: Option[iface.Work] = clone(w.last.claimed)
+    let Some(work) = claimed else {
+        return Error(rd_fault("one_commit_per_save", "an op that is due was not handed out", op.id))
+    }
+    let lease = iface.Lease(item: work.lease.item, grant: work.lease.grant)
+    if lease.item != op.id {
+        return Error(rd_fault(law, "claim handed out another op than the oldest admitted one",
+            lease.item))
+    }
+    match work.item {
+        GitHubOp(named) => {
+            if named.n != op.id {
+                return Error(rd_fault(law, "the item is not the leased op", named.n))
+            }
+        },
+        _ => return Error(rd_fault(law, "the item is not an op", lease.item)),
+    }
+    if work.until_ms != w.now + RD_LEASE_MS {
+        return Error(rd_fault("one_commit_per_save", "the lease does not end when asked",
+            work.until_ms))
+    }
+    if op.grant != 0 {
+        if lease.grant == op.grant {
+            return Error(rd_fault("one_commit_per_save", "a second claim kept the grant", op.id))
+        }
+        w.tally.reclaimed += 1
+    }
+    op.held = true
+    op.grant = lease.grant
+    op.until = w.now + RD_LEASE_MS
+    let id = op.id
+    let p = op.p
+    let base: Option[iface.Sha] = clone(op.base)
+    let text: Bytes = clone(op.text)
+    rd_set_op(mut w, i, take op)
+    rd_check(w, law)?
+    rd_act(mut db, mut w, Read(id))?
+    rd_expect(w, 0, "one_commit_per_save", "reading a leased op")?
+    let read: Option[RdOpSeen] = replace(mut w.last.read, None)
+    let Some(seen) = read else {
+        return Error(rd_fault("harness", "no op was read", id))
+    }
+    if seen.path != rd_path_of(p) || !rd_same_sha(seen.base, base) {
+        return Error(rd_fault("one_commit_per_save", "the op names another file or blob", id))
+    }
+    if seen.text != text {
+        return Error(rd_fault("edits_during_save_survive",
+            "the op does not carry the text that was saved", id))
+    }
+    list.push(mut w.jobs, RdJob(lease: take lease, op: id, p: p, base: take base, text: take text,
+        result: None))
+    Ok(())
+}
+
+fn rd_op_index(w: RdWorld, id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(w.ops) {
+        if w.ops[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The model GitHub: a Contents PUT commits when the blob the author saw is the current one,
+/// and answers a conflict otherwise.
+fn rd_do_push(mut db: store.Db, mut w: RdWorld, j: u64, faults: bool) -> Result[(), String] waits {
+    let mut job: RdJob = clone(w.jobs[j])
+    let fate = if faults {
+        std.rand.below(mut w.rng, 12)
+    } else {
+        9
+    }
+    if fate == 0 {
+        // GitHub answers 403: the executor completes the op `Denied` without a commit.
+        job.result = Some(Denied)
+        let _ = list.set(mut w.jobs, j, take job)
+        return Ok(())
+    }
+    if fate == 1 {
+        // A transient failure: the op goes back for later.
+        let mut want: u8 = 0
+        if let Some(i) = rd_op_index(w, job.op) {
+            let mut op: RdMOp = clone(w.ops[i])
+            if op.fate == 0 {
+                if !op.held || op.grant != job.lease.grant {
+                    want = 2
+                } else {
+                    op.held = false
+                    op.until = 0
+                    op.not_before = w.now + 500
+                    rd_set_op(mut w, i, take op)
+                }
+            }
+        }
+        let lease = iface.Lease(item: job.lease.item, grant: job.lease.grant)
+        let later = w.now + 500
+        rd_act(mut db, mut w, Release(take lease, later))?
+        rd_expect(w, want, "one_commit_per_save", "a release")?
+        rd_drop_job(mut w, j)
+        return rd_check(w, "one_commit_per_save")
+    }
+    let p = job.p
+    if rd_same_sha(w.hub_sha[p], job.base) {
+        for entry in w.log {
+            if entry.1 == job.op {
+                return Error(rd_fault("one_commit_per_save", "GitHub received an op twice", job.op))
+            }
+        }
+        w.next_n += 1
+        let sha = rd_sha_n(w.next_n)
+        let _ = list.set(mut w.hub_text, p, clone(job.text))
+        let _ = list.set(mut w.hub_sha, p, Some(clone(sha)))
+        list.push(mut w.log, (p, job.op))
+        w.tally.commits += 1
+        let mut files: List[iface.FileSha] = list.new()
+        list.push(mut files, iface.FileSha(path: rd_path_of(p), sha: clone(sha)))
+        w.next_n += 1
+        job.result = Some(Committed(iface.Committed(commit_sha: rd_sha_n(w.next_n), files: take files)))
+        let _ = list.set(mut w.jobs, j, take job)
+        return Ok(())
+    }
+    // 409: fetch the latest text, mirror it, and answer the conflict.
+    let hub: Option[iface.Sha] = clone(w.hub_sha[p])
+    let Some(take sha) = hub else {
+        return Error(rd_fault("harness", "a conflict with no file", p))
+    }
+    let text: Bytes = clone(w.hub_text[p])
+    let _ = list.set(mut w.mirror_text, p, clone(text))
+    let _ = list.set(mut w.mirror_sha, p, Some(clone(sha)))
+    job.result = Some(Conflict(rd_path_of(p), clone(sha)))
+    let _ = list.set(mut w.jobs, j, take job)
+    rd_act(mut db, mut w, Mirror(p, take sha, take text))?
+    rd_expect(w, 0, "harness", "a mirror patch")?
+    rd_check(w, "harness")
+}
+
+/// The model's `complete`. Answers the refusal code it expects and the law the step is about.
+fn rd_completed(mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) -> (u8, String) {
+    let law = match result {
+        Committed(_) => string.from("edits_during_save_survive"),
+        Denied => string.from("denied_author_op_never_runs"),
+        _ => string.from("conflict_keeps_local"),
+    }
+    let Some(i) = rd_op_index(w, lease.item) else {
+        return (0, take law)
+    }
+    let mut op: RdMOp = clone(w.ops[i])
+    if op.fate != 0 {
+        return (0, string.from("one_commit_per_save"))
+    }
+    if !op.held || op.grant != lease.grant {
+        return (2, string.from("one_commit_per_save"))
+    }
+    let at = op.u * 2 + op.p
+    let mut d: RdMDraft = clone(w.drafts[at])
+    let mut landed: Option[iface.Sha] = None
+    match result {
+        Committed(done) => {
+            landed = Some(clone(done.files[0].sha))
+        },
+        Conflict(_, latest) => {
+            if !rd_same_sha(w.mirror_sha[op.p], Some(clone(latest))) {
+                // The mirror moved on since this executor patched it: nothing is decided.
+                return (5, take law)
+            }
+            if w.mirror_text[op.p] == op.text {
+                // The commit landed before an earlier holder could say so.
+                landed = Some(clone(latest))
+                w.tally.relanded += 1
+            } else {
+                d.latest = clone(w.mirror_text[op.p])
+                d.latest_sha = Some(clone(latest))
+                d.state = 2
+                op.fate = 2
+                w.tally.conflicts += 1
+            }
+        },
+        _ => {
+            d.state = 0
+            op.fate = 3
+            w.tally.denied_done += 1
+        },
+    }
+    if let Some(sha) = landed {
+        let _ = list.set(mut w.mirror_text, op.p, clone(op.text))
+        let _ = list.set(mut w.mirror_sha, op.p, Some(clone(sha)))
+        op.fate = 1
+        if d.rev == d.saved_rev {
+            d = rd_no_draft()
+        } else {
+            d.base = clone(op.text)
+            d.base_sha = Some(clone(sha))
+            d.state = 0
+            w.tally.survived += 1
+        }
+    }
+    op.held = false
+    rd_set_draft(mut w, at, take d)
+    rd_set_op(mut w, i, take op)
+    (0, take law)
+}
+
+fn rd_do_complete(mut db: store.Db, mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) ->
+    Result[(), String] waits {
+    let (want, law) = rd_completed(mut w, lease, result)
+    let sent_lease = iface.Lease(item: lease.item, grant: lease.grant)
+    let sent_result: iface.OpResult = clone(result)
+    rd_act(mut db, mut w, Complete(take sent_lease, take sent_result))?
+    rd_expect(w, want, law, "a completion")?
+    rd_check(w, law)
+}
+
+fn rd_do_finish(mut db: store.Db, mut w: RdWorld, j: u64) -> Result[(), String] waits {
+    let mut job: RdJob = clone(w.jobs[j])
+    let held: Option[iface.OpResult] = replace(mut job.result, None)
+    let Some(result) = held else {
+        return Ok(())
+    }
+    rd_drop_job(mut w, j)
+    rd_do_complete(mut db, mut w, job.lease, result)?
+    list.push(mut w.sent, RdSent(lease: iface.Lease(item: job.lease.item, grant: job.lease.grant),
+        result: clone(result)))
+    Ok(())
+}
+
+/// Someone commits to the file on GitHub directly.
+fn rd_do_foreign(mut w: RdWorld, p: u64) {
+    let text = rd_fresh(mut w, false)
+    w.next_n += 1
+    let _ = list.set(mut w.hub_text, p, take text)
+    let _ = list.set(mut w.hub_sha, p, Some(rd_sha_n(w.next_n)))
+    list.push(mut w.log, (p, 0))
+}
+
+fn rd_pick_job(mut w: RdWorld, with_result: bool) -> Option[u64] {
+    let mut found: List[u64] = list.new()
+    for j in 0u64 .. list.len(w.jobs) {
+        let has = match w.jobs[j].result {
+            Some(_) => true,
+            None => false,
+        }
+        if has == with_result {
+            list.push(mut found, j)
+        }
+    }
+    if list.len(found) == 0 {
+        return None
+    }
+    Some(found[std.rand.below(mut w.rng, list.len(found))])
+}
+
+fn rd_turn(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+    w.now += std.rand.below(mut w.rng, 200)
+    let u = std.rand.below(mut w.rng, 2)
+    let p = std.rand.below(mut w.rng, 2)
+    let roll = std.rand.below(mut w.rng, 100)
+    if roll < 26 {
+        let stale = std.rand.below(mut w.rng, 10) == 0
+        let big = std.rand.below(mut w.rng, 12) == 0
+        return rd_do_put(mut db, mut w, u, p, stale, big)
+    }
+    if roll < 29 {
+        return rd_do_put_parts(mut db, mut w, u, p)
+    }
+    if roll < 45 {
+        let stale = std.rand.below(mut w.rng, 10) == 0
+        return rd_do_save(mut db, mut w, u, p, stale)
+    }
+    if roll < 53 {
+        // A draft in conflict is resolved more often than chance would find it.
+        for i in 0u64 .. 4 {
+            if w.drafts[i].live && w.drafts[i].state == 2 {
+                let merge = std.rand.below(mut w.rng, 2) == 0
+                return rd_do_resolve(mut db, mut w, i / 2, i % 2, merge)
+            }
+        }
+        return rd_do_resolve(mut db, mut w, u, p, false)
+    }
+    if roll < 55 {
+        return rd_do_discard(mut db, mut w, u, p)
+    }
+    if roll < 67 {
+        return rd_do_claim(mut db, mut w)
+    }
+    if roll < 79 {
+        if let Some(j) = rd_pick_job(mut w, false) {
+            return rd_do_push(mut db, mut w, j, true)
+        }
+        return Ok(())
+    }
+    if roll < 87 {
+        if let Some(j) = rd_pick_job(mut w, true) {
+            return rd_do_finish(mut db, mut w, j)
+        }
+        return Ok(())
+    }
+    if roll < 90 {
+        // A crash: an executor is gone with whatever it had in hand.
+        if list.len(w.jobs) > 0 {
+            let j = std.rand.below(mut w.rng, list.len(w.jobs))
+            rd_drop_job(mut w, j)
+        }
+        return Ok(())
+    }
+    if roll < 93 {
+        if list.len(w.sent) > 0 {
+            let i = std.rand.below(mut w.rng, list.len(w.sent))
+            let again: RdSent = clone(w.sent[i])
+            w.tally.dups += 1
+            return rd_do_complete(mut db, mut w, again.lease, again.result)
+        }
+        return Ok(())
+    }
+    if roll < 94 {
+        rd_do_foreign(mut w, p)
+        return Ok(())
+    }
+    if roll < 97 {
+        let on = !w.access[u] || std.rand.below(mut w.rng, 3) != 0
+        return rd_do_access(mut db, mut w, u, on)
+    }
+    if roll < 98 {
+        let want: u8 = if w.access[u] {
+            0
+        } else {
+            1
+        }
+        rd_act(mut db, mut w, Visit(u, p))?
+        rd_expect(w, want, "harness", "a visit")?
+        return rd_check(w, "harness")
+    }
+    w.now += RD_LEASE_MS + 500
+    Ok(())
+}
+
+/// Quiescence: everyone has access, no executor fails, and the queue is run until it is empty.
+/// Then every accepted save has ended, and GitHub holds each committed op once, in the order
+/// the saves were accepted on its path.
+fn rd_settle(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+    list.clear(mut w.jobs)
+    rd_do_access(mut db, mut w, 0, true)?
+    rd_do_access(mut db, mut w, 1, true)?
+    let law = "one_commit_per_save"
+    let mut rounds: u64 = 0
+    loop {
+        w.now += RD_LEASE_MS + 500
+        rd_do_claim(mut db, mut w)?
+        if list.len(w.jobs) == 0 {
+            break
+        }
+        rd_do_push(mut db, mut w, 0, false)?
+        rd_do_finish(mut db, mut w, 0)?
+        list.clear(mut w.jobs)
+        rounds += 1
+        if rounds > 400 {
+            return Error(rd_fault(law, "the queue never empties", rounds))
+        }
+    }
+    for op in w.ops {
+        if op.fate == 0 {
+            return Error(rd_fault(law, "a save never reached GitHub", op.id))
+        }
+        // By text: a save denied at a claim after its commit landed is saved again as a new
+        // op with the same text, and that op ends committed without a second commit.
+        let mut times: u64 = 0
+        for entry in w.log {
+            if entry.0 == op.p && entry.1 != 0 {
+                if let Some(j) = rd_op_index(w, entry.1) {
+                    if w.ops[j].text == op.text {
+                        times += 1
+                    }
+                }
+            }
+        }
+        if op.fate == 1 && times != 1 {
+            return Error(rd_fault(law, "a committed save is not on GitHub exactly once", op.id))
+        }
+    }
+    for p in 0u64 .. 2 {
+        let mut before: u64 = 0
+        for entry in w.log {
+            if entry.0 == p && entry.1 != 0 {
+                if entry.1 <= before {
+                    return Error(rd_fault(law, "ops reached GitHub out of order", entry.1))
+                }
+                before = entry.1
+            }
+        }
+    }
+    for i in 0u64 .. 4 {
+        if w.drafts[i].live && w.drafts[i].state == 1 {
+            return Error(rd_fault(law, "a draft is still Saving at quiescence", i))
+        }
+    }
+    Ok(())
+}
+
+/// `Forget(uid, email)` in the middle of everything: the user's drafts, visits and ops go, and
+/// what their executors still hold changes nothing afterwards.
+fn rd_do_forget(mut db: store.Db, mut w: RdWorld, u: u64) -> Result[(), String] waits {
+    let law = "purge_leaves_nothing"
+    rd_act(mut db, mut w, Look)?
+    w.tally.forgot_rows += w.last.named[u]
+    let mut kept: List[RdMOp] = list.new()
+    for op in w.ops {
+        if op.u == u {
+            if op.fate == 0 {
+                w.tally.forgot_live += 1
+            }
+        } else {
+            let other: RdMOp = clone(op)
+            list.push(mut kept, take other)
+        }
+    }
+    w.ops = take kept
+    rd_set_draft(mut w, u * 2, rd_no_draft())
+    rd_set_draft(mut w, u * 2 + 1, rd_no_draft())
+    let _ = list.set(mut w.access, u, false)
+    let _ = list.set(mut w.forgotten, u, true)
+    rd_act(mut db, mut w, Forget(u))?
+    rd_expect(w, 0, law, "forget")?
+    rd_check(w, law)?
+    rd_act(mut db, mut w, Forget(u))?
+    rd_expect(w, 0, law, "a second forget")?
+    rd_check(w, law)
+}
+
+/// `purge` in the middle of everything: live ops, leases held, drafts in every state. Until
+/// the last row is gone every call is refused and nothing is handed out.
+fn rd_purge_all(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+    let law = "purge_leaves_nothing"
+    for op in w.ops {
+        if op.fate == 0 {
+            w.tally.purged_live += 1
+        }
+    }
+    rd_act(mut db, mut w, Purge)?
+    rd_expect(w, 0, law, "purge")?
+    let mut left = w.last.rows
+    let mut steps: u64 = 0
+    while w.last.more {
+        let text = rd_fresh(mut w, false)
+        rd_act(mut db, mut w, Put(0, 0, 0, take text))?
+        rd_expect(w, 6, law, "a put on a purged Repo")?
+        rd_act(mut db, mut w, Claim(RD_LEASE_MS))?
+        rd_expect(w, 0, law, "a claim on a purged Repo")?
+        if let Some(work) = w.last.claimed {
+            return Error(rd_fault(law, "a purged Repo handed out work", work.lease.item))
+        }
+        rd_act(mut db, mut w, PurgeStep)?
+        rd_expect(w, 0, law, "a purge step")?
+        if w.last.rows >= left {
+            return Error(rd_fault(law, "a purge step deleted nothing", w.last.rows))
+        }
+        left = w.last.rows
+        steps += 1
+    }
+    w.tally.purge_steps += steps
+    rd_act(mut db, mut w, Look)?
+    if w.last.rows != 0 {
+        return Error(rd_fault(law, "rows remain after purge", w.last.rows))
+    }
+    if !w.last.purged {
+        return Error(rd_fault(law, "the Repo is not marked Purged", 0))
+    }
+    rd_act(mut db, mut w, Save(0, 0, 1))?
+    rd_expect(w, 6, law, "a save on a purged Repo")?
+    for i in 0u64 .. list.len(w.sent) {
+        let again: RdSent = clone(w.sent[i])
+        rd_act(mut db, mut w, Complete(iface.Lease(item: again.lease.item, grant: again.lease.grant),
+            clone(again.result)))?
+        rd_expect(w, 6, law, "a completion on a purged Repo")?
+    }
+    rd_act(mut db, mut w, Look)?
+    if w.last.rows != 0 {
+        return Error(rd_fault(law, "a call on a purged Repo wrote rows", w.last.rows))
+    }
+    Ok(())
+}
+
+fn rd_begin(mut db: store.Db, take t: RdSimTables, seed: u64) -> Result[RdWorld, String] waits {
+    let mut w = RdWorld(t: take t, rng: std.rand.new(seed, 54), now: 1000000, last: rd_empty_reply(),
+        code: 0, stale_at: 0, drafts: list.new(), ops: list.new(), mirror_text: list.new(),
+        mirror_sha: list.new(), access: list.new(), forgotten: list.new(), hub_text: list.new(), hub_sha: list.new(),
+        log: list.new(), next_n: 0, max_op: 0, jobs: list.new(), sent: list.new(),
+        tally: rd_empty_tally())
+    for _ in 0u64 .. 4 {
+        list.push(mut w.drafts, rd_no_draft())
+    }
+    // a.md is on GitHub and mirrored; b.md does not exist yet.
+    list.push(mut w.mirror_text, rd_first_text())
+    list.push(mut w.mirror_text, list.new())
+    list.push(mut w.mirror_sha, Some(rd_sha_n(0)))
+    list.push(mut w.mirror_sha, None)
+    list.push(mut w.hub_text, rd_first_text())
+    list.push(mut w.hub_text, list.new())
+    list.push(mut w.hub_sha, Some(rd_sha_n(0)))
+    list.push(mut w.hub_sha, None)
+    list.push(mut w.access, true)
+    list.push(mut w.access, true)
+    list.push(mut w.forgotten, false)
+    list.push(mut w.forgotten, false)
+    rd_act(mut db, mut w, Setup)?
+    rd_expect(w, 0, "harness", "setup")?
+    rd_check(w, "harness")?
+    Ok(take w)
+}
+
+fn rd_schedule(c: Clock, r: Random, seed: u64, turns: u64, purge: bool) -> Result[RdTally,
+    String] waits {
+    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
+        ?=> |_| string.from("harness: no memory store")
+    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
+        "harness: schema refused")
+    let mut w = rd_begin(mut db, take t, seed)?
+    for _ in 0u64 .. turns {
+        rd_turn(mut db, mut w)?
+    }
+    if purge {
+        rd_do_forget(mut db, mut w, 1)?
+        for _ in 0u64 .. 80 {
+            rd_turn(mut db, mut w)?
+        }
+        rd_purge_all(mut db, mut w)?
+    } else {
+        rd_settle(mut db, mut w)?
+    }
+    let mut total = rd_empty_tally()
+    rd_add(mut total, w.tally)
+    Ok(take total)
+}
+
+fn rd_sweep(c: Clock, r: Random, first: u64, seeds: u64, turns: u64, purge: bool) -> Result[RdTally,
+    String] waits {
+    let mut total = rd_empty_tally()
+    for seed in first .. first + seeds {
+        match rd_schedule(c, r, seed, turns, purge) {
+            Ok(t) => rd_add(mut total, t),
+            Error(e) => {
+                let mut m = string.from("seed ")
+                string.push_u64(mut m, seed)
+                string.push(mut m, ": ")
+                string.push(mut m, e)
+                return Error(take m)
+            },
+        }
+    }
+    Ok(take total)
+}
+
+fn rd_reached(n: u64, law: String) -> Result[(), String] {
+    if n == 0 {
+        let mut m = string.from(law)
+        string.push(mut m, ": no schedule reached the law")
+        return Error(take m)
+    }
+    Ok(())
+}
+
+/// Claims the one op that is due and answers its lease.
+fn rd_claimed(mut db: store.Db, mut w: RdWorld, law: String) -> Result[iface.Lease, String] waits {
+    rd_act(mut db, mut w, Claim(RD_LEASE_MS))?
+    rd_expect(w, 0, law, "a claim")?
+    match w.last.claimed {
+        Some(work) => Ok(clone(work.lease)),
+        None => Error(rd_fault(law, "a queued op was not handed out", 0)),
+    }
+}
+
+fn rd_draft_is(w: RdWorld, i: u64, local: Bytes, rev: u64, law: String, what: String) -> Result[(),
+    String] {
+    let Some(k) = w.last.drafts[i] else {
+        return Error(rd_fault(law, what, i))
+    }
+    if k.local != local || k.row.rev != rev || k.base != rd_first_text() || !rd_same_sha(
+        k.row.base_sha, Some(rd_sha_n(0))) || rd_state_tag(k.row.state) != 0 {
+        return Error(rd_fault(law, what, i))
+    }
+    Ok(())
+}
+
+fn rd_draft_gone(w: RdWorld, i: u64, law: String, what: String) -> Result[(), String] {
+    if let Some(_) = w.last.drafts[i] {
+        return Error(rd_fault(law, what, i))
+    }
+    Ok(())
+}
+
+/// A rename and a delete, written out because the schedules only save. Both users edit a.md;
+/// it is renamed to b.md, saved there by one of them, then deleted. The oracle is §5.5: a
+/// rename carries every draft to the new path with its text, rev and base, and a delete drops
+/// every draft of the path with its parts.
+fn rd_rename_then_delete(c: Clock, r: Random) -> Result[(), String] waits {
+    let law = "edits_during_save_survive"
+    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
+        ?=> |_| string.from("harness: no memory store")
+    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
+        "harness: schema refused")
+    let mut w = rd_begin(mut db, take t, 1)?
+    let mine = rd_fresh(mut w, false)
+    let theirs = rd_fresh(mut w, true)
+    rd_act(mut db, mut w, Put(0, 0, 0, clone(mine)))?
+    rd_expect(w, 0, law, "a put")?
+    rd_act(mut db, mut w, Put(1, 0, 0, clone(theirs)))?
+    rd_expect(w, 0, law, "a put")?
+    rd_act(mut db, mut w, Move(0, 0, 1))?
+    rd_expect(w, 0, law, "a rename")?
+    let lease = rd_claimed(mut db, mut w, law)?
+    let mut moved: List[iface.FileSha] = list.new()
+    list.push(mut moved, iface.FileSha(path: rd_path_of(1), sha: rd_sha_n(0)))
+    rd_act(mut db, mut w, Complete(take lease, Committed(iface.Committed(commit_sha: rd_sha_n(90),
+        files: take moved))))?
+    rd_expect(w, 0, law, "the rename's completion")?
+    rd_draft_gone(w, 0, law, "a draft stayed under the path its entry left")?
+    rd_draft_gone(w, 2, law, "a draft stayed under the path its entry left")?
+    rd_draft_is(w, 1, mine, 1, law, "a rename lost the renaming user's draft")?
+    rd_draft_is(w, 3, theirs, 1, law, "a rename lost another user's draft")?
+    // The moved draft saves from its new path, on the blob it was based on.
+    rd_act(mut db, mut w, Save(0, 1, 1))?
+    rd_expect(w, 0, law, "a save of the moved draft")?
+    let op = w.last.op
+    let held = rd_claimed(mut db, mut w, law)?
+    rd_act(mut db, mut w, Read(op))?
+    rd_expect(w, 0, law, "the executor's read")?
+    let as_saved = match w.last.read {
+        Some(sent) => sent.path == rd_path_of(1) && sent.text == mine && rd_same_sha(sent.base,
+            Some(rd_sha_n(0))),
+        None => false,
+    }
+    if !as_saved {
+        return Error(rd_fault(law, "the moved draft's save is not its text on the new path", op))
+    }
+    let mut landed: List[iface.FileSha] = list.new()
+    list.push(mut landed, iface.FileSha(path: rd_path_of(1), sha: rd_sha_n(91)))
+    rd_act(mut db, mut w, Complete(take held, Committed(iface.Committed(commit_sha: rd_sha_n(92),
+        files: take landed))))?
+    rd_expect(w, 0, law, "the save's completion")?
+    rd_draft_is(w, 3, theirs, 1, law, "a commit by one user took another user's draft")?
+    rd_act(mut db, mut w, Delete(0, 1, Some(rd_sha_n(91))))?
+    rd_expect(w, 0, law, "a delete")?
+    let last = rd_claimed(mut db, mut w, law)?
+    rd_act(mut db, mut w, Complete(take last, Committed(iface.Committed(commit_sha: rd_sha_n(93),
+        files: list.new()))))?
+    rd_expect(w, 0, law, "the delete's completion")?
+    rd_draft_gone(w, 3, law, "a draft outlived the entry it edits")?
+    // User 1 authored no op: what still names them is their admission and collaborator row.
+    if w.last.named[1] != 2 {
+        return Error(rd_fault(law, "a deleted entry left rows of its draft", w.last.named[1]))
+    }
+    Ok(())
+}
+
+/// Bug: an op is lost or sent again when its lease expires, its executor crashes after the PUT,
+/// or a completion arrives twice or from an earlier holder; a second op is accepted for a file
+/// while one is live; an op is based on a blob the draft is no longer based on.
+@test
+fn one_commit_per_save(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = rd_sweep(c, r, 100, RD_SEEDS, RD_TURNS, false)?
+    rd_reached(t.commits, "one_commit_per_save")?
+    rd_reached(t.reclaimed, "one_commit_per_save, a lease that expired")?
+    rd_reached(t.relanded, "one_commit_per_save, a crash after the commit")?
+    rd_reached(t.dups, "one_commit_per_save, a completion sent twice")
+}
+
+/// Bug: a commit deletes the draft, or leaves it on the old blob, when the user typed after
+/// saving; the op sends the later text instead of the saved one; a rename or a delete leaves a
+/// draft under a path that no longer exists, or loses its text.
+@test
+fn edits_during_save_survive(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = rd_sweep(c, r, 200, RD_SEEDS, RD_TURNS, false)?
+    rd_reached(t.survived, "edits_during_save_survive")?
+    rd_rename_then_delete(c, r)
+}
+
+/// Bug: a conflict overwrites `Local` or `Base` with GitHub's text, or drops the draft.
+@test
+fn conflict_keeps_local(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = rd_sweep(c, r, 300, RD_SEEDS, RD_TURNS, false)?
+    rd_reached(t.conflicts, "conflict_keeps_local")?
+    rd_reached(t.resolved, "conflict_keeps_local, a resolve")
+}
+
+/// Bug: an op queued by someone who then lost access is handed to the executor; a denied op
+/// leaves its draft `Saving` for ever or takes its text.
+@test
+fn denied_author_op_never_runs(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = rd_sweep(c, r, 400, RD_SEEDS, RD_TURNS, false)?
+    rd_reached(t.denied_claim, "denied_author_op_never_runs")?
+    rd_reached(t.denied_done, "denied_author_op_never_runs, a 403 from GitHub")
+}
+
+/// Bug: purge leaves the parts of drafts, queued ops or mirrored files behind; a purged Repo
+/// still accepts a write or hands out an op; `Forget` leaves a draft, a visit or an op of the
+/// user, or a late completion writes one back.
+@test
+fn purge_leaves_nothing(c: Clock, r: Random) -> Result[(), String] waits {
+    let t = rd_sweep(c, r, 500, RD_SEEDS, 200, true)?
+    rd_reached(t.forgot_rows, "purge_leaves_nothing, rows of the forgotten user")?
+    rd_reached(t.forgot_live, "purge_leaves_nothing, ops of the forgotten user that were live")?
+    rd_reached(t.purged_live, "purge_leaves_nothing, ops live at the purge")?
+    rd_reached(t.purge_steps, "purge_leaves_nothing, a purge of more than one commit")
+}

@@ -1126,12 +1126,33 @@ denied   complete(Denied): state = Editing; the SPA shows the access error; the 
 retry    release(op, not_before): the op stays queued, the draft stays Saving
 
 discard  draft.discard(key): refused while Saving; otherwise deletes the row and parts
+
+rename   complete(Committed) of an op that moves a path: every user's draft of the old path
+           moves to the new entry id with Base, Local, Latest, rev and state; the blob did not
+           change, so base_sha holds. A draft already under the new id is replaced.
+
+delete   complete(Committed) of an op that removes a path: every user's draft of it is deleted
 ```
 
 Invariants (each is a law in §6.4): one live op per `(branch, path)`; a `Conflict` or
 `Denied` completion never changes `Local`; a draft is deleted only by `Committed` at its
-own rev, by `discard`, or by `forget`/`purge`; a completion delivered twice changes
-nothing the second time.
+own rev, by `discard`, by the committed delete of its entry, or by `forget`/`purge`; no
+draft is keyed by a path a committed rename or delete took away; a completion delivered
+twice changes nothing the second time.
+
+Drafts and outbox notes (K5). A rename or delete acts on drafts when its op commits, not
+when it is submitted, so a rejected or denied op leaves every draft where it was; drafts
+are found through the `drafts.by_path (branch, path)` index. `complete(Conflict)` whose
+mirrored latest text is the op's own text ends the op as committed on that blob: the PUT
+had landed before an earlier lease holder could say so. A lease past `until_ms` stays
+valid until the item is claimed again. `claim` re-checks the author's access without the
+token's expiry, since a token that ran out is not a loss of access. `claim` and `release`
+return `Wake(at)`; at a `Wake` the kernel returns `Queue(item)` again for every item that
+was handed out and is due once more. `Forget` also deletes the user's drafts, visits and
+ops and returns no `Queue` effect, so no row keeps the user's id. `purge` deletes at most
+256 rows per commit and continues at each `Wake`. `overview` returns one page under the
+frame bound: visits take at most half of it, drafts the rest, both newest first. Draft
+keys store the entry id as `(kind, a, b)` because an enum has no ordered key codec.
 
 The `.pages.yml` editor uses the same machinery with raw YAML and `config.save`, as
 upstream's configuration editor reuses its draft session. Overview lists drafts from

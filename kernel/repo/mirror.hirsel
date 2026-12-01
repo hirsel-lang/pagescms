@@ -1013,16 +1013,16 @@ pub fn mirror_seal(mut tx: store.Tx, t: MirrorTables, now_ms: u64, branch: Strin
         let old = st(store.fetch(tx, t.tree, key))?
         let mut parts: u32 = 0
         let mut changed = true
-        let complete = node.of > 0 && node.got == node.of
+        let whole = node.of > 0 && node.got == node.of
         if let Some(o) = old {
-            if same_sha(o.sha, node.sha) && !complete {
+            if same_sha(o.sha, node.sha) && !whole {
                 parts = o.parts
                 changed = false
             } else {
                 drop_parts(mut tx, t, branch, path, 0, o.parts)?
             }
         }
-        if complete && text_area(area) {
+        if whole && text_area(area) {
             for n in 0u32 .. node.of {
                 if let Some(take data) = st(store.fetch(tx, t.stage_parts, (string.from(branch),
                     string.from(path), n)))? {
