@@ -310,14 +310,16 @@ pub type MediaVerb: codec + send = Read | Write | Replace | Delete
 
 /// `media` is the media root's name and `path` the full repository path of the file, at or
 /// below that root's `input` folder: the path the policy checks. `upload_key` is the
-/// idempotency key a `Random` rename derives the name from.
+/// idempotency key a `Random` rename derives the name from. `rename` is the uploading field's
+/// own rename policy, which overrides the root's; `Keep` on a name the browser already numbered.
 pub type MediaAsk: codec + send {
     uid: Uid,
     branch: String,
     media: String,
     path: String,
     verb: MediaVerb,
-    upload_key: Option[String]
+    upload_key: Option[String],
+    rename: Option[Rename]
 }
 
 /// The decision for a media request: the repository path after the rename policy, the blob

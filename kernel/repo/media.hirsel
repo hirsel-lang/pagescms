@@ -324,7 +324,11 @@ pub fn authorize_media(tx: store.Tx, t: DraftTables, now: u64, ask: iface.MediaA
         if string.byte_len(sent) == 0 {
             return refuse(Invalid(string.from("Media filename must be a non-empty file name")))
         }
-        let made = match upload_name(sent, root.rename, ask.upload_key) {
+        let rule: iface.Rename = match view ask.rename {
+            Some(r) => clone(r),
+            None => clone(root.rename),
+        }
+        let made = match upload_name(sent, rule, ask.upload_key) {
             Ok(take name) => take name,
             Error(take why) => return Error(Refused(take why)),
         }

@@ -353,7 +353,7 @@ committed reply.
 | `config_put(branch, sha, Option[Config], errors)` | `(branch, sha)` | Typed config for a config file revision. A typed config over 128 KiB is put as `None` with one error |
 | `claim(within_ms)`, `complete(lease, result)`, `release(lease, not_before)` | lease | The S&R 3953 task queue [S] on queue `"directory"`. `claim` answers `Idle` or `Work(lease, until, item)`; a lease is `(item, grant)` and `grant` changes at every claim. `claim` re-checks the op's author still has access and marks it `Dead(Denied)` if not |
 | `outbox_op(op)`, `outbox_files(op, from)`, `outbox_part(op, file_no, n)` | — | Reads of a leased op: its row, its files from `file_no = from` (as many as fit one reply), one content part |
-| `authorize_media(uid, branch, media, path, verb, upload_key?)` | — | Read: policy decision, the repository path after the rename policy, the blob there now, and for a write the commit message and author |
+| `authorize_media(uid, branch, media, path, verb, upload_key?, rename?)` (`rename`: the field's override of the root's policy, sent as the upload's `rename` query value) | — | Read: policy decision, the repository path after the rename policy, the blob there now, and for a write the commit message and author |
 | `cache_reset(scope)`, `keys(keyset, signature)`, `purge(op)` | op id / version | Admin reset; key rotation signed by a key of the current set; D12 |
 
 `iface.RepoCall` is the union of these with their arguments and `iface.RepoReply` the union

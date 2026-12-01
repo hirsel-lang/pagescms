@@ -1796,7 +1796,7 @@ fn rf_ask(take uid: iface.Uid, path: String, take verb: iface.MediaVerb) -> ifac
     let mut full = string.from("static/uploads/")
     string.push(mut full, path)
     iface.MediaAsk(uid: take uid, branch: rd_branch(), media: "uploads", path: take full,
-        verb: take verb, upload_key: None)
+        verb: take verb, upload_key: None, rename: None)
 }
 
 fn rf_is_person(a: iface.Author, name: String, email: String) -> bool {
@@ -1885,6 +1885,13 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fau
         Write))?
     if up.path != "static/uploads/ete-photo.png" {
         return Ok("a safe upload name is not the lowercased, unaccented, dashed one")
+    }
+    // The uploading field's own policy overrides the root's: `Keep` leaves the name as sent.
+    let mut kept_ask = rf_ask(rd_uid_of(0), "Été Photo.PNG", Write)
+    kept_ask.rename = Some(Keep)
+    let kept = repo_kernel.authorize_media(tx, t.k, RF_T, kept_ask)?
+    if kept.path != "static/uploads/Été Photo.PNG" {
+        return Ok("a field's rename policy did not override the root's")
     }
     if up.message != "add ete-photo.png to site2 by Person" {
         return Ok("an upload's message is not the root's create template with its tokens")
@@ -2496,7 +2503,8 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
     }
 }
 
-/// Bug: an upload keeps the browser's file name where the root renames, or two retries of it
+/// Bug: an upload keeps the browser's file name where the root renames, or ignores the
+/// uploading field's own rename policy; two retries of it
 /// name two paths; a media commit carries the wrong template, an unfilled token or the app as
 /// author where the root says the user; a grant is given for an extension the root forbids or
 /// to a user who was never admitted; a Repo takes a second seed, old facts, or a key set that
