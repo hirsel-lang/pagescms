@@ -2,7 +2,7 @@
 // parser is not there yet, so the harness answers `ParseConfig` the way the Directory will:
 // the SPA's parser and normalizer (web/src/shared) read the text, and this maps the result
 // onto the wire shape with the defaults the SPA applies. Only what the kernel reads matters:
-// content paths and formats, listing fields, media roots, actions and navigation.
+// content paths, formats and locales, listing fields, media roots, actions and navigation.
 import { normalizeConfiguration } from '../../web/src/shared/configuration.ts'
 import { parseConfigurationSource } from '../../web/src/shared/configuration-source.ts'
 
@@ -160,11 +160,47 @@ function actionOf(action: Rec): unknown {
   }
 }
 
+/** The normalizer's resolved locales: `{code, label?}` records. */
+const localesOf = (v: unknown) =>
+  list(v)
+    .filter(isRec)
+    .map((locale) => ({ code: str(locale.code) ?? '', label: optStr(locale.label) }))
+
 function i18nOf(value: unknown): Opt<unknown> {
   if (!isRec(value)) return none
+  return some({ default: optStr(value.default), locales: localesOf(value.locales) })
+}
+
+/** A content item's `i18n` once the normalizer applied the repository's locales to it. */
+function contentI18nOf(value: unknown): Opt<unknown> {
+  if (!isRec(value)) return none
+  const path = isRec(value.path) ? value.path : undefined
+  const fallback = (v: unknown) =>
+    v === 'omit' ? some(tag('Omit')) : v === 'explicit' ? some(tag('Explicit')) : none
+  const capital = (v: unknown) => String(v).charAt(0).toUpperCase() + String(v).slice(1)
   return some({
+    scheme: tag(value.scheme === 'fields' ? 'Fields' : 'Files'),
     default: optStr(value.default),
-    locales: strings(value.locales).map((code) => ({ code, label: none })),
+    locales: localesOf(value.locales),
+    path: !path
+      ? none
+      : path.type === 'folder'
+        ? some({
+            tag: 'Folder',
+            value: {
+              position: tag(capital(path.position)),
+              after: optStr(path.after),
+              default: fallback(path.default),
+            },
+          })
+        : some({
+            tag: 'Filename',
+            value: {
+              position: tag(capital(path.position)),
+              separator: optStr(path.separator),
+              default: fallback(path.default),
+            },
+          }),
   })
 }
 
@@ -203,7 +239,7 @@ function contentOf(entry: Rec): unknown {
     },
     fields: list(entry.fields).filter(isRec).map(fieldOf),
     list: entry.list === true,
-    i18n: none,
+    i18n: contentI18nOf(entry.i18n),
     commit: commitOf(entry.commit),
     actions: list(entry.actions).filter(isRec).map(actionOf),
   }

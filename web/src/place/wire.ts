@@ -38,11 +38,6 @@ export interface DecodedSubscription<V> {
   unsubscribe(): void
 }
 
-/** What an optimistic recipe may change: the value of an open subscription (`signals.preview`). */
-export interface Projection {
-  value<V>(sub: DecodedSubscription<V>, value: V): void
-}
-
 export function some<T>(option: Option<T>): T | undefined {
   return option.tag === 'Some' ? option.value : undefined
 }

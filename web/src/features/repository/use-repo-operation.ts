@@ -1,14 +1,13 @@
-// A Repo call as a page runs it (docs/DESIGN.md §5.3): `useRepoCall` with its optimistic
-// projection, the refusal sentence shown once as a toast, and the reply or a thrown
-// `RefusalError` for the caller. There is no cache to invalidate: a read-set hit re-runs the
-// views the call changed, and the Place's reply reconciles the projection.
+// A Repo call as a page runs it (docs/DESIGN.md §5.3): `useRepoCall` with the refusal sentence
+// shown once as a toast, and the reply or a thrown `RefusalError` for the caller. There is no
+// cache to invalidate: a read-set hit re-runs the views the call changed. What a page shows
+// before the reply it reads from `usePendingRepoCalls`.
 import { useMemo } from 'react'
 import { notifyError, toast } from '#/lib/notifications'
 import {
   refusalMessage,
   useRepoCall,
   type Frozen,
-  type Projection,
   type Refusal,
   type RepoCalls,
 } from '#/place'
@@ -21,7 +20,6 @@ export class RefusalError extends Error {
 }
 
 export interface RepoOperationOptions<R> {
-  optimistic?: (projection: Projection) => void
   failureMessage: string
   successMessage?: string | ((reply: R) => string)
   /** The caller shows this error itself (e.g. a conflict dialog). */
@@ -39,7 +37,7 @@ export function useRepoOperation<N extends keyof RepoCalls & string>(name: N) {
       ): Promise<RepoCalls[N]['reply']> {
         let settled
         try {
-          settled = await call.run(args, { optimistic: options.optimistic })
+          settled = await call.run(args)
         } catch (error) {
           notifyError(error, options.failureMessage)
           throw error

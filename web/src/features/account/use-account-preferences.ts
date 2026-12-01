@@ -1,5 +1,10 @@
 import { createContext, useContext, useEffect, useState } from 'react'
-import { refusalMessage, useDirectoryCall, useDirectoryView } from '#/place'
+import {
+  refusalMessage,
+  useDirectoryCall,
+  useDirectoryView,
+  usePendingDirectoryCalls,
+} from '#/place'
 import type { AccountSettings, NewTranslations } from '#/place/directory-api'
 import type { Frozen } from '#/place'
 import { notifyError, toast } from '#/lib/notifications'
@@ -27,7 +32,7 @@ export function editingFrom(
 
 /**
  * The signed-in user's editing preferences: the live `account_settings` view and
- * `account.preferences`, shown at once and rolled back if the Directory refuses.
+ * `account.preferences`, whose newest unanswered call shows until the Directory answers.
  * It reads a Directory view, so it runs once directly under the Directory
  * (`AccountProviders`); everything else reads it with `useAccountPreferences`.
  */
@@ -36,7 +41,13 @@ export function useLiveAccountPreferences() {
   const call = useDirectoryCall('account.preferences')
   const [ready, setReady] = useState(false)
   useEffect(() => setReady(true), [])
-  const settings = view.status === 'ready' ? view.value : undefined
+  const sending = usePendingDirectoryCalls('account.preferences').at(-1)
+  const settings =
+    view.status !== 'ready'
+      ? undefined
+      : sending
+        ? { ...view.value, preferences: sending.preferences }
+        : view.value
   return {
     editing: settings
       ? editingFrom(settings)
@@ -57,18 +68,7 @@ export function useLiveAccountPreferences() {
         new_translations: { tag: translationTags[editing.newTranslations] },
       }
       try {
-        settled(
-          await call.run(
-            { preferences },
-            {
-              optimistic: (projection) =>
-                projection.value(view.subscription, {
-                  tag: 'Ok',
-                  value: { ...(view.value as AccountSettings), preferences },
-                }),
-            },
-          ),
-        )
+        settled(await call.run({ preferences }))
         if (successMessage) toast.success(successMessage)
         return true
       } catch (error) {
@@ -88,8 +88,6 @@ export const AccountPreferencesContext =
 export function useAccountPreferences(): AccountPreferences {
   const preferences = useContext(AccountPreferencesContext)
   if (!preferences)
-    throw new Error(
-      'useAccountPreferences needs <AccountProviders> above it',
-    )
+    throw new Error('useAccountPreferences needs <AccountProviders> above it')
   return preferences
 }

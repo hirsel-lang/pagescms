@@ -13,7 +13,6 @@ import type {
   DecodedSubscription,
   Outcome,
   PendingCall,
-  Projection,
 } from './wire'
 
 export type ClientState =
@@ -63,10 +62,6 @@ interface Namespace<F> {
 
 export interface Signals {
   track<S extends DecodedSubscription<unknown>>(sub: S, receive: () => void): S
-  preview<T>(
-    call: PendingCall<T>,
-    project: (projection: Projection) => void,
-  ): PendingCall<T>
 }
 
 interface ClientModule {
@@ -129,7 +124,7 @@ export interface Sdk {
   bind(client: GeneratedClient): PlaceApi
 }
 
-/** The bound entries plus the client's one `signals` session (changes and optimistic previews). */
+/** The bound entries plus the client's one `signals` session (view changes). */
 export interface PlaceApi extends BoundApi {
   signals: Signals
 }

@@ -63,19 +63,15 @@ import {
 } from '#/features/collections/collection-data'
 import {
   usePendingCreations,
+  usePendingPathChanges,
   withCreations,
+  withPathChanges,
 } from '#/features/collections/pending-creations'
 import { configuredMediaSchemas } from '#/shared/configuration-content'
 import { useRepository } from '#/features/repository/repository-context'
 import { useHeldView } from '#/features/repository/use-held-view'
 import { useRepoOperation } from '#/features/repository/use-repo-operation'
-import {
-  refusalMessage,
-  useRepoView,
-  type CollectionPage as CollectionView,
-  type Frozen,
-  type Projection,
-} from '#/place'
+import { refusalMessage, useRepoView } from '#/place'
 
 type FileItem = Extract<CollectionItem, { type: 'file' }>
 
@@ -258,48 +254,16 @@ export function CollectionPage({
   const held = useHeldView(live)
   const isFetching = held.fetching
   const creating = usePendingCreations(params.branch, collection)
+  const moving = usePendingPathChanges(params.branch, params.name)
   const page = useMemo(() => {
     const rows = held.value
       ? collectionRows(collection, held.value.items)
       : { contents: [], parseErrorPaths: [] }
-    return { ...rows, contents: withCreations(rows.contents, creating) }
-  }, [held.value, collection, creating])
-
-  /** Previews a change of one row of the shown page; the Repo's reply reconciles it. */
-  const projectRows = useCallback(
-    (
-      change: (
-        items: Frozen<CollectionView>['items'],
-      ) => Frozen<CollectionView>['items'],
-    ) =>
-      live.status === 'ready'
-        ? (projection: Projection) => {
-            const items = change(live.value.items)
-            projection.value(live.subscription, {
-              tag: 'Ok',
-              value: {
-                items: items as CollectionView['items'],
-                total:
-                  live.value.total -
-                  BigInt(live.value.items.length - items.length),
-              },
-            })
-          }
-        : undefined,
-    [live],
-  )
-  const withoutPath = (path: string) =>
-    projectRows((items) =>
-      items.filter((item) => item.tag !== 'Entry' || item.values[0] !== path),
-    )
-  const renamedPath = (path: string) => (destination: string) =>
-    projectRows((items) =>
-      items.map((item) =>
-        item.tag === 'Entry' && item.values[0] === path
-          ? { tag: 'Entry', values: [destination, item.values[1]] }
-          : item,
-      ),
-    )!
+    return {
+      ...rows,
+      contents: withCreations(withPathChanges(rows.contents, moving), creating),
+    }
+  }, [held.value, collection, creating, moving])
 
   const currentDirectory = search.path ?? collection.rootPath
   const creatorHref = useCallback(
@@ -375,9 +339,6 @@ export function CollectionPage({
         { branch: params.branch, name: params.name, path: entry.path },
         entry.sha,
         { newPath },
-        undefined,
-        undefined,
-        renamedPath(entry.path),
       )
       if (
         result === null ||
@@ -424,9 +385,6 @@ export function CollectionPage({
         { branch: params.branch, name: params.name, path: renaming.path },
         renaming.sha,
         renamedFilename.trim(),
-        undefined,
-        undefined,
-        renamedPath(renaming.path),
       )
       if (renamed !== null) setRenaming(undefined)
     } catch {
@@ -442,9 +400,6 @@ export function CollectionPage({
       await entryActions.remove(
         { branch: params.branch, name: params.name, path: deleting.path },
         deleting.sha,
-        undefined,
-        undefined,
-        withoutPath(deleting.path),
       )
       setDeleting(undefined)
     } catch {

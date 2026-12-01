@@ -1,7 +1,7 @@
 // Typed views and calls over `@hirsel/react` (docs/DESIGN.md §5.3). A view is one live
 // subscription per (entry, arguments), shared by every component that reads it; a read-set hit
-// on the Place re-runs it, so there is no cache to invalidate. A call is `useAction` with an
-// optional optimistic projection, which the Place's reply reconciles.
+// on the Place re-runs it, so there is no cache to invalidate. A call is `useAction`; what a page
+// shows before the reply it reads from the client's own queue of unanswered calls.
 import { usePlace, useAction, useLive, type Settled } from '@hirsel/react'
 import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
 import type { DirectoryCalls, DirectoryViews } from './directory-api'
@@ -10,13 +10,7 @@ import type { PagesPlace } from './places'
 import { useDirectoryPlace, useRepoPlace } from './providers'
 import type { RepoCalls, RepoViews } from './repo-api'
 import { lookup } from './sdk'
-import type {
-  DecodedSubscription,
-  Frozen,
-  Outcome,
-  Projection,
-  Result,
-} from './wire'
+import type { DecodedSubscription, Frozen, Outcome, Result } from './wire'
 
 type ViewMap = Record<string, { args: unknown; value: unknown }>
 type CallMap = Record<string, { args: unknown; reply: unknown }>
@@ -81,13 +75,8 @@ function useView<V>(
     : { status: 'refused', refusal: result.value as Frozen<Refusal>, retry }
 }
 
-export interface RunOptions {
-  /** Applied to the open subscriptions at once and rolled back if the call is refused. */
-  optimistic?: (projection: Projection) => void
-}
-
 export interface CallState<A, R> {
-  run(args: A, options?: RunOptions): Promise<Settled<R, Refusal>>
+  run(args: A): Promise<Settled<R, Refusal>>
   readonly busy: boolean
   readonly last: Settled<R, Refusal> | undefined
   clear(): void
@@ -95,22 +84,14 @@ export interface CallState<A, R> {
 
 function useCall<A, R>(own: PagesPlace, name: string): CallState<A, R> {
   const call = useCallback(
-    (args: A, options?: RunOptions): Promise<Outcome<Result<R, Refusal>>> => {
-      const entry = lookup(own.api.call, name)
-      const pending = entry(args)
-      return (
-        options?.optimistic
-          ? own.api.signals.preview(pending, options.optimistic)
-          : pending
-      ) as Promise<Outcome<Result<R, Refusal>>>
-    },
+    (args: A): Promise<Outcome<Result<R, Refusal>>> =>
+      lookup(own.api.call, name)(args) as Promise<Outcome<Result<R, Refusal>>>,
     [own, name],
   )
   const action = useAction(call)
   return useMemo(
     () => ({
-      run: (args: A, options?: RunOptions) =>
-        action.run(args, options) as Promise<Settled<R, Refusal>>,
+      run: (args: A) => action.run(args) as Promise<Settled<R, Refusal>>,
       busy: action.busy,
       last: action.last as Settled<R, Refusal> | undefined,
       clear: action.clear,
@@ -150,32 +131,46 @@ export const useRepoView = viewHook<RepoViews & ViewMap>(useRepoPlace)
 export const useRepoCall = callHook<RepoCalls & CallMap>(useRepoPlace)
 
 /**
- * The arguments of each `name` call to the current repository this tab sent and the Repo has
- * not answered, read from the client's own queue (CLIENT-SPEC §6). Re-read when the Repo
- * publishes, which is when a call settles; a page that mounts after the call reads it at once.
+ * The arguments of each `name` call this tab sent to the Place and it has not answered, read
+ * from the client's own queue (CLIENT-SPEC §6). Re-read when the Place publishes, which is when
+ * a call settles; a page that mounts after the call reads it at once.
  */
-export function usePendingRepoCalls<N extends keyof RepoCalls & string>(
-  name: N,
-): RepoCalls[N]['args'][] {
-  const { client } = useRepoPlace()
-  useSyncExternalStore(
-    useCallback(
-      (changed: () => void) =>
-        client.observe(() => {
-          published.set(client, (published.get(client) ?? 0) + 1)
-          changed()
-        }),
-      [client],
-    ),
-    () => published.get(client) ?? 0,
-  )
-  return client.pending('arguments').flatMap((intent) => {
-    const call = client.decodeIntent(intent)
-    return call?.path === `repo.${name}`
-      ? [call.args as RepoCalls[N]['args']]
-      : []
-  })
+function pendingHook<Calls extends CallMap>(
+  usePlaceOf: () => PagesPlace,
+  program: 'directory' | 'repo',
+) {
+  return function usePendingCalls<N extends keyof Calls & string>(
+    name: N,
+  ): Calls[N]['args'][] {
+    const { client } = usePlaceOf()
+    useSyncExternalStore(
+      useCallback(
+        (changed: () => void) =>
+          client.observe(() => {
+            published.set(client, (published.get(client) ?? 0) + 1)
+            changed()
+          }),
+        [client],
+      ),
+      () => published.get(client) ?? 0,
+    )
+    return client.pending('arguments').flatMap((intent) => {
+      const call = client.decodeIntent(intent)
+      return call?.path === `${program}.${name}`
+        ? [call.args as Calls[N]['args']]
+        : []
+    })
+  }
 }
+
+export const usePendingDirectoryCalls = pendingHook<DirectoryCalls & CallMap>(
+  useDirectoryPlace,
+  'directory',
+)
+export const usePendingRepoCalls = pendingHook<RepoCalls & CallMap>(
+  useRepoPlace,
+  'repo',
+)
 
 /** How many publications each client has made, so a pending read re-runs after each. */
 const published = new WeakMap<object, number>()

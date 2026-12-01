@@ -14,7 +14,6 @@ import {
 import { Button } from '#/components/ui/button'
 import { useRouter } from '@tanstack/react-router'
 import { useRepoOperation } from '#/features/repository/use-repo-operation'
-import type { Projection } from '#/place'
 import type { DraftSession } from '#/features/drafts/draft-session'
 
 // Delete, rename and move of one entry as Repo calls (docs/DESIGN.md §2.5). The Repo moves or
@@ -27,7 +26,6 @@ export interface FileCoordinates {
   path: string
 }
 type Draft = Pick<DraftSession<unknown>, 'flush'>
-type Optimistic = (projection: Projection) => void
 
 export function useEntryActions() {
   const { t: _t } = useUiMessages()
@@ -121,7 +119,6 @@ export function useEntryActions() {
     sha: string,
     href?: string,
     draft?: Draft,
-    optimistic?: Optimistic,
   ) {
     const origin = router.state.location.href
     await draft?.flush()
@@ -132,7 +129,6 @@ export function useEntryActions() {
         file: { path: coordinates.path, sha: { hex: sha } },
       },
       {
-        optimistic,
         failureMessage: _t({
           message: 'Could not complete the file operation.',
         }),
@@ -148,7 +144,6 @@ export function useEntryActions() {
     request: { filename?: string; newPath?: string },
     hrefBase?: string,
     draft?: Draft,
-    optimistic?: (destination: string) => Optimistic,
   ) {
     const directory = coordinates.path.split('/').slice(0, -1).join('/')
     const requested =
@@ -168,7 +163,6 @@ export function useEntryActions() {
       new_path: destination,
     }
     const options = {
-      optimistic: optimistic?.(destination),
       failureMessage: _t({
         message: 'Could not complete the file operation.',
       }),
@@ -193,8 +187,7 @@ export function useEntryActions() {
     filename: string,
     hrefBase?: string,
     draft?: Draft,
-    optimistic?: (destination: string) => Optimistic,
-  ) => changePath(coordinates, sha, { filename }, hrefBase, draft, optimistic)
+  ) => changePath(coordinates, sha, { filename }, hrefBase, draft)
   return {
     remove,
     changeName,

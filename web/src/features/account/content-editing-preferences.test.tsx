@@ -13,7 +13,7 @@ import { toast } from '#/lib/notifications'
 import type { Root } from 'react-dom/client'
 
 // The Directory as the page sees it: the `account_settings` view's state and
-// `account.preferences` (the Place applies and rolls back the optimistic image itself).
+// `account.preferences`, with no call left unanswered.
 const api = vi.hoisted(() => ({
   view: { status: 'pending' } as Record<string, unknown>,
   save: vi.fn(),
@@ -26,6 +26,7 @@ const settings = (tag: string) => ({
 vi.mock('#/place', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   useDirectoryView: () => api.view,
+  usePendingDirectoryCalls: () => [],
   useDirectoryCall: (name: string) => ({
     busy: false,
     run: async (args: {

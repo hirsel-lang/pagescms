@@ -5,7 +5,8 @@
 //     useDirectoryCall('account.update').run({...})         Settled<reply, Refusal>
 //     <RepoProvider owner repo pending failed>              one Repo per repository route
 //       useRepoView('collection', {branch, name, ...})      ViewState: pending | ready | refused | ended
-//       useRepoCall('entry.save').run(args, {optimistic})
+//       useRepoCall('entry.save').run(args)                Settled<reply, Refusal>
+//       usePendingRepoCalls('entry.delete')                 the arguments still unanswered
 //       <InDirectory>…</InDirectory>                        Directory views inside a repository page
 //
 // Entries are named by path (`account.update`), take one record argument, and answer
@@ -31,12 +32,12 @@ export {
   refusalMessage,
   useDirectoryCall,
   useDirectoryView,
+  usePendingDirectoryCalls,
   usePendingRepoCalls,
   useRepoCall,
   useRepoView,
   useRepoRead,
   type CallState,
-  type RunOptions,
   type ViewState,
 } from './hooks'
 export * from './iface'
@@ -64,11 +65,4 @@ export {
 } from './providers'
 export { readSession, refreshSession } from './session'
 export type * from './repo-api'
-export {
-  maybe,
-  some,
-  type Frozen,
-  type Option,
-  type Projection,
-  type Result,
-} from './wire'
+export { maybe, some, type Frozen, type Option, type Result } from './wire'
