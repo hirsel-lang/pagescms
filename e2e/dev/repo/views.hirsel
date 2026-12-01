@@ -193,28 +193,13 @@ pub fn entry_path(tx: store.Tx, t: main.Tables, branch: String, e: iface.EntryId
 }
 
 // ---- collection, media, references --------------------------------------------------------
-pub type CollectionArgs: codec + send {
-    branch: String,
-    name: String,
-    folder: String,
-    locale: Option[String],
-    search: String,
-    sort: String,
-    dir: iface.Order,
-    page: u32,
-    size: u32
-}
-
-fn collection(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CollectionArgs) ->
-    Result[runner.Answer[Result[repo_kernel.CollectionPage, iface.Refusal]], Capacity] {
+fn collection(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+    take a: repo_kernel.CollectionArgs) -> Result[runner.Answer[Result[repo_kernel.CollectionPage,
+    iface.Refusal]], Capacity] {
     if let Error(take why) = who_of(tx, t, caller) {
         return answer(Error(take why))
     }
-    let CollectionArgs(branch: take branch, name: take name, folder: take folder, locale: _,
-        search: take search, sort: take sort, dir: take dir, page: page, size: size) = take a
-    let args = repo_kernel.CollectionArgs(branch: take branch, name: take name, folder: take folder,
-        search: take search, sort: take sort, dir: take dir, page: page, size: size)
-    answer(match repo_kernel.collection_page(tx, t.k.deps.mirror, IMAGE_MAX, args) {
+    answer(match repo_kernel.collection_page(tx, t.k.deps.mirror, IMAGE_MAX, a) {
         Ok(take found) => Ok(take found),
         Error(take f) => Error(fault(take f)),
     })
