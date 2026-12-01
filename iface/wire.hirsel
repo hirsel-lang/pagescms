@@ -138,12 +138,14 @@ pub type ActionContext: codec + send {
     data: List[ActionInputValue]
 }
 
-/// A workflow dispatch. `run_key` is the `action_runs` key the result is written to.
+/// A workflow dispatch. `run_key` is the `action_runs` key the result is written to and
+/// `inputs` the values of the action's fields as the caller filled them in.
 pub type ActionAsk: codec + send {
     run_key: String,
     workflow: String,
     ref_name: String,
-    context: ActionContext
+    context: ActionContext,
+    inputs: List[ActionInputValue]
 }
 
 /// The call that enqueued the op. Every kind but the last two is one commit of `files`.

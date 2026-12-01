@@ -851,7 +851,18 @@ pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, ask: NewOp) -> Result[
     Ok(Out(reply: iface.OpId(n: op), effects: ob_queue_op(op)))
 }
 
-/// `action.run`: records the run as `Dispatching` and enqueues its workflow dispatch.
+/// The name a run shows for who started it: their name, or their email when they have none.
+fn ob_run_actor(who: Who) -> iface.RunActor {
+    let name = if string.byte_len(who.name) == 0 {
+        string.from(who.email.lower)
+    } else {
+        string.from(who.name)
+    }
+    iface.RunActor(name: take name, email: Some(string.from(who.email.lower)))
+}
+
+/// `action.run`: records the run as `Dispatching`, with who started it and the inputs they
+/// gave, and enqueues its workflow dispatch.
 pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, action_name: String,
     ask: iface.ActionAsk) -> Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
@@ -863,7 +874,7 @@ pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, ac
         ref_name: string.from(ask.ref_name), workflow: string.from(ask.workflow),
         workflow_run_id: None, action_name: string.from(action_name), context: clone(ask.context),
         status: Dispatching, conclusion: None, html_url: None, triggered_by: clone(uid),
-        failure: None, created_ms: now, updated_ms: now)))?
+        actor: ob_run_actor(a), inputs: clone(ask.inputs), failure: None, created_ms: now, updated_ms: now)))?
     let op = ob_insert_op(mut tx, t, now, a, ActionRun(clone(ask)), ask.ref_name, "", 0)?
     Ok(Out(reply: iface.OpId(n: op), effects: ob_queue_op(op)))
 }

@@ -230,6 +230,12 @@ pub type ActivityRow: codec + send {
 }
 
 /// `action_runs[run_key]`. Indexes `by_run_id` unique, `by_context`.
+/// Who started a run, as they were named then: the row outlives the admission.
+pub type RunActor: codec + send {
+    name: String,
+    email: Option[String]
+}
+
 pub type ActionRunRow: codec + send {
     ref_name: String,
     workflow: String,
@@ -240,6 +246,8 @@ pub type ActionRunRow: codec + send {
     conclusion: Option[String],
     html_url: Option[String],
     triggered_by: Uid,
+    actor: RunActor,
+    inputs: List[ActionInputValue],
     failure: Option[String],
     created_ms: u64,
     updated_ms: u64

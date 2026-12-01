@@ -281,7 +281,7 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `outbox_files` | `(op, file_no)` | `path`, `base?` (the blob the author saw; absent asserts the path does not exist), `change` (`Put(parts, size)`/`Remove`/`MoveFrom(old_path)`) | `by_path (path, op)` |
 | `outbox_parts` | `(op, file_no, n)` | ≤ 32 KiB of submitted content | — |
 | `activity` | `(branch, occurred_at, id)`; branch `""` is repo-wide | `kind`, `area`, `subject` (upstream's `resource`, a reserved word in Hirsel), `path`, `previous_path?`, `actor`, `actor_image`, `actor_id`, `title`, `commit_sha?`, `origin` | — |
-| `action_runs` | run key | `ref`, `workflow`, `workflow_run_id?`, `action_name`, context, `status`, `conclusion?`, `html_url?`, `triggered_by`, `failure?`, timestamps | `by_run_id` unique; `by_context` |
+| `action_runs` | run key | `ref`, `workflow`, `workflow_run_id?`, `action_name`, context, `status`, `conclusion?`, `html_url?`, `triggered_by`, `actor` (name and email when started), `inputs`, `failure?`, timestamps | `by_run_id` unique; `by_context` |
 | `seen` | `(kind, key)` | The committed reply of a Directory entry, returned to a retry: delivery ids, `(uid, version)`, mirror batch ids, leases | — |
 
 Mirror notes (K4): a tree node whose path is over 1,024 bytes or whose sha is over 64 hex characters is not mirrored. A mirror batch is idempotent by `(target, seq)` against the staged row and takes no `seen` row. `MirrorSeal` always leaves the branch `Fresh(target)`; a newer head re-queues a sync through `ingest`.

@@ -1933,7 +1933,7 @@ fn rf_run(mut tx: store.Tx, t: RdSimTables, now: u64, key: String, action: Strin
     let _ = repo_kernel.action_run(mut tx, t.k, now, rd_uid_of(0), action, iface.ActionAsk(
         run_key: string.from(key), workflow: string.from(workflow), ref_name: rd_branch(),
         context: iface.ActionContext(kind: take kind, name: clone(on), path: None,
-        data: list.new())))?
+        data: list.new()), inputs: list.new()))?
     Ok(())
 }
 
