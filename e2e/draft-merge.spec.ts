@@ -569,7 +569,7 @@ test("draft badge opens local save details and discards without recreating the d
     details.getByRole("button", { name: "Discard draft" }),
   ).toBeFocused();
   await expect(details).toContainText(
-    "Last saved in this browser 4 minutes ago.",
+    "Last saved 4 minutes ago.",
   );
   await expect(details).toContainText(
     "These changes haven’t been saved to your project.",

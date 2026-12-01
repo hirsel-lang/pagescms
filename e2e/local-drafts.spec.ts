@@ -7,11 +7,11 @@ const entry =
 test.setTimeout(60_000);
 
 // The draft is stored in the Repo (docs/DESIGN.md §5.5): another tab of the same user opening the
-// same address shows it once the badge reports it stored.
+// same address shows it once the badge reports it stored (behind an open dialog, too).
 async function expectDraft(page: Page, text: string) {
   await expect(
-    page.getByRole("button", { name: /^Local draft:/ }),
-  ).toBeVisible();
+    page.getByRole("button", { name: /^Local draft:/, includeHidden: true }),
+  ).toBeAttached();
   const other = await page.context().newPage();
   try {
     await other.goto(page.url());
@@ -392,6 +392,15 @@ test("a draft based on a missing file cannot overwrite a file that appeared late
     .getByRole("list", { name: "Local drafts" })
     .getByRole("link")
     .click();
+  // The Repo keeps the draft in conflict, so resuming it reopens the review with the draft intact.
+  const review = page.getByRole("dialog", { name: "Some changes need your review" });
+  await expect(
+    review
+      .getByRole("group", { name: "Title: Your changes" })
+      .getByRole("textbox", { name: "Title" }),
+  ).toHaveValue("Draft from before the file existed");
+  await page.keyboard.press("Escape");
+  await expect(review).toHaveCount(0);
   await expect(title).toHaveValue("Draft from before the file existed");
   await page.getByRole("button", { name: /^Local draft:/ }).click();
   await page

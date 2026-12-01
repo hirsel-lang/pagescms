@@ -42,7 +42,7 @@ for (const width of [320, 390, 1280]) {
       name: "Local draft",
       exact: true,
     });
-    await expect(normal).toContainText("Last saved in this browser");
+    await expect(normal).toContainText(/^Local draftLast saved .+ ago\./);
     await expect(
       normal.getByRole("button", { name: "Download draft" }),
     ).toBeEnabled();

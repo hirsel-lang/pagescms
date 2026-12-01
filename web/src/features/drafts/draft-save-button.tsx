@@ -198,7 +198,8 @@ export function DraftBadge({
   busy?: boolean
   disabled?: boolean
 }) {
-  return (draft.dirty && draft.savedAt !== null) || Boolean(draft.error) ? (
+  // A stored draft keeps its badge until the Repo removes it, even once the text is back at the branch's.
+  return draft.savedAt !== null || Boolean(draft.error) ? (
     <DraftDetails draft={draft} busy={busy} disabled={disabled} />
   ) : null
 }

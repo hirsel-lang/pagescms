@@ -253,6 +253,11 @@ export class DraftSession<T> {
     this.set({ value: next, ...(this.state.error ? {} : { status: '' }) })
     clearTimeout(this.timer)
     if (this.state.error) return
+    // Back at the branch's text: remove the stored draft now, so a reload cannot bring it back.
+    if (!this.state.dirty && this.state.rev !== 0n) {
+      void this.flush().catch(() => {})
+      return
+    }
     this.timer = setTimeout(() => {
       void this.flush().catch(() => {})
     }, DRAFT_PUT_DELAY_MS)
