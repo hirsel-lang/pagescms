@@ -17,6 +17,7 @@ import {
   mediaParent,
   useMediaOperations,
 } from './media-mutations'
+import { mediaScope, useMediaJobs } from './media-jobs'
 import { MEDIA_PAGE_SIZE, useMediaDirectory } from './media-data'
 import { readMediaView, saveMediaView } from './media-view'
 import {
@@ -219,14 +220,14 @@ export function MediaBrowser({
     query,
     extensions,
   )
-  const operations = useMediaOperations(coordinates.name, folderView.view)
+  const operations = useMediaOperations(coordinates.name)
   const upload = useMediaUpload(coordinates.name)
-  const { canReplaceMedia } = useRepository()
+  const { canReplaceMedia, repoId, branch } = useRepository()
+  const jobs = useMediaJobs(mediaScope(repoId, branch, coordinates.name))
   // While the next folder or page loads, the previous one stays on screen (inert).
   const shown = useRef<MediaDirectoryData | undefined>(undefined)
   if (folderView.data) shown.current = folderView.data
   const data = folderView.data ?? shown.current
-  const placeholder = !folderView.data && Boolean(data)
   const loadError =
     folderView.view.status === 'refused'
       ? new RepoOpenError(
@@ -236,7 +237,15 @@ export function MediaBrowser({
       : folderView.view.status === 'ended'
         ? new Error('The repository closed')
         : undefined
-  const retry = () => window.location.reload()
+  // A failed load leaves the previous folder on screen but usable, so its retry can be reached.
+  const placeholder = !folderView.data && Boolean(data) && !loadError
+  const retry = () => {
+    if (
+      folderView.view.status === 'refused' ||
+      folderView.view.status === 'ended'
+    )
+      folderView.view.retry()
+  }
   const mounted = useRef(false)
   const currentView = useRef('')
   useEffect(() => {
@@ -255,12 +264,6 @@ export function MediaBrowser({
   const [moveEntry, setMoveEntry] = useState<MediaEntry | null>(null)
   const uploadInputRef = useRef<HTMLInputElement>(null)
   const sensors = useSensors(useSensor(PointerSensor, pointerSensorOptions))
-  /** Files on their way up, by directory; a row leaves once its upload settles. */
-  const [uploads, setUploads] = useState<
-    { id: string; directory: string; file: File }[]
-  >([])
-  /** The entries a call is changing, with the label their row shows. */
-  const [working, setWorking] = useState<Record<string, string>>({})
   const folderPending = !folderView.data && !loadError
   const manifestUnavailable = Boolean(loadError) && !data
   const configuredLabel = data?.media.defaultLabel
@@ -287,32 +290,66 @@ export function MediaBrowser({
     coordinates.name,
     directoryPath,
   ])
-  const uploading = uploads.some((item) => item.directory === directoryPath)
+  const uploading = jobs.some(
+    (job) => job.kind === 'upload' && job.directory === directoryPath,
+  )
+  /** The label of each row a pending job is changing; a deleted row is hidden instead. */
   const pending = useMemo(() => {
-    const result = new Map<string, string>(Object.entries(working))
-    for (const item of uploads)
-      result.set(`__pending__/${item.id}`, _t({ message: 'Uploading…' }))
+    const result = new Map<string, string>()
+    for (const job of jobs) {
+      if (job.kind === 'upload')
+        result.set(`__pending__/${job.id}`, _t({ message: 'Uploading…' }))
+      if (job.kind === 'folder')
+        result.set(`__pending__/${job.id}`, _t({ message: 'Creating…' }))
+      if (job.kind === 'rename')
+        result.set(job.path, _t({ message: 'Renaming…' }))
+      if (job.kind === 'move') result.set(job.path, _t({ message: 'Moving…' }))
+    }
     return result
-  }, [uploads, working, mediaI18n])
+  }, [jobs, mediaI18n])
   const entries = useMemo(
     () =>
       folderPending || !data
         ? []
         : [
-            ...data.entries,
-            ...uploads
-              .filter((item) => item.directory === directoryPath)
-              .map((item): MediaEntry => ({
-                id: `__pending__/${item.id}`,
-                path: `__pending__/${item.id}`,
-                type: 'file',
-                name: item.file.name,
-                sha: null,
-                size: item.file.size,
-                contentType: item.file.type,
-              })),
+            ...jobs.flatMap((job): MediaEntry[] =>
+              job.kind === 'folder' && job.directory === directoryPath
+                ? [
+                    {
+                      id: `__pending__/${job.id}`,
+                      path: `__pending__/${job.id}`,
+                      type: 'dir',
+                      name: job.path.split('/').at(-1) ?? job.path,
+                      sha: null,
+                      size: null,
+                      contentType: null,
+                    },
+                  ]
+                : [],
+            ),
+            ...data.entries.filter(
+              (entry) =>
+                !jobs.some(
+                  (job) => job.kind === 'delete' && job.path === entry.path,
+                ),
+            ),
+            ...jobs.flatMap((job): MediaEntry[] =>
+              job.kind === 'upload' && job.directory === directoryPath
+                ? [
+                    {
+                      id: `__pending__/${job.id}`,
+                      path: `__pending__/${job.id}`,
+                      type: 'file',
+                      name: job.file.name,
+                      sha: null,
+                      size: job.file.size,
+                      contentType: job.file.type,
+                    },
+                  ]
+                : [],
+            ),
           ],
-    [folderPending, data, uploads, directoryPath],
+    [folderPending, data, jobs, directoryPath],
   )
   const total = data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / MEDIA_PAGE_SIZE))
@@ -330,9 +367,15 @@ export function MediaBrowser({
   const canMove = manage && Boolean(data) && !folderPending
   const canRename = manage && Boolean(data)
   const canDelete = manage && Boolean(data)
-  const creatingFolder = Boolean(working[`__folder__/${directoryPath}`])
-  const renaming = Boolean(renameEntry && working[renameEntry.path])
-  const deleting = Boolean(deleteEntry && working[deleteEntry.path])
+  const creatingFolder = jobs.some(
+    (job) => job.kind === 'folder' && job.directory === directoryPath,
+  )
+  const changingEntry = (kind: 'rename' | 'delete', entry: MediaEntry | null) =>
+    Boolean(
+      entry && jobs.some((job) => job.kind === kind && job.path === entry.path),
+    )
+  const renaming = changingEntry('rename', renameEntry)
+  const deleting = changingEntry('delete', deleteEntry)
 
   const navigate = useCallback(
     (next: string) => {
@@ -379,26 +422,13 @@ export function MediaBrowser({
   function sameView(origin: string) {
     return mounted.current && currentView.current === origin
   }
-  /** Runs `change` with `key`'s row labelled `label`; answers whether it went through. */
-  async function changing(
-    key: string,
-    label: string,
-    change: () => Promise<unknown>,
-  ) {
-    setWorking((current) => ({ ...current, [key]: label }))
+  /** Answers whether `change` went through; the operation reports its own failure. */
+  async function wentThrough(change: Promise<unknown>) {
     try {
-      await change()
+      await change
       return true
     } catch {
-      // The operation reported its failure.
       return false
-    } finally {
-      if (mounted.current)
-        setWorking((current) => {
-          const next = { ...current }
-          delete next[key]
-          return next
-        })
     }
   }
   function reportCopyConflict(cause: unknown, destination: string) {
@@ -419,18 +449,6 @@ export function MediaBrowser({
     )
     if (!canUpload || uploading || !values.length) return
     const origin = currentView.current
-    const rows = values.map((file) => ({
-      id: crypto.randomUUID() as string,
-      directory: directoryPath,
-      file,
-    }))
-    const settle = (index: number) => {
-      if (mounted.current)
-        setUploads((current) =>
-          current.filter((item) => item.id !== rows[index].id),
-        )
-    }
-    setUploads((current) => [...current, ...rows])
     try {
       const paths = await upload({
         resolveConflict: conflict.resolveConflict,
@@ -444,15 +462,12 @@ export function MediaBrowser({
                 },
               }
             : undefined,
-        notificationId: rows[0].id,
+        notificationId: crypto.randomUUID(),
         extensions,
         rename: data?.media.rename,
         isActive: () => mounted.current,
         files: values,
         path: directoryPath,
-        onFailed: (_file, index) => settle(index),
-        onSkipped: settle,
-        onUploaded: (_result, _file, index) => settle(index),
       })
       if (paths.length && sameView(origin)) {
         if (onSelectMany) onSelectMany(paths)
@@ -467,22 +482,16 @@ export function MediaBrowser({
         if (onSelectMany) onSelectMany(cause.paths)
         else if (onSelect) cause.paths.forEach(onSelect)
       }
-    } finally {
-      if (mounted.current)
-        setUploads((current) => current.filter((item) => !rows.includes(item)))
     }
   }
   async function createFolder() {
     const filename = folderName.trim()
     if (!canCreateDirectory || !filename || creatingFolder) return
     const origin = currentView.current
-    const created = await changing(
-      `__folder__/${directoryPath}`,
-      _t({ message: 'Creating…' }),
-      () =>
-        operations.createFolder(
-          [directoryPath, filename].filter(Boolean).join('/'),
-        ),
+    const created = await wentThrough(
+      operations.createFolder(
+        [directoryPath, filename].filter(Boolean).join('/'),
+      ),
     )
     if (created && sameView(origin)) {
       setFolderName('')
@@ -498,14 +507,11 @@ export function MediaBrowser({
       .filter(Boolean)
       .join('/')
     let copied = false
-    const renamed = await changing(
-      entry.path,
-      _t({ message: 'Renaming…' }),
-      () =>
-        operations.rename(entry, destination).catch((cause: unknown) => {
-          copied = reportCopyConflict(cause, destination)
-          throw cause
-        }),
+    const renamed = await wentThrough(
+      operations.rename(entry, destination).catch((cause: unknown) => {
+        copied = reportCopyConflict(cause, destination)
+        throw cause
+      }),
     )
     if ((renamed || copied) && sameView(origin)) {
       if (dialogFilePath.current === entry.path)
@@ -517,11 +523,7 @@ export function MediaBrowser({
     const entry = deleteEntry
     if (!canDelete || !entry?.sha || deleting) return
     const origin = currentView.current
-    const removed = await changing(
-      entry.path,
-      _t({ message: 'Deleting…' }),
-      () => operations.remove(entry),
-    )
+    const removed = await wentThrough(operations.remove(entry))
     if (removed && sameView(origin)) setDeleteEntry(null)
   }
   async function move(entry: MediaEntry, destination: string) {
@@ -538,7 +540,7 @@ export function MediaBrowser({
     const newPath = [destination, entry.name].filter(Boolean).join('/')
     const origin = currentView.current
     let copied = false
-    const moved = await changing(entry.path, _t({ message: 'Moving…' }), () =>
+    const moved = await wentThrough(
       operations.move(entry, newPath).catch((cause: unknown) => {
         copied = reportCopyConflict(cause, newPath)
         throw cause
@@ -689,7 +691,7 @@ export function MediaBrowser({
           <TableErrorRow
             colSpan={3}
             message={
-              data
+              folderView.data
                 ? _t({
                     message:
                       'Could not refresh media. The displayed results may be out of date.',

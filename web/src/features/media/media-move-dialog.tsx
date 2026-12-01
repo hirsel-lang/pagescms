@@ -36,6 +36,7 @@ export function MediaMoveDialog({
 }) {
   const source = mediaParent(entry.path)
   const [path, setPath] = useState<string | null>(source)
+  const [loaded, setLoaded] = useState(false)
   const filename = entry.name
 
   return (
@@ -61,6 +62,7 @@ export function MediaMoveDialog({
             label={label}
             selected={path}
             onSelect={setPath}
+            onSelectedLoaded={setLoaded}
           />
         </div>
         <DialogFooter>
@@ -68,7 +70,7 @@ export function MediaMoveDialog({
             <Trans>Cancel</Trans>
           </Button>
           <Button
-            disabled={moving || path === null || path === source}
+            disabled={moving || path === null || path === source || !loaded}
             aria-busy={moving}
             onClick={() => path !== null && onMove(path)}
           >

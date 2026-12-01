@@ -3,7 +3,7 @@
 // on the Place re-runs it, so there is no cache to invalidate. A call is `useAction` with an
 // optional optimistic projection, which the Place's reply reconciles.
 import { usePlace, useAction, useLive, type Settled } from '@hirsel/react'
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import type { DirectoryCalls, DirectoryViews } from './directory-api'
 import type { Refusal } from './iface'
 import type { PagesPlace } from './places'
@@ -28,8 +28,8 @@ export type ViewState<V> =
       value: Frozen<V>
       subscription: DecodedSubscription<Result<V, Refusal>>
     }
-  | { status: 'refused'; refusal: Frozen<Refusal> }
-  | { status: 'ended' }
+  | { status: 'refused'; refusal: Frozen<Refusal>; retry(): void }
+  | { status: 'ended'; retry(): void }
 
 /** A stable text for view arguments: object keys sorted, `bigint` and bytes spelled out. */
 export function argumentKey(value: unknown): string {
@@ -56,23 +56,29 @@ function useView<V>(
     throw new Error(
       `The view ${name} is read under the wrong Place provider (wrap it in <InDirectory> or a <RepoProvider>)`,
     )
-  const snapshot = useLive(`${name}:${argumentKey(args)}`, (changed) => {
-    const subscribe = lookup(own.api.subscribeDecoded, name) as (
-      a: unknown,
-    ) => DecodedSubscription<Result<V, Refusal>>
-    return own.api.signals.track(subscribe(args), changed)
-  })
+  // A retry asks again on a new subscription; the refused or ended one is let go.
+  const [attempt, setAttempt] = useState(0)
+  const retry = useCallback(() => setAttempt((n) => n + 1), [])
+  const snapshot = useLive(
+    `${name}:${argumentKey(args)}#${attempt}`,
+    (changed) => {
+      const subscribe = lookup(own.api.subscribeDecoded, name) as (
+        a: unknown,
+      ) => DecodedSubscription<Result<V, Refusal>>
+      return own.api.signals.track(subscribe(args), changed)
+    },
+  )
   const subscription = snapshot.handle
   if (!subscription) return { status: 'pending' }
   const access = subscription.value()
   if (access.tag !== 'Ready')
     return access.tag === 'Pending'
       ? { status: 'pending' }
-      : { status: 'ended' }
+      : { status: 'ended', retry }
   const result = access.value as Frozen<Result<V, Refusal>>
   return result.tag === 'Ok'
     ? { status: 'ready', value: result.value as Frozen<V>, subscription }
-    : { status: 'refused', refusal: result.value as Frozen<Refusal> }
+    : { status: 'refused', refusal: result.value as Frozen<Refusal>, retry }
 }
 
 export interface RunOptions {

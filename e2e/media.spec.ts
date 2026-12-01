@@ -21,7 +21,7 @@ function upload(request: Request) {
 test('a failed media load shows an error state and retries', async ({
   page,
 }, testInfo) => {
-  const lost = wire.intercept('reads')
+  const lost = wire.intercept('media/list')
   await page.goto('/github/pagescms/fixture/main/media/default')
   lost.fail()
   const error = page.getByRole('alert')
@@ -54,7 +54,7 @@ test('a failed media list load keeps the table and retries', async ({
   await page.goto('/github/pagescms/fixture/main/media/default')
   await expect(page.getByText('hero.svg', { exact: true })).toBeVisible()
   await page.getByRole('radio', { name: 'List view' }).click()
-  const lost = wire.intercept('reads')
+  const lost = wire.intercept('media/list')
   await page.getByRole('button', { name: 'Library', exact: true }).click()
   lost.fail()
   const table = page.locator('table').first()
@@ -80,7 +80,7 @@ test('a failed image picker load centers the error and retries', async ({
   await editor.locator('p').first().click()
   await editor.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End')
   await editor.pressSequentially('Image')
-  const lost = wire.intercept('reads')
+  const lost = wire.intercept('media/list')
   await page.getByRole('button', { name: 'Image', exact: true }).click()
   lost.fail()
   const picker = page.getByRole('dialog', { name: 'Choose an image' })
@@ -135,9 +135,11 @@ test('shows media loading immediately after a sidebar click', async ({
   page,
 }) => {
   await page.goto('/github/pagescms/fixture/main')
+  const link = page.getByRole('link', { name: 'Media', exact: true })
+  await expect(link).toBeVisible()
   const held = wire.hold()
   try {
-    await page.getByRole('link', { name: 'Media', exact: true }).click()
+    await link.click()
     await expect(
       page.locator('[data-slot="skeleton"].aspect-video').first(),
     ).toBeVisible({ timeout: 500 })
@@ -303,7 +305,7 @@ test('keeps the file in place when a destination cannot load and lets the user r
   await page.getByRole('button', { name: 'Actions for hero.svg' }).click()
   await page.getByRole('menuitem', { name: 'Move to…' }).click()
   const dialog = page.getByRole('dialog', { name: 'Move hero.svg' })
-  const lost = wire.intercept('reads')
+  const lost = wire.intercept('media/list')
   await dialog.getByRole('treeitem', { name: 'Library' }).click()
   lost.fail()
   await expect(dialog.getByRole('alert')).toHaveText('Could not load media.')

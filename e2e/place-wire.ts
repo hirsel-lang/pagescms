@@ -1,134 +1,239 @@
-import type { Page, WebSocketRoute } from '@playwright/test'
+import type { Page, WebSocketRoute } from "@playwright/test";
 
-import { Frame as Frames } from '../web/src/place/sdk/client/protocol/frame.js'
+import { Frame as Frames } from "../web/src/place/sdk/client/protocol/frame.js";
+import { want as directoryWants } from "../web/src/place/sdk/directory/entries.js";
+import {
+  Args25 as MediaListArgs,
+  Args26 as MediaFolderArgs,
+  Args27 as MediaRenameArgs,
+  Args28 as MediaMoveArgs,
+  Args29 as MediaDeleteArgs,
+} from "../web/src/place/sdk/repo/codec.js";
+import { want as repoWants } from "../web/src/place/sdk/repo/entries.js";
 
 // The SPA reads every view and makes every call over a Place's wire (docs/DESIGN.md §2.6), so
 // a test that used to intercept `/api/*` requests controls the wire instead: it counts the
 // sockets a Place opened, and can hold or delay what the Place sends to the page.
 
-export const DIRECTORY_WIRE = /\/hirsel$/
-export const REPO_WIRE = /\/place\/[^/]+\/hirsel$/
+/**
+ * A Place's socket URL, its entries in the slot order its frames name them, and, per view or
+ * call a test can fail, how to turn its arguments into ones the Place refuses.
+ */
+export interface Place {
+  url: RegExp;
+  wants: readonly { identity: Uint8Array }[];
+  unservable: Record<string, (args: Uint8Array) => Uint8Array>;
+}
 
-type Frame = string | Buffer
+export const DIRECTORY_WIRE: Place = {
+  url: /\/hirsel$/,
+  wants: directoryWants,
+  unservable: {},
+};
+/**
+ * Arguments naming a media root no configuration declares, which the Repo refuses. The name
+ * keeps its length so the arguments keep their size: the page and the Place both count the
+ * bytes a call sends against the window, and a call that changed size would break that count.
+ */
+function unconfigured<K extends string, T extends Record<K, string>>(
+  codec: { encode(value: T): Uint8Array; decode(bytes: Uint8Array): T },
+  field: K,
+) {
+  return (args: Uint8Array) => {
+    const value = codec.decode(args);
+    return codec.encode({ ...value, [field]: "~".repeat(value[field].length) });
+  };
+}
 
-/** What `intercept` withholds: the page's calls, or its view subscriptions (reads). */
-export type Withheld = 'calls' | 'reads'
+export const REPO_WIRE: Place = {
+  url: /\/place\/[^/]+\/hirsel$/,
+  wants: repoWants,
+  unservable: {
+    "media/list": unconfigured(MediaListArgs, "name"),
+    "media/folder": unconfigured(MediaFolderArgs, "media"),
+    "media/rename": unconfigured(MediaRenameArgs, "media"),
+    "media/move": unconfigured(MediaMoveArgs, "media"),
+    "media/delete": unconfigured(MediaDeleteArgs, "media"),
+  },
+};
+
+/** The entry path in slot `slot` (`media/list` for `.../repo/media/list(...)`). */
+function entryPath(place: Place, slot: number): string {
+  const identity = place.wants[slot]?.identity;
+  if (!identity) return "";
+  const text = new TextDecoder().decode(identity);
+  return text
+    .slice(text.indexOf("/") + 1, text.indexOf("("))
+    .replace(/^[^/]+\//, "");
+}
+
+type Frame = string | Buffer;
 
 /** The SDK frame `frame` carries, when it decodes. */
 function decoded(frame: Frame): ReturnType<typeof Frames.decode> | undefined {
-  if (typeof frame === 'string') return undefined
+  if (typeof frame === "string") return undefined;
   try {
-    return Frames.decode(new Uint8Array(frame))
+    return Frames.decode(new Uint8Array(frame));
   } catch {
-    return undefined
+    return undefined;
   }
 }
+
+type Subscribe = Extract<
+  ReturnType<typeof Frames.decode>,
+  { tag: "Subscribe" }
+>;
+type Call = Extract<ReturnType<typeof Frames.decode>, { tag: "Call" }>;
 
 export interface PlaceWire {
   /** Sockets the page opened to this Place since the route was installed. */
-  readonly opened: number
+  readonly opened: number;
   /** Delays every frame the Place sends to the page by `ms` until set back to 0. */
-  delay(ms: number): void
+  delay(ms: number): void;
   /** Queues frames the Place sends until the returned `release` runs (in order). */
-  hold(): { release(): void }
+  hold(): { release(): void };
   /** Closes the open sockets as a dropped connection would. */
-  drop(): void
+  drop(): void;
   /**
-   * Withholds the page's calls (or, with `'reads'`, its view subscriptions) so what is asked
-   * now has not reached the Place: `forward` sends the withheld frames on. `fail` discards
-   * them: a withheld call ends unsettled as a lost request would (the sockets drop), and a
-   * withheld read is answered `Ended(Refused(Overloaded))`, as a Place that could not serve it.
+   * Withholds the page's calls (or, given an entry path such as `media/list`, its
+   * subscriptions to that view) so what is asked now has not reached the Place: `forward`
+   * sends the withheld frames on. `fail` makes them fail, the withheld ones or, when none was
+   * withheld yet, the next one. A failed frame reaches the Place with arguments it refuses;
+   * a call whose entry has no such arguments is lost instead (the sockets drop), which fails it
+   * only when the Place had granted it, since the SDK re-sends an ungranted call.
    */
-  intercept(what?: Withheld): { forward(): void; fail(): void }
+  intercept(view?: string): { forward(): void; fail(): void };
 }
 
 /** Proxies a Place's wire through the test so it can be observed and slowed. */
-export async function placeWire(page: Page, url: RegExp): Promise<PlaceWire> {
-  let opened = 0
-  let delayMs = 0
-  let held: [WebSocketRoute, Frame][] | undefined
+export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
+  let opened = 0;
+  let delayMs = 0;
+  let held: [WebSocketRoute, Frame][] | undefined;
+  // What `intercept` withholds: a view's subscriptions, or calls when `view` is undefined.
   let withheld:
-    | { what: Withheld; frames: [WebSocketRoute, (frame: Frame) => void, Frame][] }
-    | undefined
-  const sockets = new Set<WebSocketRoute>()
-  let chain = Promise.resolve()
+    { view?: string; frames: [(frame: Frame) => void, Frame][] } | undefined;
+  // What `fail` refuses next when nothing was withheld yet.
+  let failing: { view?: string } | undefined;
+  const sockets = new Set<WebSocketRoute>();
+  let chain = Promise.resolve();
   const deliver = (socket: WebSocketRoute, frame: Frame) => {
-    if (held) return void held.push([socket, frame])
-    const wait = delayMs
+    if (held) return void held.push([socket, frame]);
+    const wait = delayMs;
     chain = chain.then(async () => {
-      if (wait) await new Promise((resolve) => setTimeout(resolve, wait))
-      socket.send(frame)
-    })
-  }
-  await page.routeWebSocket(url, (socket) => {
-    opened++
-    sockets.add(socket)
-    const server = socket.connectToServer()
-    const send = (frame: Frame) => server.send(frame)
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+      socket.send(frame);
+    });
+  };
+  const dropAll = () => {
+    for (const socket of sockets)
+      void socket.close({ code: 1011, reason: "dropped" });
+  };
+  /** Whether `frame` asks what an intercept of `view` covers: a call, or a subscription to it. */
+  const covers = (frame: Frame, view: string | undefined) => {
+    const read = decoded(frame);
+    if (view === undefined)
+      return (
+        read?.tag === "Call" &&
+        read.values[0].length + read.values[1].length > 0
+      );
+    return (
+      read?.tag === "Subscribe" &&
+      entryPath(place, Number(read.values[1])) === view
+    );
+  };
+  /** Sends `frame` (one `covers` matched) with arguments the Place refuses. */
+  const refuse = (send: (frame: Frame) => void, frame: Frame) => {
+    const read = decoded(frame) as Subscribe | Call;
+    if (read.tag === "Subscribe") {
+      const [id, slot, args, opt] = read.values;
+      const view = entryPath(place, slot);
+      const refused = place.unservable[view](args);
+      return send(
+        Buffer.from(
+          Frames.encode({ tag: "Subscribe", values: [id, slot, refused, opt] }),
+        ),
+      );
+    }
+    // Recovered calls are `CallItem`s and unrecovered ones `LocalItem`s; both name a slot.
+    const [items, locals] = read.values;
+    const spoiler = (slot: number) => place.unservable[entryPath(place, slot)];
+    if (![...items, ...locals].every((item) => spoiler(item.slot)))
+      return dropAll();
+    const spoiled = <T extends { slot: number; arg: Uint8Array }>(item: T) => ({
+      ...item,
+      arg: spoiler(item.slot)!(item.arg),
+    });
+    send(
+      Buffer.from(
+        Frames.encode({
+          tag: "Call",
+          values: [items.map(spoiled), locals.map(spoiled)],
+        }),
+      ),
+    );
+  };
+  await page.routeWebSocket(place.url, (socket) => {
+    opened++;
+    sockets.add(socket);
+    const server = socket.connectToServer();
+    const send = (frame: Frame) => server.send(frame);
     socket.onMessage((frame) => {
-      const tag = withheld && decoded(frame)?.tag
-      if (withheld && tag === (withheld.what === 'reads' ? 'Subscribe' : 'Call'))
-        return void withheld.frames.push([socket, send, frame])
-      send(frame)
-    })
-    server.onMessage((frame) => deliver(socket, frame))
+      if (failing && covers(frame, failing.view)) {
+        failing = undefined;
+        return refuse(send, frame);
+      }
+      if (withheld && covers(frame, withheld.view))
+        return void withheld.frames.push([send, frame]);
+      send(frame);
+    });
+    server.onMessage((frame) => deliver(socket, frame));
     socket.onClose((code, reason) => {
-      sockets.delete(socket)
-      void server.close({ code, reason })
-    })
+      sockets.delete(socket);
+      void server.close({ code, reason });
+    });
     server.onClose((code, reason) => {
-      sockets.delete(socket)
-      void socket.close({ code, reason })
-    })
-  })
+      sockets.delete(socket);
+      void socket.close({ code, reason });
+    });
+  });
   return {
     get opened() {
-      return opened
+      return opened;
     },
     delay(ms) {
-      delayMs = ms
+      delayMs = ms;
     },
     hold() {
-      held ??= []
+      held ??= [];
       return {
         release() {
-          const frames = held ?? []
-          held = undefined
-          for (const [socket, frame] of frames) deliver(socket, frame)
+          const frames = held ?? [];
+          held = undefined;
+          for (const [socket, frame] of frames) deliver(socket, frame);
         },
-      }
+      };
     },
-    drop() {
-      for (const socket of sockets)
-        void socket.close({ code: 1011, reason: 'dropped' })
-    },
-    intercept(what = 'calls') {
-      withheld ??= { what, frames: [] }
+    drop: dropAll,
+    intercept(view) {
+      if (view !== undefined && !place.unservable[view])
+        throw new Error(`no refused arguments are known for ${view}`);
+      withheld ??= { view, frames: [] };
+      const release = () => {
+        const frames = withheld?.frames ?? [];
+        withheld = undefined;
+        return frames;
+      };
       return {
         forward() {
-          const frames = withheld?.frames ?? []
-          withheld = undefined
-          for (const [, send, frame] of frames) send(frame)
+          for (const [send, frame] of release()) send(frame);
         },
-        fail: () => {
-          const frames = withheld?.frames ?? []
-          withheld = undefined
-          if (what === 'calls') {
-            for (const socket of sockets)
-              void socket.close({ code: 1011, reason: 'dropped' })
-            return
-          }
-          for (const [socket, , frame] of frames) {
-            const read = decoded(frame)
-            if (read?.tag !== 'Subscribe') continue
-            const ended = Frames.encode({
-              tag: 'Ended',
-              values: [read.values[0], { tag: 'Refused', value: { tag: 'Overloaded' } }],
-            })
-            deliver(socket, Buffer.from(ended))
-          }
+        fail() {
+          const frames = release();
+          if (frames.length === 0) failing = { view };
+          for (const [send, frame] of frames) refuse(send, frame);
         },
-      }
+      };
     },
-  }
+  };
 }

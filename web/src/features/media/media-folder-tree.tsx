@@ -14,7 +14,12 @@ import type { MediaEntry } from './media-model'
 import type { KeyboardEvent } from 'react'
 
 type FolderRow = { path: string; label: string; level: number }
-type FolderContents = { entries?: MediaEntry[]; error?: Error }
+/** A folder's first page, or why it could not load and how to ask again; neither while loading. */
+type FolderContents = {
+  entries?: MediaEntry[]
+  error?: Error
+  retry?: () => void
+}
 
 /** Reads the first page of `path`'s folders (folders come first) for the tree. */
 function FolderLoad({
@@ -28,13 +33,24 @@ function FolderLoad({
   folder: string
   onChange: (path: string, contents: FolderContents) => void
 }) {
+  const { t } = useLingui()
   const { view, data } = useMediaDirectory(name, folder, 0)
   const refusal = view.status === 'refused' ? view.refusal : undefined
+  const retry =
+    view.status === 'refused' || view.status === 'ended' ? view.retry : undefined
   useEffect(() => {
     if (data) onChange(path, { entries: data.entries })
-    else if (refusal)
-      onChange(path, { error: new Error(refusalMessage(refusal)) })
-  }, [data, refusal, path, onChange])
+    else if (retry)
+      onChange(path, {
+        error: new Error(
+          refusal
+            ? refusalMessage(refusal)
+            : t({ message: 'Could not load media.' }),
+        ),
+        retry,
+      })
+    else onChange(path, {})
+  }, [data, refusal, retry, path, onChange, t])
   return null
 }
 
@@ -44,12 +60,15 @@ export function MediaFolderTree({
   label,
   selected,
   onSelect,
+  onSelectedLoaded,
 }: {
   coordinates: MediaCoordinates
   rootPath: string
   label: string
   selected: string | null
   onSelect: (path: string | null) => void
+  /** Told whether the selected folder has loaded, so a move into it can wait until it has. */
+  onSelectedLoaded?: (loaded: boolean) => void
 }) {
   const { t } = useLingui()
   const tree = useRef<HTMLDivElement>(null)
@@ -72,6 +91,11 @@ export function MediaFolderTree({
   const loaded = useRef((path: string, value: FolderContents) =>
     setContents((current) => new Map(current).set(path, value)),
   ).current
+  const selectedLoaded =
+    selected !== null && Boolean(contents.get(selected)?.entries)
+  useEffect(() => {
+    onSelectedLoaded?.(selectedLoaded)
+  }, [selectedLoaded, onSelectedLoaded])
   const rows: FolderRow[] = []
   function visit(row: FolderRow) {
     rows.push(row)
@@ -163,7 +187,9 @@ export function MediaFolderTree({
       {rows.map((row, i) => {
         const query = contents.get(row.path)
         const fetching =
-          !query && (expanded.has(row.path) || selected === row.path)
+          !query?.entries &&
+          !query?.error &&
+          (expanded.has(row.path) || selected === row.path)
         const open = expanded.has(row.path)
         const branch = expandable(row.path)
         return (
@@ -229,6 +255,7 @@ export function MediaFolderTree({
                 inline
                 error={query.error}
                 message={t({ message: 'Could not load media.' })}
+                onRetry={query.retry}
               />
             )}
           </Fragment>

@@ -60,7 +60,7 @@ export interface Executor {
    * patches the Repo's mirror with the new file, naming `uid` as the uploader; answers the blob.
    */
   upload(branch: string, path: string, data: Buffer, message: string, uid: string): Promise<string>
-  /** Pushes back to `main` whatever earlier tests changed since the fixture's first commit. */
+  /** Pushes back to `main` whatever earlier tests changed since the fixture's first commit, and mirrors it. */
   restore(): Promise<void>
   stop(): Promise<void>
 }
@@ -347,13 +347,24 @@ export function startExecutor(options: {
       const content = Buffer.from(text)
       return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
     }
+    // A commit the last test queued (a move it saw granted) must land before the tree is read,
+    // or it lands after the restore and undoes it. A drain already running may have looked for
+    // work before that commit was queued, so the second one is the one sure to run it.
+    await drain()
+    await drain()
     const files: Record<string, string | null> = {}
     const live = new Map(
       (await tree('main')).filter((entry) => entry.type === 'blob').map((entry) => [entry.path, entry.sha]),
     )
     for (const [path, text] of initialFiles) if (live.get(path) !== blobSha(text)) files[path] = text
     for (const path of live.keys()) if (!initialFiles.has(path)) files[path] = null
-    if (Object.keys(files).length) await push('main', files)
+    if (!Object.keys(files).length) return
+    await push('main', files)
+    // The push queues a sync of the mirror; the next test reads the mirror, so it waits for
+    // that work. A drain already running may have looked for work before the push, so the
+    // second one is the one sure to run it.
+    await drain()
+    await drain()
   }
 
   async function run(item: Item): Promise<unknown> {

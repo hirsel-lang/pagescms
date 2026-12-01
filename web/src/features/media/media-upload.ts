@@ -1,13 +1,20 @@
 // Media upload (docs/DESIGN.md §5.4, D7): each file is one `PUT /api/media/:repo_id/:branch/*`
 // with the raw body, `If-Match: <sha>` when it replaces a file. The Directory authorizes it,
 // applies the root's extension, rename and path policy, commits it and answers the final path
-// and blob. Upload is not an outbox op; the `media` view shows the file once the mirror has it.
+// and blob. Upload is not an outbox op; the `media` view shows the file once the mirror has it,
+// and until then each file is a pending upload job of its media root (media-jobs.ts).
 import { useCallback } from 'react'
 import { browserTranslator } from '#/i18n/errors'
 import { userFacingError } from '#/lib/access-denial'
 import { toast, notifyError } from '#/lib/notifications'
 import { MediaUploadConflict } from '#/shared/media-error'
 import { useRepository } from '#/features/repository/repository-context'
+import {
+  endMediaJobs,
+  mediaScope,
+  startMediaJobs,
+  type MediaJob,
+} from './media-jobs'
 import { uploadInOrder } from './upload-conflicts'
 import type {
   ConflictChoice,
@@ -166,6 +173,14 @@ async function uploadMediaFiles(
   const failures: { description: string; cause: unknown }[] = []
 
   if (!values.length) return paths
+  const jobs = values.map((file): MediaJob => ({
+    id: crypto.randomUUID(),
+    kind: 'upload',
+    directory: path,
+    file,
+  }))
+  startMediaJobs(mediaScope(route.repoId, route.branch, route.name), jobs)
+  const settle = (index: number) => endMediaJobs([jobs[index].id])
   const notification = isActive()
     ? toast.loading(
         `Uploading 1 of ${values.length} files…`,
@@ -181,8 +196,12 @@ async function uploadMediaFiles(
   try {
     await uploadInOrder(values, {
       directory,
-      skipped: onSkipped,
+      skipped(index) {
+        settle(index)
+        onSkipped?.(index)
+      },
       failed(file, index, cause) {
+        settle(index)
         const reason = userFacingError(
           cause,
           'Could not upload media.',
@@ -218,6 +237,7 @@ async function uploadMediaFiles(
       },
       write: (file, target) => putMedia(route, path, file, target),
       uploaded(result, file, index) {
+        settle(index)
         paths.push(result.path)
         try {
           if (isActive()) onUploaded?.(result, file, index)
@@ -262,5 +282,7 @@ async function uploadMediaFiles(
     throw cause instanceof MediaUploadError
       ? cause
       : new MediaUploadError(detail, paths)
+  } finally {
+    endMediaJobs(jobs.map((job) => job.id))
   }
 }
