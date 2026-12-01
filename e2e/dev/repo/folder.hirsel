@@ -5,18 +5,19 @@ pub type CreateArgs: codec + send {
     path: String
 }
 
-fn create(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CreateArgs) -> Result[
+fn create(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CreateArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let (take parent, take leaf) = repo.parent_and_leaf(a.path)?
-    let ok = repo.allowed(tx, t, caller, a.branch, Folder(string.from(a.collection), take parent,
+    let ok = repo.allowed(tx, t, p, a.branch, Folder(string.from(a.collection), take parent,
         take leaf))?
-    let files = repo.one(repo_kernel.NewFile(path: repo.joined(ok.path, "/.gitkeep", ""),
-        base: None, change: Write(string.into_bytes(string.new()))))
-    repo.commit(mut tx, t, caller, FolderCreate, a.branch, repo.joined("Create folder ", a.path,
+    let files = repo.one(repo_kernel.NewFile(path: repo.joined(repo_kernel.allowed_path(ok),
+        "/.gitkeep", ""), base: None, change: Write(string.into_bytes(string.new()))))
+    repo.commit(mut tx, t, ok, FolderCreate, repo.joined("Create folder ", a.path,
         " (via Pages CMS)"), take files)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(create), repo.CALL_BYTES, runner.DEFAULT_STEPS)
+    repo_kernel.transact_unrecovered(mut r, code.describe(create), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)
 }

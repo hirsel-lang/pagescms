@@ -30,7 +30,7 @@ fn vw_shell_fits(image_max: u64, v: Shell) -> bool {
 /// The `shell` view of `branch`. A branch the mirror does not hold is answered with
 /// `branch_exists: false`, and a branch without a valid `.pages.yml` with an empty navigation
 /// and its `config_errors`.
-pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String) -> Result[Shell, Fault] {
     ob_live(tx, t)?
     let configured = st(store.fetch(tx, t.deps.mirror.configs, string.from(branch)))?
@@ -38,7 +38,8 @@ pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.
         Some(c) => (clone(c.config), clone(c.errors)),
         None => (None, list.new()),
     }
-    let (take who, _) = tr_ok(authorize(tx, t.deps.access, uid, now, config, Open))?
+    let who = ob_admitted(tx, t, p, now)?
+    let _ = tr_ok(decide(config, who.c.can, Open))?
     let Some(identity) = st(store.cell_fetch(tx, t.deps.identity))? else {
         return refuse(Unavailable(string.from("The repository is not identified yet")))
     }
@@ -74,10 +75,10 @@ pub fn shell(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.
         Some(cfg) => clone(cfg.navigation),
         None => iface.Navigation(content: list.new(), media: list.new()),
     }
-    let can = permissions(config, who.can)
+    let can = permissions(config, who.c.can)
     let out = Shell(repo_id: clone(identity.repo_id), owner: string.from(facts.owner),
         name: string.from(facts.name), default_branch: string.from(facts.default_branch),
-        source: who.source, branches: take branches, branch_exists: exists, sync: take sync,
+        source: who.c.source, branches: take branches, branch_exists: exists, sync: take sync,
         config_sha: take config_sha, config_errors: take errors, navigation: take navigation,
         permissions: take can)
     if !vw_shell_fits(image_max, out) {
@@ -195,12 +196,12 @@ fn vw_pending(tx: store.Tx, t: DraftTables, path: String) -> Result[Option[Pendi
     Ok(take newest)
 }
 
-fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid, branch: String,
+fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal, branch: String,
     entry: iface.EntryId, locale: Option[String]) -> Result[EntryView, Fault] {
     ob_live(tx, t)?
-    let who = ob_admitted(tx, t, uid, now)?
+    let who = ob_admitted(tx, t, p, now)?
     let cfg = load_config(tx, t.deps.mirror, branch)?
-    let (take path, take id) = tr_ok(vw_target(cfg, who.can, entry, locale))?
+    let (take path, take id) = tr_ok(vw_target(cfg, who.c.can, entry, locale))?
     let mut used: u64 = 0
     let mut sha: Option[iface.Sha] = None
     let mut text: List[Bytes] = list.new()
@@ -230,7 +231,7 @@ fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.U
             }
         }
     }
-    let key: (iface.Uid, String, EntryKey) = (clone(who.uid), string.from(branch), entry_key(id))
+    let key: (iface.Uid, String, EntryKey) = (clone(who.c.uid), string.from(branch), entry_key(id))
     let draft: Option[DraftView] = match st(store.fetch(tx, t.drafts, clone(key)))? {
         Some(take row) => {
             let base = vw_slot(tx, t, key, Base, row.base_parts, image_max, mut used)?
@@ -252,9 +253,9 @@ fn vw_entry(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.U
 /// and the caller's draft. `File(name)` is the fixed file in its default locale. The whole value
 /// fits one image: an entry whose text and draft together do not is refused `TooLarge` instead
 /// of being answered in part.
-pub fn entry_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn entry_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, entry: iface.EntryId) -> Result[EntryView, Fault] {
-    vw_entry(tx, t, image_max, now, uid, branch, entry, None)
+    vw_entry(tx, t, image_max, now, p, branch, entry, None)
 }
 
 /// The `file` view: the fixed file `name` in `locale`, `None` being the item's default locale.
@@ -264,9 +265,9 @@ pub fn entry_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: i
 /// item does not configure is refused by the policy as a path the item does not own. In a
 /// locale other than the default the answer is that of `entry.read` for `Entry(name, path)`,
 /// which is the id that locale's file is drafted and saved under.
-pub fn file_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn file_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, name: String, locale: Option[String]) -> Result[EntryView, Fault] {
-    vw_entry(tx, t, image_max, now, uid, branch, File(string.from(name)), locale)
+    vw_entry(tx, t, image_max, now, p, branch, File(string.from(name)), locale)
 }
 
 /// `.pages.yml` as the configuration page reads it, with the errors of its last check.
@@ -286,10 +287,10 @@ fn vw_configuration_fits(image_max: u64, v: ConfigurationView) -> bool {
 
 /// The `configuration` view. Every admitted caller reads the configuration; saving it is
 /// `Manage`.
-pub fn configuration_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn configuration_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String) -> Result[ConfigurationView, Fault] {
     let EntryView(id: _, path: _, sha: take sha, text: take text, pending: _, draft: take draft) =
-        vw_entry(tx, t, image_max, now, uid, branch, Config, None)?
+        vw_entry(tx, t, image_max, now, p, branch, Config, None)?
     let configured = st(store.fetch(tx, t.deps.mirror.configs, string.from(branch)))?
     let errors: List[iface.ConfigError] = match view configured {
         Some(r) => clone(r.errors),

@@ -1,8 +1,8 @@
 // The `media.*` entries: the `list` view of one media folder, and structural commits in a media
 // area.
-fn list(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: repo_kernel.MediaArgs) ->
+fn list(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: repo_kernel.MediaArgs) ->
     Result[runner.Answer[Result[repo_kernel.MediaPage, iface.Refusal]], Capacity] {
-    if let Error(take why) = repo.who_of(tx, t, caller) {
+    if let Error(take why) = repo.admitted(tx, t, p) {
         return repo.answer(Error(take why))
     }
     repo.answer(match repo_kernel.media_page(tx, t.k.deps.mirror, repo.IMAGE_MAX, a) {
@@ -23,14 +23,14 @@ pub type FolderArgs: codec + send {
     path: String
 }
 
-fn folder(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: FolderArgs) -> Result[
+fn folder(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: FolderArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let (take parent, take leaf) = repo.parent_and_leaf(a.path)?
-    let ok = repo.allowed(tx, t, caller, a.branch, MediaFolder(string.from(a.media), take parent,
+    let ok = repo.allowed(tx, t, p, a.branch, MediaFolder(string.from(a.media), take parent,
         take leaf))?
-    let files = repo.one(repo_kernel.NewFile(path: repo.joined(ok.path, "/.gitkeep", ""),
-        base: None, change: Write(string.into_bytes(string.new()))))
-    repo.commit(mut tx, t, caller, MediaFolder, a.branch, repo.joined("Create folder ", a.path,
+    let files = repo.one(repo_kernel.NewFile(path: repo.joined(repo_kernel.allowed_path(ok),
+        "/.gitkeep", ""), base: None, change: Write(string.into_bytes(string.new()))))
+    repo.commit(mut tx, t, ok, MediaFolder, repo.joined("Create folder ", a.path,
         " (via Pages CMS)"), take files)
 }
 
@@ -41,22 +41,22 @@ pub type MoveArgs: codec + send {
     new_path: String
 }
 
-fn rename(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArgs) -> Result[
+fn rename(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: MoveArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let ok = repo.allowed(tx, t, caller, a.branch, MediaMove(string.from(a.media), string.from(
+    let ok = repo.allowed(tx, t, p, a.branch, MediaMove(string.from(a.media), string.from(
         a.file.path), string.from(a.new_path)))?
-    let files = repo.moved(take ok, a.file.sha)?
-    repo.commit(mut tx, t, caller, MediaRename, a.branch, repo.joined("Rename ", a.file.path,
-        " (via Pages CMS)"), take files)
+    let files = repo.moved(ok, a.file.sha)?
+    repo.commit(mut tx, t, ok, MediaRename, repo.joined("Rename ", a.file.path, " (via Pages CMS)"),
+        take files)
 }
 
-fn move(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArgs) -> Result[
+fn move(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: MoveArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let ok = repo.allowed(tx, t, caller, a.branch, MediaMove(string.from(a.media), string.from(
+    let ok = repo.allowed(tx, t, p, a.branch, MediaMove(string.from(a.media), string.from(
         a.file.path), string.from(a.new_path)))?
-    let files = repo.moved(take ok, a.file.sha)?
-    repo.commit(mut tx, t, caller, MediaMove, a.branch, repo.joined("Move ", a.file.path,
-        " (via Pages CMS)"), take files)
+    let files = repo.moved(ok, a.file.sha)?
+    repo.commit(mut tx, t, ok, MediaMove, repo.joined("Move ", a.file.path, " (via Pages CMS)"),
+        take files)
 }
 
 pub type DeleteArgs: codec + send {
@@ -65,24 +65,26 @@ pub type DeleteArgs: codec + send {
     file: Based
 }
 
-fn delete(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: DeleteArgs) -> Result[
+fn delete(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: DeleteArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let ok = repo.allowed(tx, t, caller, a.branch, Media(Delete, string.from(a.media), string.from(
+    let ok = repo.allowed(tx, t, p, a.branch, Media(Delete, string.from(a.media), string.from(
         a.file.path)))?
-    let files = repo.one(repo_kernel.NewFile(path: string.from(ok.path), base: Some(clone(
-        a.file.sha)), change: Remove))
-    repo.commit(mut tx, t, caller, MediaDelete, a.branch, repo.joined("Delete ", a.file.path,
-        " (via Pages CMS)"), take files)
+    let files = repo.one(repo_kernel.NewFile(path: string.from(repo_kernel.allowed_path(ok)),
+        base: Some(clone(a.file.sha)), change: Remove))
+    repo.commit(mut tx, t, ok, MediaDelete, repo.joined("Delete ", a.file.path, " (via Pages CMS)"),
+        take files)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.query_as(mut r, code.describe(list), repo.slots(), repo.VIEW_BYTES,
+    repo_kernel.query_as(mut r, code.describe(list), repo.slots(), repo.VIEW_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(folder), repo.CALL_BYTES,
+    repo_kernel.transact_unrecovered(mut r, code.describe(folder), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(rename), repo.CALL_BYTES,
+    repo_kernel.transact_unrecovered(mut r, code.describe(rename), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(move), repo.CALL_BYTES, runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(delete), repo.CALL_BYTES, runner.DEFAULT_STEPS)
+    repo_kernel.transact_unrecovered(mut r, code.describe(move), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.transact_unrecovered(mut r, code.describe(delete), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)
 }

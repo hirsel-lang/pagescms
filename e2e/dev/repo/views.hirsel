@@ -23,13 +23,6 @@ pub fn now_of(tx: store.Tx, t: main.Tables) -> Result[u64, iface.Refusal] {
     })
 }
 
-pub fn uid_of(caller: runner.Caller) -> iface.Uid {
-    match string.from_utf8(clone(caller.subject)) {
-        Ok(text) => iface.Uid(ulid: text),
-        Error(_) => iface.Uid(ulid: string.new()),
-    }
-}
-
 /// Writes the effects of a kernel call as the queue rows `claim` hands out.
 pub fn effects(mut tx: store.Tx, t: main.Tables, now: u64, take out: List[iface.RepoEffect]) ->
     Result[(), iface.Refusal] {
@@ -56,25 +49,29 @@ pub type ShellArgs: codec + send {
     branch: String
 }
 
-fn shell_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String) -> Result[
+fn shell_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String) -> Result[
     repo_kernel.Shell, iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.shell(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch) ?=> fault)
+    Ok(repo_kernel.shell(tx, t.k, IMAGE_MAX, now, p, branch) ?=> fault)
 }
 
-fn shell(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellArgs) -> Result[
+fn shell(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ShellArgs) -> Result[
     runner.Answer[Result[repo_kernel.Shell, iface.Refusal]], Capacity] {
-    answer(shell_value(tx, t, caller, a.branch))
+    answer(shell_value(tx, t, p, a.branch))
 }
 
 pub fn sf(take _e: store.Error) -> iface.Refusal {
     Unavailable(string.from("The repository store is unavailable"))
 }
 
-pub fn who_of(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[repo_kernel.Who,
+/// The caller is an admitted user (kernel `caller`).
+pub fn admitted(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal) -> Result[(),
     iface.Refusal] {
     let now = now_of(tx, t)?
-    repo_kernel.caller(tx, t.k.deps.access, uid_of(caller), now)
+    match repo_kernel.caller(tx, t.k.deps.access, p, now) {
+        Ok(_) => Ok(()),
+        Error(take why) => Error(take why),
+    }
 }
 
 pub fn config_of(tx: store.Tx, t: main.Tables, branch: String) -> Result[Option[iface.Config],
@@ -110,15 +107,12 @@ pub fn entry_path(tx: store.Tx, t: main.Tables, branch: String, e: iface.EntryId
     }
 }
 
-/// What the caller may do for `ask` under `branch`'s configuration (kernel `authorize`): the
-/// canonical path of the request, and a move's destination. Every call binding that writes asks
-/// it first, so a role binds on calls as it does on views.
-pub fn allowed(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String,
-    ask: repo_kernel.Ask) -> Result[repo_kernel.Allowed, iface.Refusal] {
+/// The proof that the caller may do `ask` under `branch`'s configuration (kernel `authorize`):
+/// the kernel's commits take it, so every call binding that writes asks it first.
+pub fn allowed(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
+    ask: repo_kernel.Ask) -> Result[repo_kernel.Allowed, iface.Refusal] in p {
     let now = now_of(tx, t)?
-    let config = config_of(tx, t, branch)?
-    let (_, take ok) = repo_kernel.authorize(tx, t.k.deps.access, uid_of(caller), now, config, ask)?
-    Ok(take ok)
+    repo_kernel.authorize(tx, t.k, p, now, branch, ask)
 }
 
 /// The ask a commit of the draft of `entry` needs: `.pages.yml` is a manager's, a new entry is a
@@ -140,13 +134,13 @@ pub fn entry_ask(tx: store.Tx, t: main.Tables, branch: String, entry: iface.Entr
 }
 
 /// The one-file commit of an allowed move: the destination written from the source at `sha`.
-pub fn moved(take ok: repo_kernel.Allowed, sha: iface.Sha) -> Result[List[repo_kernel.NewFile],
+pub fn moved(ok: repo_kernel.Allowed, sha: iface.Sha) -> Result[List[repo_kernel.NewFile],
     iface.Refusal] {
-    let repo_kernel.Allowed(path: take from, dest: take dest) = take ok
-    let Some(to) = take dest else {
+    let Some(to) = repo_kernel.allowed_dest(ok) else {
         return Error(Invalid(string.from("The move names no destination")))
     }
-    Ok(one(repo_kernel.NewFile(path: take to, base: Some(clone(sha)), change: MoveFrom(take from))))
+    Ok(one(repo_kernel.NewFile(path: take to, base: Some(clone(sha)), change: MoveFrom(
+        repo_kernel.allowed_path(ok)))))
 }
 
 /// `path` as its parent folder and its last segment.
@@ -168,10 +162,10 @@ pub fn parent_and_leaf(path: String) -> Result[(String, String), iface.Refusal] 
 }
 
 // ---- collection, media, references --------------------------------------------------------
-fn collection(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+fn collection(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
     take a: repo_kernel.CollectionArgs) -> Result[runner.Answer[Result[repo_kernel.CollectionPage,
     iface.Refusal]], Capacity] {
-    if let Error(take why) = who_of(tx, t, caller) {
+    if let Error(take why) = admitted(tx, t, p) {
         return answer(Error(take why))
     }
     answer(match repo_kernel.collection_page(tx, t.k.deps.mirror, IMAGE_MAX, a) {
@@ -207,17 +201,17 @@ fn reference_page(take found: repo_kernel.CollectionPage) -> ReferencePage {
     ReferencePage(items: take items, total: found.total)
 }
 
-fn references_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ReferencesArgs) ->
+fn references_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: ReferencesArgs) ->
     Result[ReferencePage, iface.Refusal] {
-    let _ = who_of(tx, t, caller)?
+    let _ = admitted(tx, t, p)?
     let page = repo_kernel.references_page(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
         a.search, a.page) ?=> fault
     Ok(reference_page(take page))
 }
 
-fn references(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ReferencesArgs) ->
+fn references(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ReferencesArgs) ->
     Result[runner.Answer[Result[ReferencePage, iface.Refusal]], Capacity] {
-    answer(references_value(tx, t, caller, a))
+    answer(references_value(tx, t, p, a))
 }
 
 /// `field` is what the reference field stores of the entry it points to: a listed field,
@@ -229,25 +223,25 @@ pub type ReferenceLookupArgs: codec + send {
     values: List[String]
 }
 
-fn references_lookup_value(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+fn references_lookup_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
     a: ReferenceLookupArgs) -> Result[ReferencePage, iface.Refusal] {
-    let _ = who_of(tx, t, caller)?
+    let _ = admitted(tx, t, p)?
     let page = repo_kernel.references_lookup(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
         a.field, clone(a.values)) ?=> fault
     Ok(reference_page(take page))
 }
 
-fn references_lookup(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+fn references_lookup(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
     take a: ReferenceLookupArgs) -> Result[runner.Answer[Result[ReferencePage, iface.Refusal]],
     Capacity] {
-    answer(references_lookup_value(tx, t, caller, a))
+    answer(references_lookup_value(tx, t, p, a))
 }
 
 // ---- entry, file, configuration -----------------------------------------------------------
-pub fn entry_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String,
+pub fn entry_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String,
     e: iface.EntryId) -> Result[repo_kernel.EntryView, iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.entry_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch, clone(e)) ?=> fault)
+    Ok(repo_kernel.entry_view(tx, t.k, IMAGE_MAX, now, p, branch, clone(e)) ?=> fault)
 }
 
 /// `locale` picks the file of a fixed file with one file per locale; `None` is its default.
@@ -257,27 +251,27 @@ pub type FileArgs: codec + send {
     locale: Option[String]
 }
 
-fn file_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: FileArgs) -> Result[
+fn file_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: FileArgs) -> Result[
     repo_kernel.EntryView, iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.file_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch, a.name, clone(
+    Ok(repo_kernel.file_view(tx, t.k, IMAGE_MAX, now, p, a.branch, a.name, clone(
         a.locale)) ?=> fault)
 }
 
-fn file(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: FileArgs) -> Result[
+fn file(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: FileArgs) -> Result[
     runner.Answer[Result[repo_kernel.EntryView, iface.Refusal]], Capacity] {
-    answer(file_value(tx, t, caller, a))
+    answer(file_value(tx, t, p, a))
 }
 
-fn configuration_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String) ->
+fn configuration_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch: String) ->
     Result[repo_kernel.ConfigurationView, iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.configuration_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), branch) ?=> fault)
+    Ok(repo_kernel.configuration_view(tx, t.k, IMAGE_MAX, now, p, branch) ?=> fault)
 }
 
-fn configuration(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellArgs) -> Result[
-    runner.Answer[Result[repo_kernel.ConfigurationView, iface.Refusal]], Capacity] {
-    answer(configuration_value(tx, t, caller, a.branch))
+fn configuration(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ShellArgs) ->
+    Result[runner.Answer[Result[repo_kernel.ConfigurationView, iface.Refusal]], Capacity] {
+    answer(configuration_value(tx, t, p, a.branch))
 }
 
 pub type TranslationArgs: codec + send {
@@ -285,36 +279,36 @@ pub type TranslationArgs: codec + send {
     entry_id: iface.EntryId
 }
 
-fn translations_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: TranslationArgs) ->
+fn translations_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: TranslationArgs) ->
     Result[List[repo_kernel.Translation], iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.translations(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch, clone(
+    Ok(repo_kernel.translations(tx, t.k, IMAGE_MAX, now, p, a.branch, clone(
         a.entry_id)) ?=> repo.fault)
 }
 
-fn translations(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: TranslationArgs) ->
+fn translations(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: TranslationArgs) ->
     Result[runner.Answer[Result[List[repo_kernel.Translation], iface.Refusal]], Capacity] {
-    answer(translations_value(tx, t, caller, a))
+    answer(translations_value(tx, t, p, a))
 }
 
 // ---- overview, collaborators, cache_status, activity, actions ------------------------------
-fn overview(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellArgs) -> Result[
+fn overview(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ShellArgs) -> Result[
     runner.Answer[Result[repo_kernel.Overview, iface.Refusal]], Capacity] {
     let now = match now_of(tx, t) {
         Ok(n) => n,
         Error(take why) => return answer(Error(take why)),
     }
-    answer(match repo_kernel.overview(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch,
+    answer(match repo_kernel.overview(tx, t.k, IMAGE_MAX, now, p, a.branch,
         repo_kernel.json_fields) {
         Ok(take v) => Ok(take v),
         Error(take f) => Error(fault(take f)),
     })
 }
 
-fn collaborators(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
+fn collaborators(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take _a: ()) -> Result[
     runner.Answer[Result[List[repo_kernel.Member], iface.Refusal]], Capacity] {
     answer(match now_of(tx, t) {
-        Ok(now) => repo_kernel.collaborators_list(tx, t.k.deps.access, uid_of(caller), now),
+        Ok(now) => repo_kernel.collaborators_list(tx, t.k.deps.access, p, now),
         Error(take why) => Error(take why),
     })
 }
@@ -345,9 +339,9 @@ pub type CacheStatus: codec + send {
     total: u64
 }
 
-fn cache_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: CacheArgs) -> Result[
+fn cache_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: CacheArgs) -> Result[
     CacheStatus, iface.Refusal] {
-    let _ = who_of(tx, t, caller)?
+    let _ = admitted(tx, t, p)?
     let mut files = 0u64
     let mut directories = 0u64
     let mut total = 0u64
@@ -386,9 +380,9 @@ fn cache_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: CacheArgs
         items: take items, total: total))
 }
 
-fn cache_status(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CacheArgs) -> Result[
-    runner.Answer[Result[CacheStatus, iface.Refusal]], Capacity] {
-    answer(cache_value(tx, t, caller, a))
+fn cache_status(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CacheArgs) ->
+    Result[runner.Answer[Result[CacheStatus, iface.Refusal]], Capacity] {
+    answer(cache_value(tx, t, p, a))
 }
 
 pub type ActivityArgs: codec + send {
@@ -397,16 +391,16 @@ pub type ActivityArgs: codec + send {
     size: u32
 }
 
-fn activity_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ActivityArgs) -> Result[
-    List[repo_kernel.ActivityItem], iface.Refusal] {
+fn activity_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: ActivityArgs) ->
+    Result[List[repo_kernel.ActivityItem], iface.Refusal] {
     let now = now_of(tx, t)?
-    Ok(repo_kernel.activity_view(tx, t.k, IMAGE_MAX, now, uid_of(caller), a.branch, clone(a.before),
+    Ok(repo_kernel.activity_view(tx, t.k, IMAGE_MAX, now, p, a.branch, clone(a.before),
         a.size) ?=> repo.fault)
 }
 
-fn activity(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ActivityArgs) -> Result[
+fn activity(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ActivityArgs) -> Result[
     runner.Answer[Result[List[repo_kernel.ActivityItem], iface.Refusal]], Capacity] {
-    answer(activity_value(tx, t, caller, a))
+    answer(activity_value(tx, t, p, a))
 }
 
 pub type ActionsArgs: codec + send {
@@ -427,9 +421,9 @@ fn same_context(a: iface.ActionContext, b: iface.ActionContext) -> bool {
 }
 
 /// The runs of `context` on the branch, newest first; `latest` keeps one per action name.
-fn runs_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ActionsArgs, latest: bool) ->
-    Result[List[ActionRunItem], iface.Refusal] {
-    let _ = who_of(tx, t, caller)?
+fn runs_value(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, a: ActionsArgs,
+    latest: bool) -> Result[List[ActionRunItem], iface.Refusal] {
+    let _ = admitted(tx, t, p)?
     let mut found: List[ActionRunItem] = list.new()
     let mut rows = store.range(tx, t.k.action_runs, Unbounded, Unbounded) ?=> sf
     while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> sf {
@@ -469,22 +463,22 @@ fn newest_first(a: ActionRunItem, b: ActionRunItem) -> Order {
     }
 }
 
-fn actions(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ActionsArgs) -> Result[
+fn actions(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ActionsArgs) -> Result[
     runner.Answer[Result[List[ActionRunItem], iface.Refusal]], Capacity] {
-    answer(runs_value(tx, t, caller, a, false))
+    answer(runs_value(tx, t, p, a, false))
 }
 
-fn action_statuses(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ActionsArgs) ->
+fn action_statuses(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: ActionsArgs) ->
     Result[runner.Answer[Result[List[ActionRunItem], iface.Refusal]], Capacity] {
-    answer(runs_value(tx, t, caller, a, true))
+    answer(runs_value(tx, t, p, a, true))
 }
 
 // ---- Calls shared by the submodules ----------------------------------------------------------
 pub const CALL_BYTES: u64 = 16777216u64
 
 /// The caller's draft of `entry_id` on `branch`; a `File` takes its configured path.
-pub fn draft_ref(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String,
-    entry_id: iface.EntryId, path: Option[String]) -> Result[repo_kernel.DraftRef, iface.Refusal] {
+pub fn draft_ref(tx: store.Tx, t: main.Tables, branch: String, entry_id: iface.EntryId,
+    path: Option[String]) -> Result[repo_kernel.DraftAt, iface.Refusal] {
     let resolved = match path {
         Some(p) => Some(string.from(p)),
         None => match entry_id {
@@ -492,8 +486,8 @@ pub fn draft_ref(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: St
             _ => None,
         },
     }
-    Ok(repo_kernel.DraftRef(uid: uid_of(caller), branch: string.from(branch), entry: clone(
-        entry_id), path: take resolved))
+    Ok(repo_kernel.DraftAt(branch: string.from(branch), entry: clone(entry_id),
+        path: take resolved))
 }
 
 /// The op id of a kernel call, its effects queued.
@@ -504,14 +498,12 @@ pub fn op_out(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[repo_ke
     Ok(take op)
 }
 
-/// One commit of `files` by the caller.
-pub fn commit(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take kind: iface.OpKind,
-    branch: String, message: String, take files: List[repo_kernel.NewFile]) -> Result[iface.OpId,
-    iface.Refusal] {
+/// One commit of `files`, which `ok` allows, on its branch and by its caller.
+pub fn commit(mut tx: store.Tx, t: main.Tables, ok: repo_kernel.Allowed, take kind: iface.OpKind,
+    message: String, take files: List[repo_kernel.NewFile]) -> Result[iface.OpId, iface.Refusal] {
     let now = now_of(tx, t)?
-    let ask = repo_kernel.NewOp(uid: uid_of(caller), kind: take kind, branch: string.from(branch),
-        message: string.from(message), files: take files)
-    let got = repo_kernel.submit(mut tx, t.k, now, ask)
+    let ask = repo_kernel.NewOp(kind: take kind, message: string.from(message), files: take files)
+    let got = repo_kernel.submit(mut tx, t.k, now, ok, ask)
     op_out(mut tx, t, now, take got)
 }
 
@@ -534,10 +526,10 @@ pub type VisitArgs: codec + send {
     title: String
 }
 
-fn visit(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: VisitArgs) -> Result[(),
-    iface.Refusal] {
+fn visit(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: VisitArgs) -> Result[
+    (), iface.Refusal] {
     let now = now_of(tx, t)?
-    repo_kernel.visit_put(mut tx, t.k, now, uid_of(caller), a.branch, a.entry_id, a.title) ?=> fault
+    repo_kernel.visit_put(mut tx, t.k, now, p, a.branch, a.entry_id, a.title) ?=> fault
     Ok(())
 }
 
@@ -548,22 +540,28 @@ pub const VIEW_BYTES: u64 = 1048576u64
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.query_as(mut r, code.describe(shell), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(collection), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(file), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(references), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(references_lookup), slots(), VIEW_BYTES,
+    repo_kernel.query_as(mut r, code.describe(shell), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(collection), slots(), VIEW_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(translations), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(overview), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(collaborators), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(configuration), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(cache_status), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(activity), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(actions), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(action_statuses), slots(), VIEW_BYTES,
+    repo_kernel.query_as(mut r, code.describe(file), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(references), slots(), VIEW_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(visit), CALL_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(references_lookup), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(translations), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(overview), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(collaborators), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(configuration), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(cache_status), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(activity), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(actions), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    repo_kernel.query_as(mut r, code.describe(action_statuses), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.transact_unrecovered(mut r, code.describe(visit), CALL_BYTES, runner.DEFAULT_STEPS)?
     repo.draft.register(mut r)?
     repo.entry.register(mut r)?
     repo.folder.register(mut r)?

@@ -57,13 +57,30 @@ fn rd_email_of(u: u64) -> iface.Email {
     iface.Email(lower: string.from("b@example.com"))
 }
 
-fn rd_dref(u: u64, p: u64) -> repo_kernel.DraftRef {
-    repo_kernel.DraftRef(uid: rd_uid_of(u), branch: rd_branch(), entry: Entry(string.from("posts"),
-        rd_path_of(p)), path: None)
+fn rd_entry_of(p: u64) -> iface.EntryId {
+    Entry(string.from("posts"), rd_path_of(p))
+}
+
+fn rd_at(p: u64) -> repo_kernel.DraftAt {
+    repo_kernel.DraftAt(branch: rd_branch(), entry: rd_entry_of(p), path: None)
+}
+
+/// The call of user `u`, made by the Store's owner standing in for the runner.
+fn rd_as(o: repo_kernel.Owner, u: u64) -> repo_kernel.Principal in o {
+    repo_kernel.principal(o, ra_user(rd_uid_of(u).ulid))
+}
+
+/// What `authorize` allows user `u`'s call on `main`, or its refusal.
+fn rd_allowed(tx: store.Tx, t: RdSimTables, p: repo_kernel.Principal, now: u64,
+    ask: repo_kernel.Ask) -> Result[repo_kernel.Allowed, repo_kernel.Fault] in p {
+    match repo_kernel.authorize(tx, t.k, p, now, rd_branch(), ask) {
+        Ok(take g) => Ok(take g),
+        Error(take why) => Error(Refused(take why)),
+    }
 }
 
 /// User 0 holds a GitHub token of their own; user 1 is a collaborator by membership.
-fn rd_admission(u: u64) -> iface.Admission {
+fn rd_admission(u: u64, version: u64) -> iface.Admission {
     let source: iface.Source = if u == 0 {
         User
     } else {
@@ -71,14 +88,14 @@ fn rd_admission(u: u64) -> iface.Admission {
     }
     iface.Admission(uid: rd_uid_of(u), name: string.from("Person"), image: string.new(),
         email: rd_email_of(u), email_verified: true, github_login: None, source: take source,
-        version: 1, good_until_ms: 4611686018427387904)
+        version: version, good_until_ms: 4611686018427387904)
 }
 
 // ---- One call, one commit ----------------------------------------------------------------------
 type RdCall: send = Setup | Put(u64, u64, u64, Bytes) | PutPart(u64, u64, u64, u32, u32, Bytes)
     | Save(u64, u64, u64) | Resolve(u64, u64, u64, Option[Bytes]) | Discard(u64, u64) | Claim(u64)
     | Read(u64) | Mirror(u64, iface.Sha, Bytes) | Complete(iface.Lease, iface.OpResult) | Release(
-    iface.Lease, u64) | Access(u64, bool) | Visit(u64, u64) | Forget(u64) | Move(u64, u64, u64)
+    iface.Lease, u64) | Access(u64, bool, u64) | Visit(u64, u64) | Forget(u64) | Move(u64, u64, u64)
     | Delete(u64, u64, Option[iface.Sha]) | Purge | PurgeStep | Look
 
 type RdSeen: send {
@@ -180,31 +197,51 @@ fn rd_mirror_read(tx: store.Tx, t: RdSimTables, p: u64) -> Result[Option[(iface.
     Ok(Some((take sha, take text)))
 }
 
-fn rd_access_write(mut tx: store.Tx, t: RdSimTables, u: u64, on: bool) -> Result[(),
-    repo_kernel.Fault] {
+/// An access change as the Directory makes it: user 0 is admitted or revoked at version `v`;
+/// user 1's membership is added or removed by the op `v`.
+fn rd_access_write(mut tx: store.Tx, t: RdSimTables, d: repo_kernel.Directory, u: u64, on: bool,
+    v: u64) -> Result[(), repo_kernel.Fault] {
     if u == 0 {
         if on {
-            return rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(u), rd_admission(
-                u)))
+            let _ = rd_sto(repo_kernel.admit(mut tx, t.k.deps.access, d, rd_admission(u, v)))?
+            return Ok(())
         }
-        let _ = rd_sto(store.delete(mut tx, t.k.deps.access.admissions, rd_uid_of(u)))?
+        let _ = rd_sto(repo_kernel.revoke(mut tx, t.k.deps.access, d, rd_uid_of(u), v))?
         return Ok(())
     }
+    let mut op = string.from("access-")
+    string.push_u64(mut op, v)
     if on {
-        return rd_sto(store.put(mut tx, t.k.deps.access.collaborators, rd_email_of(u),
-            iface.CollaboratorRow(uid: Some(rd_uid_of(u)), name: None, invited_by: None,
-            created_ms: 0, installation_id: 7, owner_id: 9, role: iface.collaborator())))
+        let mut items: List[iface.CollabItem] = list.new()
+        list.push(mut items, iface.CollabItem(email: rd_email_of(u), uid: Some(rd_uid_of(u)),
+            name: None, invited_by: rf_stranger(), installation_id: 7, owner_id: 9,
+            role: iface.collaborator()))
+        let _ = rd_sto(repo_kernel.collab_put(mut tx, t.k.deps.access, d, iface.DirOp(
+            ulid: take op), take items, 0))?
+        return Ok(())
     }
-    let _ = rd_sto(store.delete(mut tx, t.k.deps.access.collaborators, rd_email_of(u)))?
+    let _ = rd_sto(repo_kernel.collab_remove(mut tx, t.k.deps.access, d, iface.DirOp(ulid: take op),
+        rd_email_of(u), 0))?
     Ok(())
 }
 
-fn rd_setup(mut tx: store.Tx, t: RdSimTables) -> Result[(), repo_kernel.Fault] {
+/// `main`'s `.pages.yml`: the collection `posts` the two files are entries of.
+fn rd_config_write(mut tx: store.Tx, t: RdSimTables) -> Result[(), repo_kernel.Fault] {
+    let mut items: List[iface.ContentItem] = list.new()
+    list.push(mut items, content("posts", Collection, "posts", "md", true, true, true, true, None))
+    rd_sto(store.put(mut tx, t.k.deps.mirror.configs, rd_branch(), iface.ConfigRow(sha: iface.Sha(
+        hex: string.new()), version: 0, config: Some(config_of(take items, list.new())),
+        errors: list.new(), checked_ms: 0)))
+}
+
+fn rd_setup(mut tx: store.Tx, t: RdSimTables, d: repo_kernel.Directory) -> Result[(),
+    repo_kernel.Fault] {
     rd_sto(store.cell_set(mut tx, t.k.deps.identity, iface.RepoIdentity(repo_id: iface.RepoId(
         id: 42), facts: None, state: Live)))?
-    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(0), rd_admission(0)))?
-    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(1), rd_admission(1)))?
-    rd_access_write(mut tx, t, 1, true)?
+    rd_access_write(mut tx, t, d, 0, true, 1)?
+    let _ = rd_sto(repo_kernel.admit(mut tx, t.k.deps.access, d, rd_admission(1, 1)))?
+    rd_access_write(mut tx, t, d, 1, true, 1)?
+    rd_config_write(mut tx, t)?
     rd_mirror_write(mut tx, t, 0, rd_sha_n(0), rd_first_text())
 }
 
@@ -243,7 +280,8 @@ fn rd_prefix_rows[K, V](tx: store.Tx, table: store.Table[K, V], u: u64) -> Resul
     Ok(n)
 }
 
-fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_kernel.Fault] {
+fn rd_look(tx: store.Tx, t: RdSimTables, d: repo_kernel.Directory, mut out: RdReply) -> Result[(),
+    repo_kernel.Fault] {
     if let Some(id) = rd_sto(store.cell_fetch(tx, t.k.deps.identity))? {
         out.purged = match id.state {
             Purged => true,
@@ -251,9 +289,8 @@ fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_ke
         }
     }
     for i in 0u64 .. 4 {
-        let r = rd_dref(i / 2, i % 2)
-        let k: (iface.Uid, String, repo_kernel.EntryKey) = (clone(r.uid), string.from(r.branch),
-            repo_kernel.entry_key(r.entry))
+        let k: (iface.Uid, String, repo_kernel.EntryKey) = (rd_uid_of(i / 2), rd_branch(),
+            repo_kernel.entry_key(rd_entry_of(i % 2)))
         let held: Option[iface.DraftRow] = if out.purged {
             None
         } else {
@@ -283,11 +320,12 @@ fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_ke
         t.k.outbox)? + rd_rows_of(tx, t.k.outbox_files)? + rd_rows_of(tx, t.k.outbox_parts)?
     n += rd_rows_of(tx, t.k.queue)? + rd_rows_of(tx, t.k.action_runs)? + rd_rows_of(tx, t.k.visits)?
     n += rd_rows_of(tx, t.k.deps.mirror.tree)? + rd_rows_of(tx, t.k.deps.mirror.file_parts)?
-    n += rd_rows_of(tx, t.k.deps.access.admissions)? + rd_rows_of(tx,
-        t.k.deps.access.collaborators)?
-    n += rd_rows_of(tx, t.k.deps.access.admission_floor)? + rd_rows_of(tx,
-        t.k.deps.access.activity)?
-    n += rd_rows_of(tx, t.k.deps.access.seen)?
+    let mut access: List[(u64, u64)] = list.new()
+    for u in 0u64 .. 2 {
+        list.push(mut access, rd_sto(repo_kernel.access_rows(tx, t.k.deps.access, d, rd_uid_of(u),
+            rd_email_of(u)))?)
+    }
+    n += access[0].0
     n += rd_rows_of(tx, t.k.deps.mirror.branches)? + rd_rows_of(tx, t.k.deps.mirror.configs)?
     n += rd_rows_of(tx, t.k.deps.mirror.entries)? + rd_rows_of(tx, t.k.deps.mirror.entry_order)?
     n += rd_rows_of(tx, t.k.deps.mirror.dir_meta)? + rd_rows_of(tx, t.k.deps.mirror.stage)?
@@ -296,9 +334,6 @@ fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_ke
         n += 1
     }
     if let Some(_) = rd_sto(store.cell_fetch(tx, t.k.counters))? {
-        n += 1
-    }
-    if let Some(_) = rd_sto(store.cell_fetch(tx, t.k.deps.access.access_seq))? {
         n += 1
     }
     out.rows = n
@@ -312,39 +347,49 @@ fn rd_look(tx: store.Tx, t: RdSimTables, mut out: RdReply) -> Result[(), repo_ke
                 named += 1
             }
         }
-        if let Some(_) = rd_sto(store.fetch(tx, t.k.deps.access.admissions, rd_uid_of(u)))? {
-            named += 1
-        }
-        if let Some(_) = rd_sto(store.fetch(tx, t.k.deps.access.collaborators, rd_email_of(u)))? {
-            named += 1
-        }
+        named += access[u].1
         list.push(mut out.named, named)
     }
     Ok(())
 }
 
-fn rd_transact(mut tx: store.Tx, e: RdEnv) -> Result[RdReply, repo_kernel.Fault] {
+/// One call of the sim: the Directory's, or user `u`'s, as the call names. What the commit left
+/// is then read under the Directory.
+fn rd_transact(mut tx: store.Tx, o: repo_kernel.Owner, e: RdEnv) -> Result[RdReply,
+    repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
     let mut out = rd_empty_reply()
     match e.call {
-        Setup => rd_setup(mut tx, e.t)?,
+        Setup => rd_setup(mut tx, e.t, d)?,
         Put(u, p, expected, text) => {
-            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, rd_dref(u, p), expected, Whole(
+            let up = rd_as(o, u)
+            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, up, rd_at(p), expected, Whole(
                 clone(text)))?
         },
         PutPart(u, p, expected, n, of, data) => {
-            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, rd_dref(u, p), expected, Part(n,
+            let up = rd_as(o, u)
+            out.rev = repo_kernel.draft_put(mut tx, e.t.k, e.now, up, rd_at(p), expected, Part(n,
                 of, clone(data)))?
         },
         Save(u, p, rev) => {
-            let done = repo_kernel.entry_save(mut tx, e.t.k, e.now, rd_dref(u, p), rev, "Update")?
+            let up = rd_as(o, u)
+            let g = rd_allowed(tx, e.t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
+            let done = repo_kernel.entry_save(mut tx, e.t.k, e.now, g, rd_entry_of(p), rev,
+                "Update")?
             out.op = done.reply.n
         },
         Resolve(u, p, rev, merged) => {
-            let done = repo_kernel.entry_resolve(mut tx, e.t.k, e.now, rd_dref(u, p), rev, clone(
-                merged), "Merge")?
+            let up = rd_as(o, u)
+            let g = rd_allowed(tx, e.t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
+            let done = repo_kernel.entry_resolve(mut tx, e.t.k, e.now, g, rd_entry_of(p), rev,
+                clone(merged), "Merge")?
             out.op = done.reply.n
         },
-        Discard(u, p) => repo_kernel.draft_discard(mut tx, e.t.k, e.now, rd_dref(u, p))?,
+        Discard(u, p) => {
+            let up = rd_as(o, u)
+            repo_kernel.draft_discard(mut tx, e.t.k, e.now, up, rd_at(p))?
+        },
         Claim(within) => {
             let got = repo_kernel.claim(mut tx, e.t.k, e.now, within)?
             match got.reply {
@@ -364,28 +409,33 @@ fn rd_transact(mut tx: store.Tx, e: RdEnv) -> Result[RdReply, repo_kernel.Fault]
         Release(lease, not_before) => {
             let _ = repo_kernel.release(mut tx, e.t.k, e.now, lease, not_before)?
         },
-        Access(u, on) => rd_access_write(mut tx, e.t, u, on)?,
-        Visit(u, p) => repo_kernel.visit_put(mut tx, e.t.k, e.now, rd_uid_of(u), rd_branch(), Entry(
-            string.from("posts"), rd_path_of(p)), "A post")?,
+        Access(u, on, v) => rd_access_write(mut tx, e.t, d, u, on, v)?,
+        Visit(u, p) => {
+            let up = rd_as(o, u)
+            repo_kernel.visit_put(mut tx, e.t.k, e.now, up, rd_branch(), rd_entry_of(p), "A post")?
+        },
         Forget(u) => {
-            let _ = repo_kernel.forget_user(mut tx, e.t.k, rd_uid_of(u), rd_email_of(u))?
+            let _ = repo_kernel.forget_user(mut tx, e.t.k, d, rd_uid_of(u), rd_email_of(u))?
         },
         Move(u, from, to) => {
+            let up = rd_as(o, u)
+            let g = rd_allowed(tx, e.t, up, e.now, EntryMove("posts", rd_path_of(from), rd_path_of(
+                to)))?
             let mut files: List[repo_kernel.NewFile] = list.new()
             list.push(mut files, repo_kernel.NewFile(path: rd_path_of(to), base: None,
                 change: MoveFrom(rd_path_of(from))))
-            let done = repo_kernel.submit(mut tx, e.t.k, e.now, repo_kernel.NewOp(uid: rd_uid_of(u),
-                kind: EntryRename, branch: rd_branch(), message: string.from("Rename"),
-                files: take files))?
+            let done = repo_kernel.submit(mut tx, e.t.k, e.now, g, repo_kernel.NewOp(
+                kind: EntryRename, message: string.from("Rename"), files: take files))?
             out.op = done.reply.n
         },
         Delete(u, p, base) => {
+            let up = rd_as(o, u)
+            let g = rd_allowed(tx, e.t, up, e.now, Entry(Delete, "posts", rd_path_of(p)))?
             let mut files: List[repo_kernel.NewFile] = list.new()
             list.push(mut files, repo_kernel.NewFile(path: rd_path_of(p), base: clone(base),
                 change: Remove))
-            let done = repo_kernel.submit(mut tx, e.t.k, e.now, repo_kernel.NewOp(uid: rd_uid_of(u),
-                kind: EntryDelete, branch: rd_branch(), message: string.from("Delete"),
-                files: take files))?
+            let done = repo_kernel.submit(mut tx, e.t.k, e.now, g, repo_kernel.NewOp(
+                kind: EntryDelete, message: string.from("Delete"), files: take files))?
             out.op = done.reply.n
         },
         Purge => {
@@ -397,7 +447,7 @@ fn rd_transact(mut tx: store.Tx, e: RdEnv) -> Result[RdReply, repo_kernel.Fault]
         },
         Look => {},
     }
-    rd_look(tx, e.t, mut out)?
+    rd_look(tx, e.t, d, mut out)?
     Ok(take out)
 }
 
@@ -483,7 +533,8 @@ type RdWorld {
     max_op: u64,
     jobs: List[RdJob],
     sent: List[RdSent],
-    tally: RdTally
+    tally: RdTally,
+    version: u64
 }
 
 fn rd_empty_tally() -> RdTally {
@@ -565,9 +616,8 @@ fn rd_code_of(r: iface.Refusal) -> u8 {
 /// which is what the Store then holds.
 fn rd_act(mut db: store.Db, mut w: RdWorld, take call: RdCall) -> Result[(), String] waits {
     let env = RdEnv(t: store.copy_env(w.t), now: w.now, call: take call)
-    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[RdReply, repo_kernel.Fault] {
-        rd_transact(mut tx, e)
-    }) ?=> |_| string.from("harness: store.run failed")
+    let outcome = repo_kernel.as_owner(mut db, None, take env, rd_transact) ?=> |_| string.from(
+        "harness: store.run failed")
     match take outcome {
         Committed(take done) => {
             let mut d = take done
@@ -912,7 +962,9 @@ fn rd_do_access(mut db: store.Db, mut w: RdWorld, u: u64, on: bool) -> Result[()
     if w.forgotten[u] {
         return Ok(())
     }
-    rd_act(mut db, mut w, Access(u, on))?
+    w.version += 1
+    let v = w.version
+    rd_act(mut db, mut w, Access(u, on, v))?
     rd_expect(w, 0, "harness", "an access change")?
     let _ = list.set(mut w.access, u, on)
     Ok(())
@@ -1438,7 +1490,7 @@ fn rd_begin(mut db: store.Db, take t: RdSimTables, seed: u64) -> Result[RdWorld,
         last: rd_empty_reply(), code: 0, stale_at: 0, drafts: list.new(), ops: list.new(),
         mirror_text: list.new(), mirror_sha: list.new(), access: list.new(), forgotten: list.new(),
         hub_text: list.new(), hub_sha: list.new(), log: list.new(), next_n: 0, max_op: 0,
-        jobs: list.new(), sent: list.new(), tally: rd_empty_tally())
+        jobs: list.new(), sent: list.new(), tally: rd_empty_tally(), version: 1)
     for _ in 0u64 .. 4 {
         list.push(mut w.drafts, rd_no_draft())
     }
@@ -1826,12 +1878,13 @@ fn rf_file(mut tx: store.Tx, t: RdSimTables, now: u64, path: String, n: u64, tex
 }
 
 /// Genesis, the first facts, both users, `.pages.yml` with its typed config, and one post.
-fn rf_setup(mut tx: store.Tx, t: RdSimTables) -> Result[List[iface.RepoEffect], repo_kernel.Fault] {
+fn rf_setup(mut tx: store.Tx, t: RdSimTables, d: repo_kernel.Directory) -> Result[List[
+    iface.RepoEffect], repo_kernel.Fault] {
     let _ = repo_kernel.start(mut tx, t.k, RF_T, rf_seed(42))?
     let first = repo_kernel.identify(mut tx, t.k, rf_facts("site", 3))?
-    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(0), rd_admission(0)))?
-    rd_sto(store.put(mut tx, t.k.deps.access.admissions, rd_uid_of(1), rd_admission(1)))?
-    rd_access_write(mut tx, t, 1, true)?
+    rd_access_write(mut tx, t, d, 0, true, 1)?
+    let _ = rd_sto(repo_kernel.admit(mut tx, t.k.deps.access, d, rd_admission(1, 1)))?
+    rd_access_write(mut tx, t, d, 1, true, 1)?
     rf_file(mut tx, t, RF_T, ".pages.yml", 20, "content: []")?
     let _ = repo_kernel.config_put(mut tx, t.k.deps.mirror, RF_T, iface.ConfigPut(
         branch: rd_branch(), sha: rd_sha_n(20), config: Some(rf_config()), errors: list.new()),
@@ -1842,6 +1895,11 @@ fn rf_setup(mut tx: store.Tx, t: RdSimTables) -> Result[List[iface.RepoEffect], 
 
 fn rf_stranger() -> iface.Uid {
     iface.Uid(ulid: string.from("01HZZZZZZZZZZZZZZZZZZZZZZC"))
+}
+
+/// The call of a user who was never admitted.
+fn rf_stranger_as(o: repo_kernel.Owner) -> repo_kernel.Principal in o {
+    repo_kernel.principal(o, ra_user(rf_stranger().ulid))
 }
 
 /// A media request names the repository path, as upstream's media routes do.
@@ -1896,9 +1954,11 @@ fn rf_queues(effects: List[iface.RepoEffect]) -> (u64, u64, u64) {
 }
 
 /// Genesis, `identify`, `keys` and `authorize_media`.
-fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result[String,
-    repo_kernel.Fault] {
-    let first = rf_setup(mut tx, t)?
+fn rf_grants(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner, signed: (Bytes, Bytes)) ->
+    Result[String, repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
+    let first = rf_setup(mut tx, t, d)?
     let q = rf_queues(first)
     if q.0 != 1 || q.1 != 1 || q.2 != 0 {
         return Ok(
@@ -1936,7 +1996,7 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
         return Ok("directory_keys is not the seed's issuer and genesis key")
     }
     // An upload: the `safe` name, the root's create template, the user as author.
-    let up = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "Été Photo.PNG",
+    let up = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(0), "Été Photo.PNG",
         Write))?
     if up.path != "static/uploads/ete-photo.png" {
         return Ok("a safe upload name is not the lowercased, unaccented, dashed one")
@@ -1944,7 +2004,7 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
     // The uploading field's own policy overrides the root's: `Keep` leaves the name as sent.
     let mut kept_ask = rf_ask(rd_uid_of(0), "Été Photo.PNG", Write)
     kept_ask.rename = Some(Keep)
-    let kept = repo_kernel.authorize_media(tx, t.k, RF_T, kept_ask)?
+    let kept = repo_kernel.authorize_media(tx, t.k, d, RF_T, kept_ask)?
     if kept.path != "static/uploads/Été Photo.PNG" {
         return Ok("a field's rename policy did not override the root's")
     }
@@ -1965,7 +2025,7 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
     let mut logo: List[iface.MirrorItem] = list.new()
     list.push(mut logo, rf_node("static/uploads/logo.png", 30, 3))
     rf_patch(mut tx, t, RF_T, 30, None, take logo)?
-    let swap = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(1), "logo.png",
+    let swap = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(1), "logo.png",
         Replace))?
     if swap.path != "static/uploads/logo.png" || !rf_sha_is(swap.sha, 30) {
         return Ok("a replace does not name the mirrored file and its blob")
@@ -1976,25 +2036,27 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
     if !rf_is_person(swap.author, "Person", "b@example.com") {
         return Ok("a replace by a collaborator did not name them as author")
     }
-    let fresh = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "new.png",
+    let fresh = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(0), "new.png",
         Replace))?
     if fresh.message != "add new.png to site2 by Person" {
         return Ok("a replace of nothing does not commit as a create")
     }
-    let gone = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "logo.png", Delete))?
+    let gone = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(0), "logo.png",
+        Delete))?
     if gone.message != "Delete static/uploads/logo.png (via Pages CMS)" || !rf_sha_is(gone.sha,
         30) {
         return Ok("a delete does not use the built-in template and the mirrored blob")
     }
-    let read = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "logo.png", Read))?
+    let read = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(0), "logo.png",
+        Read))?
     if read.message != "" || !rf_sha_is(read.sha, 30) {
         return Ok("a read is not the mirrored blob with no commit")
     }
-    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rd_uid_of(0), "notes.txt",
+    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rd_uid_of(0), "notes.txt",
         Write)) {
         return Ok("an extension the root does not allow was granted")
     }
-    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, RF_T, rf_ask(rf_stranger(), "logo.png",
+    if let Ok(_) = repo_kernel.authorize_media(tx, t.k, d, RF_T, rf_ask(rf_stranger(), "logo.png",
         Read)) {
         return Ok("a user who was never admitted was granted a media read")
     }
@@ -2015,21 +2077,34 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
         Error(Refused(PermissionDenied(_))) => {},
         _ => return Ok("a key the Repo rotated away still signed the next key set"),
     }
-    rf_media_move(mut tx, t)
+    rf_media_move(mut tx, t, o)
 }
 
 /// A committed media move: the mirror holds the image as a node with no text, and the node
 /// moves to the new path with its blob. As in Git's tree, the folder it lands in is listed and
 /// the folder it emptied is not.
-fn rf_media_move(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+fn rf_media_move(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner) -> Result[String,
+    repo_kernel.Fault] {
     let mut items: List[iface.MirrorItem] = list.new()
     list.push(mut items, rf_node("static/uploads/old/a.png", 60, 4096))
     rf_patch(mut tx, t, RF_T, 60, None, take items)?
     let mut files: List[repo_kernel.NewFile] = list.new()
     list.push(mut files, repo_kernel.NewFile(path: "static/uploads/new/b.png", base: Some(rd_sha_n(
         60)), change: MoveFrom("static/uploads/old/a.png")))
-    let op = repo_kernel.submit(mut tx, t.k, RF_T, repo_kernel.NewOp(uid: rd_uid_of(0),
-        kind: MediaMove, branch: rd_branch(), message: string.from("Move"), files: take files))?
+    let up = rd_as(o, 0)
+    let g = rd_allowed(tx, t, up, RF_T, MediaMove("uploads", "static/uploads/old/a.png",
+        "static/uploads/new/b.png"))?
+    // A proof names the paths it was decided for: a change to any other path is refused.
+    let mut stray: List[repo_kernel.NewFile] = list.new()
+    list.push(mut stray, repo_kernel.NewFile(path: "static/uploads/new/c.png", base: Some(rd_sha_n(
+        60)), change: MoveFrom("static/uploads/old/a.png")))
+    match repo_kernel.submit(mut tx, t.k, RF_T, g, repo_kernel.NewOp(kind: MediaMove,
+        message: string.from("Move"), files: take stray)) {
+        Error(Refused(PermissionDenied(_))) => {},
+        _ => return Ok("a change to a path its proof was not decided for was submitted"),
+    }
+    let op = repo_kernel.submit(mut tx, t.k, RF_T, g, repo_kernel.NewOp(kind: MediaMove,
+        message: string.from("Move"), files: take files))?
     let mut tries: u64 = 0
     while tries < 8 {
         tries += 1
@@ -2040,7 +2115,7 @@ fn rf_media_move(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel
         }
         let lease: iface.Lease = clone(work.lease)
         let id: iface.OpId = match work.item {
-            GitHubOp(o) => clone(o),
+            GitHubOp(n) => clone(n),
             _ => iface.OpId(n: 0),
         }
         if id.n == 0 {
@@ -2118,16 +2193,31 @@ fn rf_keys(runs: List[repo_kernel.ActionRunItem]) -> String {
     take out
 }
 
-fn rf_run(mut tx: store.Tx, t: RdSimTables, now: u64, key: String, action: String, workflow: String,
-    on: Option[String]) -> Result[(), repo_kernel.Fault] {
+fn rf_run(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner, now: u64, key: String,
+    action: String, workflow: String, on: Option[String]) -> Result[(), repo_kernel.Fault] {
     let kind: iface.ContextKind = match on {
         Some(_) => Collection,
         None => Repository,
     }
-    let _ = repo_kernel.action_run(mut tx, t.k, now, rd_uid_of(0), action, iface.ActionAsk(
-        run_key: string.from(key), workflow: string.from(workflow), ref_name: rd_branch(),
-        context: iface.ActionContext(kind: take kind, name: clone(on), path: None,
-        data: list.new()), inputs: rf_inputs()))?
+    let up = rd_as(o, 0)
+    let g = rd_allowed(tx, t, up, now, Run(string.from(action)))?
+    let _ = repo_kernel.action_run(mut tx, t.k, now, g, iface.ActionAsk(run_key: string.from(key),
+        workflow: string.from(workflow), ref_name: rd_branch(), context: iface.ActionContext(
+        kind: take kind, name: clone(on), path: None, data: list.new()), inputs: rf_inputs()))?
+    Ok(())
+}
+
+/// `main`'s config as `rf_config`, with the action `retired` defined or not, at blob `n`.
+fn rf_define(mut tx: store.Tx, t: RdSimTables, n: u64, retired: bool) -> Result[(),
+    repo_kernel.Fault] {
+    let mut config = rf_config()
+    if retired {
+        list.push(mut config.actions, rf_action("retired", "Retired", "retired.yml"))
+    }
+    rf_file(mut tx, t, RF_T, ".pages.yml", n, "content: []")?
+    let _ = repo_kernel.config_put(mut tx, t.k.deps.mirror, RF_T, iface.ConfigPut(
+        branch: rd_branch(), sha: rd_sha_n(n), config: Some(take config), errors: list.new()),
+        repo_kernel.json_fields)?
     Ok(())
 }
 
@@ -2192,18 +2282,23 @@ fn rf_run_is(tx: store.Tx, t: RdSimTables, key: String, id: Option[u64], status:
 
 /// The feed: an uploaded media file once, the runs of configured actions, one cursor over both;
 /// the intake of `workflow_run`; an entry's `commit_ms`.
-fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
-    let _ = rf_setup(mut tx, t)?
+fn rf_feed(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner) -> Result[String,
+    repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
+    let _ = rf_setup(mut tx, t, d)?
     for _ in 0u64 .. 2 {
         let mut items: List[iface.MirrorItem] = list.new()
         list.push(mut items, rf_node("static/uploads/ete-photo.png", 32, 3))
         rf_patch(mut tx, t, RF_T + 10, 31, Some(rd_uid_of(0)), take items)?
     }
-    rf_run(mut tx, t, RF_T + 20, "r1", "deploy", "deploy.yml", None)?
-    rf_run(mut tx, t, RF_T + 30, "r2", "rebuild", "rebuild.yml", Some("posts"))?
-    rf_run(mut tx, t, RF_T + 40, "r3", "retired", "retired.yml", None)?
+    rf_run(mut tx, t, o, RF_T + 20, "r1", "deploy", "deploy.yml", None)?
+    rf_run(mut tx, t, o, RF_T + 30, "r2", "rebuild", "rebuild.yml", Some("posts"))?
+    rf_define(mut tx, t, 23, true)?
+    rf_run(mut tx, t, o, RF_T + 40, "r3", "retired", "retired.yml", None)?
+    rf_define(mut tx, t, 24, false)?
     let image: u64 = 65536
-    let all = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(), None,
+    let all = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), None,
         50)?
     let mut tags: List[u64] = list.new()
     for item in all {
@@ -2224,7 +2319,7 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault
     let mut before: Option[(u64, u64)] = None
     let mut paged: List[u64] = list.new()
     for _ in 0u64 .. 8 {
-        let page = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
+        let page = repo_kernel.activity_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(),
             before, 1)?
         if list.len(page) != 1 {
             break
@@ -2240,7 +2335,7 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault
     }
     // The runs views: every run of the branch for the repository, a collection's own for the
     // collection, and the newest run of each action the config still defines.
-    let every = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+    let every = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(),
         rf_context(None))?
     if rf_keys(every) != "r3 r2 r1" {
         return Ok("the repository's runs are not all three, newest first")
@@ -2251,18 +2346,18 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault
     if !named {
         return Ok("a run does not carry who started it and the inputs they gave")
     }
-    let of_posts = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_uid_of(1),
-        rd_branch(), rf_context(Some("posts")))?
+    let of_posts = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(),
+        rf_context(Some("posts")))?
     if rf_keys(of_posts) != "r2" {
         return Ok("a collection's runs are not the one run started on it")
     }
-    rf_run(mut tx, t, RF_T + 45, "r4", "deploy", "deploy.yml", None)?
-    let latest = repo_kernel.action_statuses(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+    rf_run(mut tx, t, o, RF_T + 45, "r4", "deploy", "deploy.yml", None)?
+    let latest = repo_kernel.action_statuses(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(),
         rf_context(None))?
     if rf_keys(latest) != "r4 r2" {
         return Ok("the statuses are not the newest run of each action the config defines")
     }
-    if let Ok(_) = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rf_stranger(),
+    if let Ok(_) = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rf_stranger_as(o),
         rd_branch(), rf_context(None)) {
         return Ok("a user who was never admitted read the runs")
     }
@@ -2301,8 +2396,11 @@ fn rf_entry(path: String) -> iface.EntryId {
 }
 
 /// `translations` and `overview`.
-fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
-    let _ = rf_setup(mut tx, t)?
+fn rf_views(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner) -> Result[String,
+    repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
+    let _ = rf_setup(mut tx, t, d)?
     rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
     let image: u64 = 65536
     for asked in 0u64 .. 2 {
@@ -2311,8 +2409,8 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
         } else {
             "posts/hello.fr.json"
         }
-        let got = repo_kernel.translations(tx, t.k, image, RF_T, rd_uid_of(1), rd_branch(),
-            rf_entry(from))?
+        let got = repo_kernel.translations(tx, t.k, image, RF_T, rd_as(o, 1), rd_branch(), rf_entry(
+            from))?
         if list.len(got) != 2 || got[0].locale != "en" || got[0].path != "posts/hello.json" ||
             !rf_sha_is(Some(clone(got[0].sha)), 21) || got[1].locale != "fr" || got[1].path !=
             "posts/hello.fr.json" || !rf_sha_is(Some(clone(got[1].sha)), 22) {
@@ -2320,25 +2418,25 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
                 "the siblings of a post are not its English and French files, asked from either")
         }
     }
-    if let Ok(_) = repo_kernel.translations(tx, t.k, image, RF_T, rf_stranger(), rd_branch(),
+    if let Ok(_) = repo_kernel.translations(tx, t.k, image, RF_T, rf_stranger_as(o), rd_branch(),
         rf_entry("posts/hello.json")) {
         return Ok("a user who was never admitted read an entry's siblings")
     }
-    if let Ok(_) = repo_kernel.translations(tx, t.k, 80, RF_T, rd_uid_of(1), rd_branch(), rf_entry(
+    if let Ok(_) = repo_kernel.translations(tx, t.k, 80, RF_T, rd_as(o, 1), rd_branch(), rf_entry(
         "posts/hello.json")) {
         return Ok("siblings that do not fit the frame were answered instead of refused")
     }
     // The caller's own draft, titled from what they typed, and their own visits, newest first.
-    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, repo_kernel.DraftRef(uid: rd_uid_of(0),
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, rd_as(o, 0), repo_kernel.DraftAt(
         branch: rd_branch(), entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
         "{\"title\":\"Typed\"}")))?
-    repo_kernel.visit_put(mut tx, t.k, RF_T + 20, rd_uid_of(0), rd_branch(), rf_entry(
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 20, rd_as(o, 0), rd_branch(), rf_entry(
         "posts/hello.fr.json"), "Bonjour")?
-    repo_kernel.visit_put(mut tx, t.k, RF_T + 30, rd_uid_of(0), rd_branch(), rf_entry(
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 30, rd_as(o, 0), rd_branch(), rf_entry(
         "posts/hello.json"), "Hello")?
-    repo_kernel.visit_put(mut tx, t.k, RF_T + 40, rd_uid_of(1), rd_branch(), rf_entry(
+    repo_kernel.visit_put(mut tx, t.k, RF_T + 40, rd_as(o, 1), rd_branch(), rf_entry(
         "posts/hello.json"), "Theirs")?
-    let mine = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
+    let mine = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(),
         repo_kernel.json_fields)?
     let drafted = list.len(mine.drafts) == 1 && mine.drafts[0].title == Some(string.from(
         "Typed")) && mine.drafts[0].updated_ms == RF_T + 10
@@ -2349,7 +2447,7 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
         mine.visits[1].title != Some(string.from("Bonjour")) {
         return Ok("the overview's visits are not the caller's own, newest first")
     }
-    let theirs = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+    let theirs = repo_kernel.overview(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(),
         repo_kernel.json_fields)?
     if list.len(theirs.drafts) != 0 || list.len(theirs.visits) != 1 {
         return Ok("the overview showed one user another user's draft or visits")
@@ -2357,33 +2455,36 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     Ok(string.new())
 }
 
-fn rf_about(tx: store.Tx, t: RdSimTables, take uid: iface.Uid, name: String, tongue: Option[
+fn rf_about(tx: store.Tx, t: RdSimTables, p: repo_kernel.Principal, name: String, tongue: Option[
     String]) -> Result[repo_kernel.EntryView, repo_kernel.Fault] {
-    repo_kernel.file_view(tx, t.k, 65536, RF_T + 50, take uid, rd_branch(), name, clone(tongue))
+    repo_kernel.file_view(tx, t.k, 65536, RF_T + 50, p, rd_branch(), name, clone(tongue))
 }
 
 /// `entry.read`, `file` and `shell`.
-fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
-    let _ = rf_setup(mut tx, t)?
+fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner) -> Result[String,
+    repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
+    let _ = rf_setup(mut tx, t, d)?
     rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
     rf_file(mut tx, t, RF_T, "about.json", 30, "{\"title\":\"About\"}")?
     rf_file(mut tx, t, RF_T, "about.fr.json", 31, "{\"title\":\"A propos\"}")?
     let image: u64 = 65536
     // An entry is the mirror's file and the caller's own draft of it.
-    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, repo_kernel.DraftRef(uid: rd_uid_of(0),
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 10, rd_as(o, 0), repo_kernel.DraftAt(
         branch: rd_branch(), entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
         "{\"title\":\"Typed\"}")))?
-    let mine = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch(),
-        rf_entry("posts/hello.json"))?
+    let mine = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), rf_entry(
+        "posts/hello.json"))?
     let typed = match view mine.draft {
-        Some(d) => rd_joined(d.local) == rf_text("{\"title\":\"Typed\"}"),
+        Some(held) => rd_joined(held.local) == rf_text("{\"title\":\"Typed\"}"),
         None => false,
     }
     if mine.path != "posts/hello.json" || !rf_sha_is(clone(mine.sha), 21) || rd_joined(mine.text) !=
         rf_text("{\"title\":\"Hello\"}") || !typed {
         return Ok("an entry is not read as its mirrored file with the text the caller typed")
     }
-    let theirs = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+    let theirs = repo_kernel.entry_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(),
         rf_entry("posts/hello.json"))?
     if let Some(_) = view theirs.draft {
         return Ok("an entry was read with another user's draft")
@@ -2393,10 +2494,10 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     for _ in 0u64 .. 400 {
         string.push(mut long, "0123456789")
     }
-    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 20, repo_kernel.DraftRef(uid: rd_uid_of(1),
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 20, rd_as(o, 1), repo_kernel.DraftAt(
         branch: rd_branch(), entry: rf_entry("posts/hello.fr.json"), path: None), 0, Whole(rf_text(
         long)))?
-    match repo_kernel.entry_view(tx, t.k, 2000, RF_T + 50, rd_uid_of(1), rd_branch(), rf_entry(
+    match repo_kernel.entry_view(tx, t.k, 2000, RF_T + 50, rd_as(o, 1), rd_branch(), rf_entry(
         "posts/hello.fr.json")) {
         Error(Refused(TooLarge(_))) => {},
         _ => return Ok("an entry whose draft does not fit the frame was not refused as too large"),
@@ -2404,13 +2505,18 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     // User 1 becomes a member who may only upload new files and run `rebuild`.
     let mut delegated: List[String] = list.new()
     list.push(mut delegated, "rebuild")
-    rd_sto(store.put(mut tx, t.k.deps.access.collaborators, rd_email_of(1), iface.CollaboratorRow(
-        uid: Some(rd_uid_of(1)), name: None, invited_by: None, created_ms: 0, installation_id: 7,
-        owner_id: 9, role: iface.Role(entry: iface.EntryOps(create: false, update: false,
-        rename: false, delete: false), media: iface.MediaOps(write: true, replace: false,
-        rename: false, delete: false), actions: take delegated))))?
-    let member = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch())?
-    let manager = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch())?
+    let _ = rd_sto(repo_kernel.collab_remove(mut tx, t.k.deps.access, d, iface.DirOp(
+        ulid: "reads-out"), rd_email_of(1), RF_T))?
+    let mut items: List[iface.CollabItem] = list.new()
+    list.push(mut items, iface.CollabItem(email: rd_email_of(1), uid: Some(rd_uid_of(1)),
+        name: None, invited_by: rf_stranger(), installation_id: 7, owner_id: 9, role: iface.Role(
+        entry: iface.EntryOps(create: false, update: false, rename: false, delete: false),
+        media: iface.MediaOps(write: true, replace: false, rename: false, delete: false),
+        actions: take delegated)))
+    let _ = rd_sto(repo_kernel.collab_put(mut tx, t.k.deps.access, d, iface.DirOp(ulid: "reads-in"),
+        take items, RF_T))?
+    let member = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch())?
+    let manager = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch())?
     let uploads_only = !member.permissions.manage && member.permissions.media.write &&
         !member.permissions.media.replace && !member.permissions.entry.update && rd_join(
         member.permissions.runnable, " ") == "rebuild"
@@ -2421,8 +2527,8 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
         return Ok("the shell does not report the capability set of the caller's own role")
     }
     // Reading is not a role's to withhold. A fixed file is read in the locale asked.
-    let about = rf_about(tx, t, rd_uid_of(1), "about", None)?
-    let french = rf_about(tx, t, rd_uid_of(1), "about", Some("fr"))?
+    let about = rf_about(tx, t, rd_as(o, 1), "about", None)?
+    let french = rf_about(tx, t, rd_as(o, 1), "about", Some("fr"))?
     if about.path != "about.json" || !rf_sha_is(clone(about.sha), 30) || french.path !=
         "about.fr.json" || !rf_sha_is(clone(french.sha), 31) || rd_joined(french.text) != rf_text(
         "{\"title\":\"A propos\"}") {
@@ -2440,13 +2546,13 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
         return Ok("a fixed file's view does not name the id its locale is drafted under")
     }
     // A translation of a fixed file is drafted as the entry at its own path, never as the file.
-    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 30, repo_kernel.DraftRef(uid: rd_uid_of(1),
+    let _ = repo_kernel.draft_put(mut tx, t.k, RF_T + 30, rd_as(o, 1), repo_kernel.DraftAt(
         branch: rd_branch(), entry: Entry("about", "about.fr.json"), path: None), 0, Whole(rf_text(
         "{\"title\":\"Tape\"}")))?
-    let drafted = rf_about(tx, t, rd_uid_of(1), "about", Some("fr"))?
-    let plain = rf_about(tx, t, rd_uid_of(1), "about", None)?
+    let drafted = rf_about(tx, t, rd_as(o, 1), "about", Some("fr"))?
+    let plain = rf_about(tx, t, rd_as(o, 1), "about", None)?
     let in_french = match view drafted.draft {
-        Some(d) => rd_joined(d.local) == rf_text("{\"title\":\"Tape\"}"),
+        Some(held) => rd_joined(held.local) == rf_text("{\"title\":\"Tape\"}"),
         None => false,
     }
     let in_default = match view plain.draft {
@@ -2456,7 +2562,7 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     if !in_french || in_default {
         return Ok("the draft of one locale of a fixed file is not that locale's alone")
     }
-    let german = rf_about(tx, t, rd_uid_of(1), "about", Some("de"))?
+    let german = rf_about(tx, t, rd_as(o, 1), "about", Some("de"))?
     let absent = match view german.sha {
         Some(_) => false,
         None => list.len(german.text) == 0,
@@ -2464,13 +2570,13 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     if german.path != "about.de.json" || !absent {
         return Ok("a locale with no file yet was read as another locale's file")
     }
-    if let Ok(_) = rf_about(tx, t, rd_uid_of(1), "about", Some("xx")) {
+    if let Ok(_) = rf_about(tx, t, rd_as(o, 1), "about", Some("xx")) {
         return Ok("a fixed file was read in a locale it does not configure")
     }
-    if let Ok(_) = rf_about(tx, t, rd_uid_of(1), "posts", None) {
+    if let Ok(_) = rf_about(tx, t, rd_as(o, 1), "posts", None) {
         return Ok("a collection was read as a fixed file")
     }
-    if let Ok(_) = rf_about(tx, t, rf_stranger(), "about", None) {
+    if let Ok(_) = rf_about(tx, t, rf_stranger_as(o), "about", None) {
         return Ok("a user who was never admitted read a fixed file")
     }
     // Without `create`, a file the mirror does not hold is refused as upstream's editor refused
@@ -2479,12 +2585,12 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     let _ = repo_kernel.config_put(mut tx, t.k.deps.mirror, RF_T + 40, iface.ConfigPut(
         branch: rd_branch(), sha: rd_sha_n(40), config: Some(rf_config_of(false)),
         errors: list.new()), repo_kernel.json_fields)?
-    let barred = match rf_about(tx, t, rd_uid_of(1), "about", Some("de")) {
+    let barred = match rf_about(tx, t, rd_as(o, 1), "about", Some("de")) {
         Error(Refused(Invalid(why))) => why ==
             "This file does not exist and creating it is disabled",
         _ => false,
     }
-    if !barred || !rf_sha_is(clone(rf_about(tx, t, rd_uid_of(1), "about", None)?.sha), 30) {
+    if !barred || !rf_sha_is(clone(rf_about(tx, t, rd_as(o, 1), "about", None)?.sha), 30) {
         return Ok("a fixed file that may not be created was not refused only while it is absent")
     }
     Ok(string.new())
@@ -2540,8 +2646,9 @@ fn rf_media_of(tx: store.Tx, t: RdSimTables, search: String, sort: String, take 
     Ok(take out)
 }
 
-fn rf_plan(tx: store.Tx, t: RdSimTables, to: String) -> Result[String, repo_kernel.Fault] {
-    let steps = repo_kernel.rename_plan(tx, t.k, RF_T, rd_uid_of(1), rd_branch(), "posts",
+fn rf_plan(tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner, to: String) -> Result[String,
+    repo_kernel.Fault] {
+    let steps = repo_kernel.rename_plan(tx, t.k, RF_T, rd_as(o, 1), rd_branch(), "posts",
         "posts/hello.json", to)?
     let mut out = string.new()
     for step in steps {
@@ -2555,8 +2662,11 @@ fn rf_plan(tx: store.Tx, t: RdSimTables, to: String) -> Result[String, repo_kern
     Ok(take out)
 }
 
-fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
-    let _ = rf_setup(mut tx, t)?
+fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: repo_kernel.Owner) -> Result[String,
+    repo_kernel.Fault] {
+    let dp = repo_kernel.principal(o, ra_directory())
+    let d = ra_dir(dp)
+    let _ = rf_setup(mut tx, t, d)?
     rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
     rf_file(mut tx, t, RF_T, "posts/other.json", 23, "{\"title\":\"Other\"}")?
     let mut pics: List[iface.MirrorItem] = list.new()
@@ -2575,11 +2685,11 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.F
         return Ok("a locale with no files listed another locale's")
     }
     // A rename takes the existing translations along and stays in its locale.
-    if rf_plan(tx, t, "posts/hi.json")? !=
+    if rf_plan(tx, t, o, "posts/hi.json")? !=
         "posts/hello.json>posts/hi.json posts/hello.fr.json>posts/hi.fr.json" {
         return Ok("a rename plan is not the entry and then its French file under the new name")
     }
-    if let Ok(_) = rf_plan(tx, t, "posts/hi.fr.json") {
+    if let Ok(_) = rf_plan(tx, t, o, "posts/hi.fr.json") {
         return Ok("a rename plan moved the English file onto a French path")
     }
     // Media by size and by name, and a search by name whatever the letter case.
@@ -2676,17 +2786,18 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
         (list.new(), list.new())
     }
     let env = RfEnv(t: take t, part: part, signed: take signed)
-    let outcome = store.run(mut db, None, env, fn(mut tx, e) -> Result[String, repo_kernel.Fault] {
+    let outcome = repo_kernel.as_owner(mut db, None, take env, fn(mut tx: store.Tx,
+        o: repo_kernel.Owner, e: RfEnv) -> Result[String, repo_kernel.Fault] {
         if e.part == 0 {
-            rf_grants(mut tx, e.t, clone(e.signed))
+            rf_grants(mut tx, e.t, o, clone(e.signed))
         } else if e.part == 1 {
-            rf_feed(mut tx, e.t)
+            rf_feed(mut tx, e.t, o)
         } else if e.part == 3 {
-            rf_listings(mut tx, e.t)
+            rf_listings(mut tx, e.t, o)
         } else if e.part == 4 {
-            rf_reads(mut tx, e.t)
+            rf_reads(mut tx, e.t, o)
         } else {
-            rf_views(mut tx, e.t)
+            rf_views(mut tx, e.t, o)
         }
     }) ?=> |_| string.from("harness: store.run failed")
     match take outcome {
@@ -2724,7 +2835,8 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
 /// name two paths; a media commit carries the wrong template, an unfilled token or the app as
 /// author where the root says the user; a grant is given for an extension the root forbids or
 /// to a user who was never admitted; a Repo takes a second seed, old facts, or a key set that
-/// no current Directory key signed.
+/// no current Directory key signed; `submit` takes a change to a path the caller's proof was
+/// not decided for.
 @test
 fn media_grant_follows_policy(c: Clock, r: Random) -> Result[(), String] waits {
     rf_case(c, r, 0, "media_grant_follows_policy")

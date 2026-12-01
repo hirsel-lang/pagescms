@@ -23,7 +23,7 @@ pub type EntryVerb: codec + send = Look | Create | Update | Delete | History
 
 /// The canonical repository path the request is allowed for, and for a move its destination.
 /// `path` is empty for `Open` and `Manage`.
-pub type Allowed: codec + send {
+pub type Decision: codec + send {
     path: String,
     dest: Option[String]
 }
@@ -625,7 +625,7 @@ pub fn file_creatable(config: Option[iface.Config], name: String) -> bool {
     }
 }
 
-fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Allowed,
+fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Result[Decision,
     iface.Refusal] {
     match verb {
         Create => if !item.operations.create {
@@ -640,10 +640,10 @@ fn decide_entry(item: iface.ContentItem, verb: EntryVerb, path: String) -> Resul
         _ => {},
     }
     let (take physical, _) = entry_path(item, path)?
-    Ok(Allowed(path: take physical, dest: None))
+    Ok(Decision(path: take physical, dest: None))
 }
 
-fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Result[Allowed,
+fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Result[Decision,
     iface.Refusal] {
     let (take source, source_locale) = entry_path(item, from)?
     let movable = match item.kind {
@@ -661,10 +661,10 @@ fn decide_entry_move(item: iface.ContentItem, from: String, to: String) -> Resul
     if source == target {
         return Error(invalid("The path has not changed"))
     }
-    Ok(Allowed(path: take source, dest: Some(take target)))
+    Ok(Decision(path: take source, dest: Some(take target)))
 }
 
-fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Result[Allowed,
+fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Result[Decision,
     iface.Refusal] {
     if !item.operations.create {
         return Error(invalid("Creating entries is disabled for this collection"))
@@ -678,7 +678,7 @@ fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Res
         return Error(invalid("Folder name is invalid"))
     }
     let made = collection_folder(item, join_two(base, slash_join(segs)))?
-    Ok(Allowed(path: take made, dest: None))
+    Ok(Decision(path: take made, dest: None))
 }
 
 // ---- Media -----------------------------------------------------------------------------------
@@ -720,7 +720,7 @@ pub fn extension_in(allowed: List[String], path: String) -> bool {
     false
 }
 
-fn decide_media(root: iface.MediaRoot, verb: iface.MediaVerb, path: String) -> Result[Allowed,
+fn decide_media(root: iface.MediaRoot, verb: iface.MediaVerb, path: String) -> Result[Decision,
     iface.Refusal] {
     let asked = media_path(root, path)?
     if asked == canon_path(root.input)? {
@@ -732,10 +732,10 @@ fn decide_media(root: iface.MediaRoot, verb: iface.MediaVerb, path: String) -> R
             _ => "This file extension is not allowed",
         }))
     }
-    Ok(Allowed(path: take asked, dest: None))
+    Ok(Decision(path: take asked, dest: None))
 }
 
-fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[Allowed,
+fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[Decision,
     iface.Refusal] {
     let base = canon_path(root.input)?
     let source = media_path(root, from)?
@@ -752,10 +752,10 @@ fn decide_media_move(root: iface.MediaRoot, from: String, to: String) -> Result[
     if target == source {
         return Error(invalid("The filename has not changed"))
     }
-    Ok(Allowed(path: take source, dest: Some(take target)))
+    Ok(Decision(path: take source, dest: Some(take target)))
 }
 
-fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) -> Result[Allowed,
+fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) -> Result[Decision,
     iface.Refusal] {
     let base = media_path(root, parent)?
     let segs = path_segments(folder)?
@@ -763,7 +763,7 @@ fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) ->
         return Error(invalid("Media folder name is invalid"))
     }
     let made = media_path(root, join_two(base, slash_join(segs)))?
-    Ok(Allowed(path: take made, dest: None))
+    Ok(Decision(path: take made, dest: None))
 }
 
 // ---- The decision ----------------------------------------------------------------------------
@@ -771,7 +771,7 @@ fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) ->
 /// `Config` (`None` when the branch has no valid `.pages.yml`). The set must hold the operation
 /// the request needs. Then every path of the request is checked on its own: the item or root
 /// must own it by whole segments, with the configured extension, locale rule and operations.
-pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowed, iface.Refusal] {
+pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Decision, iface.Refusal] {
     if let Some(op) = needs(ask) {
         if !allows(can, op) {
             return Error(PermissionDenied(string.from(match op {
@@ -782,8 +782,8 @@ pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowe
         }
     }
     match ask {
-        Open => return Ok(Allowed(path: string.new(), dest: None)),
-        Manage => return Ok(Allowed(path: string.new(), dest: None)),
+        Open => return Ok(Decision(path: string.new(), dest: None)),
+        Manage => return Ok(Decision(path: string.new(), dest: None)),
         _ => {},
     }
     let Some(cfg) = view config else {
@@ -792,7 +792,7 @@ pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowe
     match ask {
         Listing(name, folder) => {
             let at = collection_of(cfg, name)?
-            Ok(Allowed(path: collection_folder(cfg.content[at], folder)?, dest: None))
+            Ok(Decision(path: collection_folder(cfg.content[at], folder)?, dest: None))
         },
         Entry(verb, name, path) => decide_entry(cfg.content[content_of(cfg, name)?], verb, path),
         EntryMove(name, from, to) => decide_entry_move(cfg.content[content_of(cfg, name)?], from,
@@ -806,12 +806,12 @@ pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowe
         Run(name) => {
             for defined in configured_actions(cfg) {
                 if defined == name {
-                    return Ok(Allowed(path: string.new(), dest: None))
+                    return Ok(Decision(path: string.new(), dest: None))
                 }
             }
             Error(NotFound(named("Action ", name, " was not found")))
         },
-        _ => Ok(Allowed(path: string.new(), dest: None)),
+        _ => Ok(Decision(path: string.new(), dest: None)),
     }
 }
 

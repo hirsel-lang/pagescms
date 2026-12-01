@@ -45,7 +45,7 @@ fn tr_encoded(row: Translation) -> u64 {
 /// An item without separate-file locales, an entry with no path yet and `.pages.yml` have no
 /// siblings. The rows of one item fit one image; a config with more locales than that is
 /// refused as `TooLarge` instead of being answered in part.
-pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, entry: iface.EntryId) -> Result[List[Translation], Fault] {
     ob_live(tx, t)?
     let cfg = load_config(tx, t.deps.mirror, branch)?
@@ -54,7 +54,7 @@ pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid:
         Entry(collection, path) => (string.from(collection), Some(string.from(path))),
         File(file) => (string.from(file), None),
         _ => {
-            let _ = ob_admitted(tx, t, uid, now)?
+            let _ = ob_admitted(tx, t, p, now)?
             return Ok(take out)
         },
     }
@@ -62,7 +62,7 @@ pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid:
         Some(path) => Entry(Look, string.from(name), string.from(path)),
         None => Open,
     }
-    let (_, take allowed) = tr_ok(authorize(tx, t.deps.access, uid, now, cfg, want))?
+    let allowed = tr_ok(decided(tx, t, p, now, cfg, want))?
     let Some(c) = view cfg else {
         return refuse(NotFound(string.from("Repository configuration not found")))
     }
@@ -123,12 +123,12 @@ pub type RenameStep: codec + send {
 /// the entry first. In a collection with one file per locale the others are the entry's
 /// existing translations, in the config's locale order, each moved to the new path encoded for
 /// its own locale; a rename cannot change the entry's locale. Nothing is written.
-pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, branch: String,
+pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch: String,
     collection: String, path: String, new_path: String) -> Result[List[RenameStep], Fault] {
     ob_live(tx, t)?
     let cfg = load_config(tx, t.deps.mirror, branch)?
     let want: Ask = EntryMove(string.from(collection), string.from(path), string.from(new_path))
-    let (_, take allowed) = tr_ok(authorize(tx, t.deps.access, uid, now, cfg, want))?
+    let allowed = tr_ok(decided(tx, t, p, now, cfg, want))?
     let target = match view allowed.dest {
         Some(dest) => string.from(dest),
         None => return refuse(Invalid(string.from("A rename needs a new path."))),

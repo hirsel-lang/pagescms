@@ -23,7 +23,7 @@ edges = ["std@1"]
 id = "hirsel.ai/pagescms/repo_kernel@1"
 version = "1.0.0"
 source = "member:kernel/repo"
-edges = ["hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
+edges = ["hirsel.ai/pagescms/iface@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "jwtbind@1"

@@ -8,9 +8,6 @@ const PLACE_BYTES: u64 = 67108864u64
 /// The `Caller.issuer` of a harness token.
 const ISSUER: u8 = 3u8
 
-/// The token subject of the Directory-only entries.
-pub const DIRECTORY: String = "directory"
-
 pub type Tables: shareable + send {
     k: repo_kernel.DraftTables,
     clock: store.Cell[u64]

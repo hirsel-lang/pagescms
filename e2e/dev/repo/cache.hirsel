@@ -4,9 +4,9 @@ pub type RefreshArgs: codec + send {
     scope: iface.CacheScope
 }
 
-fn refresh(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RefreshArgs) -> Result[
-    (), iface.Refusal] {
-    let _ = repo.allowed(tx, t, caller, a.branch, Manage)?
+fn refresh(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: RefreshArgs) ->
+    Result[(), iface.Refusal] {
+    let _ = repo.allowed(tx, t, p, a.branch, Manage)?
     let now = repo.now_of(tx, t)?
     repo_kernel.enqueue(mut tx, t.k, now, Sync(string.from(a.branch), Refresh(
         a.scope))) ?=> repo.fault
@@ -15,6 +15,6 @@ fn refresh(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Refr
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(refresh), repo.CALL_BYTES,
+    repo_kernel.transact_unrecovered(mut r, code.describe(refresh), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)
 }

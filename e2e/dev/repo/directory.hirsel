@@ -1,9 +1,6 @@
 // The Directory-only entries of the dev Repo (docs/DESIGN.md §2.5 "Directory-only entries"),
-// called by the harness with a `directory` token, plus `tick`, which sets the `clock` cell.
-fn is_directory(caller: runner.Caller) -> bool {
-    caller.subject == string.as_bytes(main.DIRECTORY)
-}
-
+// called by the harness with a `directory` token, plus `tick`, which sets the `clock` cell. Each
+// takes the kernel's `Directory` proof of its caller.
 fn pair(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[(iface.RepoReply, List[
     iface.RepoEffect]), store.Error]) -> Result[iface.RepoReply, iface.Refusal] {
     let (take reply, take out) = r ?=> repo.unavailable_store
@@ -18,29 +15,29 @@ fn kernel_out(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[repo_ke
     Ok(take reply)
 }
 
-fn dispatch(mut tx: store.Tx, t: main.Tables, now: u64, c: iface.RepoCall) -> Result[
-    iface.RepoReply, iface.Refusal] {
+fn dispatch(mut tx: store.Tx, t: main.Tables, d: repo_kernel.Directory, now: u64,
+    c: iface.RepoCall) -> Result[iface.RepoReply, iface.Refusal] {
     match c {
         Identify(facts) => {
             let got = repo_kernel.identify(mut tx, t.k, clone(facts))
             kernel_out(mut tx, t, now, take got)
         },
         Admit(a) => {
-            let got = repo_kernel.admit(mut tx, t.k.deps.access, a)
+            let got = repo_kernel.admit(mut tx, t.k.deps.access, d, a)
             pair(mut tx, t, now, take got)
         },
-        Revoke(uid, version) => Ok(repo_kernel.revoke(mut tx, t.k.deps.access, uid,
+        Revoke(uid, version) => Ok(repo_kernel.revoke(mut tx, t.k.deps.access, d, uid,
             version) ?=> repo.unavailable_store),
         CollabPut(op, items) => {
-            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, op, items, now)
+            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, d, op, items, now)
             pair(mut tx, t, now, take got)
         },
         CollabRemove(op, email) => {
-            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, op, email, now)
+            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, d, op, email, now)
             pair(mut tx, t, now, take got)
         },
         Forget(uid, email) => {
-            let (take reply, take out) = repo_kernel.forget_user(mut tx, t.k, uid,
+            let (take reply, take out) = repo_kernel.forget_user(mut tx, t.k, d, uid,
                 email) ?=> repo.fault
             repo.effects(mut tx, t, now, take out)?
             Ok(take reply)
@@ -94,7 +91,7 @@ fn dispatch(mut tx: store.Tx, t: main.Tables, now: u64, c: iface.RepoCall) -> Re
             repo.effects(mut tx, t, now, take out)?
             Ok(Done)
         },
-        AuthorizeMedia(ask) => Ok(Media(repo_kernel.authorize_media(tx, t.k, now, clone(
+        AuthorizeMedia(ask) => Ok(Media(repo_kernel.authorize_media(tx, t.k, d, now, clone(
             ask)) ?=> repo.fault)),
         CacheReset(scope) => {
             let got = repo_kernel.cache_reset(mut tx, t.k, scope)
@@ -103,19 +100,17 @@ fn dispatch(mut tx: store.Tx, t: main.Tables, now: u64, c: iface.RepoCall) -> Re
         Keys(keyset, signature) => Ok(repo_kernel.rotate_keys(mut tx, t.k, clone(keyset), clone(
             signature)) ?=> repo.fault),
         CollabRevoke(op, which) => {
-            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, op, which, now)
+            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, d, op, which, now)
             pair(mut tx, t, now, take got)
         },
     }
 }
 
-fn call(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take c: iface.RepoCall) -> Result[
-    iface.RepoReply, iface.Refusal] {
-    if !is_directory(caller) {
-        return Error(PermissionDenied(string.from("Directory only")))
-    }
+fn call(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take c: iface.RepoCall) ->
+    Result[iface.RepoReply, iface.Refusal] {
+    let d = repo_kernel.directory(p)?
     let now = repo.now_of(tx, t)?
-    let reply = dispatch(mut tx, t, now, c)?
+    let reply = dispatch(mut tx, t, d, now, c)?
     Ok(take reply)
 }
 
@@ -126,11 +121,9 @@ pub type Tick: codec + send {
     repo_id: iface.RepoId
 }
 
-fn tick(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Tick) -> Result[(),
+fn tick(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Tick) -> Result[(),
     iface.Refusal] {
-    if !is_directory(caller) {
-        return Error(PermissionDenied(string.from("Directory only")))
-    }
+    let _ = repo_kernel.directory(p)?
     store.cell_set(mut tx, t.clock, a.now_ms) ?=> repo.unavailable_store
     let held = store.cell_fetch(tx, t.k.deps.identity) ?=> repo.unavailable_store
     if let None = held {
@@ -151,7 +144,8 @@ pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[()
     // leaves the session too little room and every view subscription ends.
     runner.with_reply_max(mut r, 40960u64, scoped fn(mut reg: runner.Registry[jwtbind.Grant,
         main.Tables]) -> Result[(), runner.RegisterError] {
-        runner.transact_unrecovered(mut reg, code.describe(call), 4194304u64, runner.DEFAULT_STEPS)
+        repo_kernel.transact_unrecovered(mut reg, code.describe(call), 4194304u64,
+            runner.DEFAULT_STEPS)
     })?
-    runner.transact_unrecovered(mut r, code.describe(tick), 1048576u64, runner.DEFAULT_STEPS)
+    repo_kernel.transact_unrecovered(mut r, code.describe(tick), 1048576u64, runner.DEFAULT_STEPS)
 }

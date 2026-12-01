@@ -2,6 +2,13 @@
 // `activity` and `seen`, the Directory-only entries that write them, and the check every view
 // and call starts with. Each function runs inside the caller's transaction, so the rows a
 // decision read are in that transaction's read set: deleting one re-runs and ends a view.
+//
+// Authority is a value, minted here only (§2.6 "Proofs"). The runner's Caller of one entry
+// call becomes a `Principal` in this module's registration adapters, never in a Place body.
+// From it come scoped proofs anchored to that call: `Directory` for the Directory-only entries,
+// `Who` for an admitted user, `Allowed` for one decided request. A proof cannot be built,
+// stored, sent or carried into another transaction outside this module, and every guarded
+// entry takes its keys from the proof, so a check of one thing never authorizes another.
 /// `activity[(branch, occurred_ms, id)]`; branch `""` is repository-wide.
 pub type ActivityKey = (String, u64, u64)
 
@@ -26,7 +33,7 @@ fn seen_tag(kind: iface.SeenKind) -> u32 {
 /// `Revoke` of that user carried: it outlives the admission row, so an `Admit` that arrives
 /// after a newer `Revoke` is recognised as old. `Forget` leaves it at the largest version, a
 /// row with no personal data. `access_seq` numbers activity rows and membership notices.
-pub type AccessTables: shareable + send {
+pub opaque type AccessTables: shareable + send {
     admissions: store.Table[iface.Uid, iface.Admission],
     admission_floor: store.Table[iface.Uid, u64],
     collaborators: store.Table[iface.Email, iface.CollaboratorRow],
@@ -83,13 +90,13 @@ fn next_seq(mut tx: store.Tx, t: AccessTables) -> Result[u64, store.Error] {
 
 // ---- `seen` ----------------------------------------------------------------------------------
 /// The committed reply of the keyed entry, when it ran before.
-pub fn seen_get(tx: store.Tx, t: AccessTables, kind: iface.SeenKind, key: String) -> Result[Option[
+fn seen_get(tx: store.Tx, t: AccessTables, kind: iface.SeenKind, key: String) -> Result[Option[
     iface.RepoReply], store.Error] {
     store.fetch(tx, t.seen, (seen_tag(kind), string.from(key)))
 }
 
 /// Records the reply of a keyed entry in the transaction that applies it.
-pub fn seen_put(mut tx: store.Tx, t: AccessTables, kind: iface.SeenKind, key: String,
+fn seen_put(mut tx: store.Tx, t: AccessTables, kind: iface.SeenKind, key: String,
     take reply: iface.RepoReply) -> Result[(), store.Error] {
     store.put(mut tx, t.seen, (seen_tag(kind), string.from(key)), take reply)
 }
@@ -116,7 +123,7 @@ fn scope_rows(tx: store.Tx, t: AccessTables, branch: String) -> Result[List[Acti
 
 /// Adds one event to a branch's feed (`""`: the repository-wide feed) and drops the oldest
 /// events beyond `ACTIVITY_KEPT` in that scope.
-pub fn activity_add(mut tx: store.Tx, t: AccessTables, branch: String, now_ms: u64,
+fn activity_add(mut tx: store.Tx, t: AccessTables, branch: String, now_ms: u64,
     take row: iface.ActivityRow) -> Result[(), store.Error] {
     let id = next_seq(mut tx, t)?
     store.put(mut tx, t.activity, (string.from(branch), now_ms, id), take row)?
@@ -154,10 +161,10 @@ fn newer_first(a: ActivityItem, b: ActivityItem) -> Order {
 
 /// The feed rows a caller sees on `branch`, in no order: the branch's events and, for a manager
 /// only, the repository-wide ones (collaborator events carry email addresses).
-pub fn activity_rows(tx: store.Tx, t: AccessTables, who: Who, branch: String) -> Result[List[
+fn activity_rows(tx: store.Tx, t: AccessTables, who: Who, branch: String) -> Result[List[
     ActivityItem], store.Error] {
     let mut all = scope_rows(tx, t, branch)?
-    if let User = who.source {
+    if let User = who.c.source {
         if branch != "" {
             let mut wide = scope_rows(tx, t, "")?
             while let Some(take item) = list.pop(mut wide) {
@@ -171,7 +178,7 @@ pub fn activity_rows(tx: store.Tx, t: AccessTables, who: Who, branch: String) ->
 }
 
 /// `all` newest first, cut to the newest `kept` rows.
-pub fn activity_newest(take all: List[ActivityItem], kept: u64) -> List[ActivityItem] {
+fn activity_newest(take all: List[ActivityItem], kept: u64) -> List[ActivityItem] {
     let mut sorted = take all
     list.sort_stable(mut sorted, newer_first)
     let mut rest: List[ActivityItem] = list.new()
@@ -190,7 +197,7 @@ pub fn activity_newest(take all: List[ActivityItem], kept: u64) -> List[Activity
 
 /// Whether a row comes after the cursor of the previous page: `before` is the `(at_ms, id)` of
 /// that page's last row.
-pub fn activity_after(item: ActivityItem, before: Option[(u64, u64)]) -> bool {
+fn activity_after(item: ActivityItem, before: Option[(u64, u64)]) -> bool {
     match before {
         Some((at_ms, id)) => item.at_ms < at_ms || item.at_ms == at_ms && item.id < id,
         None => true,
@@ -226,8 +233,8 @@ fn notice(mut tx: store.Tx, t: AccessTables, email: iface.Email, uid: Option[ifa
 /// `Admit`: stores the admission when its version is newer than every `Admit` and `Revoke` of
 /// that user so far, and binds the user to the collaborator row of a verified email that has no
 /// user yet. A repeat of the stored version answers `Done`; anything older, `Superseded`.
-pub fn admit(mut tx: store.Tx, t: AccessTables, a: iface.Admission) -> Result[(iface.RepoReply,
-    List[iface.RepoEffect]), store.Error] {
+pub fn admit(mut tx: store.Tx, t: AccessTables, _d: Directory, a: iface.Admission) -> Result[(
+    iface.RepoReply, List[iface.RepoEffect]), store.Error] {
     let mut effects: List[iface.RepoEffect] = list.new()
     let floor = floor_of(tx, t, a.uid)?
     if a.version <= floor {
@@ -255,8 +262,8 @@ pub fn admit(mut tx: store.Tx, t: AccessTables, a: iface.Admission) -> Result[(i
 
 /// `Revoke(uid, version)`: deletes the admission unless a newer `Admit` or `Revoke` was applied.
 /// At equal versions the revoke wins.
-pub fn revoke(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, version: u64) -> Result[
-    iface.RepoReply, store.Error] {
+pub fn revoke(mut tx: store.Tx, t: AccessTables, _d: Directory, uid: iface.Uid, version: u64) ->
+    Result[iface.RepoReply, store.Error] {
     if version < floor_of(tx, t, uid)? {
         return Ok(Superseded)
     }
@@ -267,8 +274,7 @@ pub fn revoke(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, version: u64) -
 
 /// When the last admission that is good at `now_ms` runs out: until then a Caller can still
 /// enqueue work. `None` when nobody is admitted.
-pub fn admitted_until(tx: store.Tx, t: AccessTables, now_ms: u64) -> Result[Option[u64],
-    store.Error] {
+fn admitted_until(tx: store.Tx, t: AccessTables, now_ms: u64) -> Result[Option[u64], store.Error] {
     let mut last: Option[u64] = None
     let mut rows = store.range(tx, t.admissions, Unbounded, Unbounded)?
     while let Some((_, a)) = store.next_in(tx, mut rows)? {
@@ -287,8 +293,9 @@ pub fn admitted_until(tx: store.Tx, t: AccessTables, now_ms: u64) -> Result[Opti
 /// `CollabPut(op, items)`: adds each email that is not a member yet and answers `Added` or
 /// `Duplicate` per item. A retry of `op` answers what the first run answered and changes
 /// nothing, so a retry after a removal does not bring the member back.
-pub fn collab_put(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, items: List[iface.CollabItem],
-    now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+pub fn collab_put(mut tx: store.Tx, t: AccessTables, _d: Directory, op: iface.DirOp, items: List[
+    iface.CollabItem], now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]),
+    store.Error] {
     let mut effects: List[iface.RepoEffect] = list.new()
     if let Some(take reply) = seen_get(tx, t, Op, op.ulid)? {
         return Ok((take reply, take effects))
@@ -323,8 +330,9 @@ pub fn collab_put(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, items: Lis
 
 /// `CollabRemove(op, email)`: deletes the member. Every view of a caller admitted through that
 /// row read it, so each ends at this commit.
-pub fn collab_remove(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, email: iface.Email,
-    now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+pub fn collab_remove(mut tx: store.Tx, t: AccessTables, _d: Directory, op: iface.DirOp,
+    email: iface.Email, now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]),
+    store.Error] {
     let mut effects: List[iface.RepoEffect] = list.new()
     if let Some(take reply) = seen_get(tx, t, Op, op.ulid)? {
         return Ok((take reply, take effects))
@@ -342,8 +350,9 @@ pub fn collab_remove(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, email: 
 /// or the repository changed owner. Deletes every member `which` names, with the notice and the
 /// activity row of a removal for each; every view of a caller admitted through one of those rows
 /// ends at this commit. A retry of `op` changes nothing.
-pub fn collab_revoke(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, which: iface.CollabMatch,
-    now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+pub fn collab_revoke(mut tx: store.Tx, t: AccessTables, _d: Directory, op: iface.DirOp,
+    which: iface.CollabMatch, now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]),
+    store.Error] {
     let mut effects: List[iface.RepoEffect] = list.new()
     if let Some(take reply) = seen_get(tx, t, Op, op.ulid)? {
         return Ok((take reply, take effects))
@@ -375,7 +384,7 @@ pub fn collab_revoke(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, which: 
 /// the user's name, image and id from every activity row, the activity rows about that email,
 /// and the user as the inviter of other members. The floor stays at the largest version so no
 /// late `Admit` can store the user's data again. Running it twice changes nothing more.
-pub fn forget(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, email: iface.Email) -> Result[(
+fn forget(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, email: iface.Email) -> Result[(
     iface.RepoReply, List[iface.RepoEffect]), store.Error] {
     let mut effects: List[iface.RepoEffect] = list.new()
     let _ = store.delete(mut tx, t.admissions, clone(uid))?
@@ -428,10 +437,39 @@ pub fn forget(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, email: iface.Em
     Ok((Done, take effects))
 }
 
-// ---- The check every view and call starts with ---------------------------------------------
-/// An admitted caller, read from `admissions` in this transaction, with the capability set of
-/// that admission: a manager's, or the one of the member's role in `collaborators`.
-pub type Who: codec + send {
+// ---- Proofs ------------------------------------------------------------------------------------
+/// The token subject of the Directory's Caller: `bind_app` maps a Directory bearer (§2.5
+/// "Directory-only entries") to it. A user's subject is a ULID, never this word.
+pub const DIRECTORY: String = "directory"
+
+/// The runner-given Caller of one entry call, minted only by this module's adapters
+/// (`transact_unrecovered`, `query_as`, `as_owner`).
+pub opaque scoped type Principal {
+    who: store.Caller
+}
+
+/// The caller of this entry call is the Directory: the Directory-only entries take it.
+pub opaque scoped type Directory {
+    at: u8
+}
+
+/// The admitted caller of this entry call, read from `admissions` (and, for a member,
+/// `collaborators`) in this transaction, with the capability set of that admission.
+pub opaque scoped type Who {
+    c: Checked
+}
+
+/// One request `authorize` allowed for this entry call: whose, on which branch, the canonical
+/// path and a move's destination. The guarded entries take their keys from it.
+pub opaque scoped type Allowed {
+    c: Checked,
+    branch: String,
+    decision: Decision,
+    ask: Ask
+}
+
+/// What `caller` read: the admission and its capability set.
+type Checked: codec + send {
     uid: iface.Uid,
     source: iface.Source,
     can: Can,
@@ -445,11 +483,31 @@ fn unavailable(take e: store.Error) -> iface.Refusal {
     Unavailable(string.from("The repository store is unavailable"))
 }
 
-/// The caller behind a token subject, or the refusal. Reads `admissions[uid]` and, for a member
-/// admitted through the installation, `collaborators[email]`: nothing else stands in for those
-/// two rows, so a removed member is refused by the next call and the next run of every view.
-/// A member needs a verified email and a row that is unbound or bound to this user.
-pub fn caller(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Result[Who,
+/// The user a Principal names: an anonymous Caller (issuer 1) or a subject that is not text
+/// names nobody, and `admissions` has no row for the empty uid.
+fn uid_of(p: Principal) -> iface.Uid {
+    if p.who.issuer == 1u8 {
+        return iface.Uid(ulid: string.new())
+    }
+    match string.from_utf8(clone(p.who.subject)) {
+        Ok(text) => iface.Uid(ulid: text),
+        Error(_) => iface.Uid(ulid: string.new()),
+    }
+}
+
+/// The Directory proof of this call, or `PermissionDenied`.
+pub fn directory(p: Principal) -> Result[Directory, iface.Refusal] in p {
+    if p.who.issuer == 1u8 || p.who.subject != string.as_bytes(DIRECTORY) {
+        return Error(PermissionDenied(string.from("Directory only")))
+    }
+    Ok(Directory(at: 0u8))
+}
+
+/// The user behind `uid`, or the refusal. Reads `admissions[uid]` and, for a member admitted
+/// through the installation, `collaborators[email]`: nothing else stands in for those two rows,
+/// so a removed member is refused by the next call and the next run of every view. A member
+/// needs a verified email and a row that is unbound or bound to this user.
+fn check(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Result[Checked,
     iface.Refusal] {
     let held = store.fetch(tx, t.admissions, clone(uid)) ?=> unavailable
     let Some(a) = take held else {
@@ -473,16 +531,170 @@ pub fn caller(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Res
         }
         can = Member(clone(row.role))
     }
-    Ok(Who(uid: clone(a.uid), source: a.source, can: take can, email: clone(a.email), name: clone(
-        a.name), image: clone(a.image), github_login: clone(a.github_login)))
+    Ok(Checked(uid: clone(a.uid), source: a.source, can: take can, email: clone(a.email),
+        name: clone(a.name), image: clone(a.image), github_login: clone(a.github_login)))
 }
 
-/// The caller and the policy decision for `ask` under the branch's `Config`.
-pub fn authorize(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64, config: Option[
-    iface.Config], ask: Ask) -> Result[(Who, Allowed), iface.Refusal] {
-    let who = caller(tx, t, uid, now_ms)?
-    let allowed = decide(config, who.can, ask)?
-    Ok((take who, take allowed))
+/// The caller of this entry call as an admitted user, or the refusal (`check`).
+pub fn caller(tx: store.Tx, t: AccessTables, p: Principal, now_ms: u64) -> Result[Who,
+    iface.Refusal] in p {
+    Ok(Who(c: check(tx, t, uid_of(p), now_ms)?))
+}
+
+/// The capability set of an admitted caller (§3.7 "Roles").
+pub fn can_of(w: Who) -> Can {
+    clone(w.c.can)
+}
+
+/// The caller and the policy decision for `ask` under `branch`'s `Config`, read from the
+/// mirror in this transaction (`None` when the branch has no valid `.pages.yml`).
+pub fn authorize(tx: store.Tx, t: DraftTables, p: Principal, now_ms: u64, branch: String,
+    ask: Ask) -> Result[Allowed, iface.Refusal] in p {
+    if let Some(id) = store.cell_fetch(tx, t.deps.identity) ?=> unavailable {
+        match id.state {
+            Purged => return Error(Purged),
+            Live => {},
+        }
+    }
+    let c = check(tx, t.deps.access, uid_of(p), now_ms)?
+    let row = store.fetch(tx, t.deps.mirror.configs, string.from(branch)) ?=> unavailable
+    let config: Option[iface.Config] = match view row {
+        Some(r) => clone(r.config),
+        None => None,
+    }
+    let decision = decide(config, c.can, ask)?
+    Ok(Allowed(c: take c, branch: string.from(branch), decision: take decision, ask: clone(ask)))
+}
+
+/// The policy decision for `ask` under `config` for the caller of a view, which answers what
+/// it decides and keeps no proof.
+fn decided(tx: store.Tx, t: DraftTables, p: Principal, now_ms: u64, config: Option[iface.Config],
+    ask: Ask) -> Result[Decision, iface.Refusal] {
+    let c = check(tx, t.deps.access, uid_of(p), now_ms)?
+    decide(config, c.can, ask)
+}
+
+/// The canonical repository path an `Allowed` names (empty for `Open`, `Manage` and `Run`).
+pub fn allowed_path(g: Allowed) -> String {
+    string.from(g.decision.path)
+}
+
+/// The destination of an allowed move.
+pub fn allowed_dest(g: Allowed) -> Option[String] {
+    clone(g.decision.dest)
+}
+
+// ---- Registration: the one place a Principal is minted ----------------------------------------
+fn adapt_transact[H, A, R, E](mut tx: store.Tx, h: H, c: store.Caller, take a: A, f: StaticFn[fn(
+    mut store.Tx, H, Principal, take A) -> Result[R, E]]) -> Result[R, E] {
+    (code.callable(f))(mut tx, h, Principal(who: clone(c)), take a)
+}
+
+fn adapt_query[H, A, R](tx: store.Tx, h: H, c: store.Caller, take a: A, f: StaticFn[fn(store.Tx, H,
+    Principal, take A) -> Result[runner.Answer[R], Capacity]]) -> Result[runner.Answer[R],
+    Capacity] {
+    (code.callable(f))(tx, h, Principal(who: clone(c)), take a)
+}
+
+/// Registers an unrecovered transact entry whose body takes the call's `Principal`.
+pub fn transact_unrecovered[G: send, H: shareable + inert + send, A: codec, R: codec, E: codec](
+    mut r: runner.Registry[G, H], f: StaticFn[fn(mut store.Tx, H, Principal, take A) -> Result[R,
+    E]], n: u64, s: u64) -> Result[(), runner.RegisterError] {
+    runner.transact_via_unrecovered(mut r, f, f, adapt_transact, n, s)
+}
+
+/// Registers a Caller-scoped view whose body takes the call's `Principal`.
+pub fn query_as[G: send, H: shareable + inert + send, A: codec, R: codec](mut r: runner.Registry[G,
+    H], f: StaticFn[fn(store.Tx, H, Principal, take A) -> Result[runner.Answer[R], Capacity]],
+    take slots: runner.Slots[H], n: u64, s: u64) -> Result[(), runner.RegisterError] {
+    runner.query_as_via(mut r, f, f, adapt_query, take slots, n, s)
+}
+
+/// The holder of a Store, standing in for the runner: it names the Caller of each call it makes
+/// (`principal`). Only `as_owner` mints one, and only the holder of a `store.Db` can call that;
+/// no entry body holds one (`store.Db` is a resource, never in a Place's handles).
+pub opaque scoped type Owner {
+    at: u8
+}
+
+// Hirsel gap: runner@1 has no in-process call of a via-registered body for a law package, and no
+// test-only visibility across packages, so the Store's owner stands in for the runner here.
+/// One transaction of `db` in which the laws make calls as the Callers they name.
+pub fn as_owner[E: inert, R, A](mut db: store.Db, steps: Option[u64], take env: E, body: fn(
+    mut store.Tx, Owner, E) -> Result[R, A]) -> Result[store.Outcome[R, A], store.Error] waits {
+    store.run(mut db, steps, (take env, body), fn(mut tx: store.Tx, e: (E, fn(mut store.Tx, Owner,
+        E) -> Result[R, A])) -> Result[R, A] {
+        (e.1)(mut tx, Owner(at: 0u8), e.0)
+    })
+}
+
+/// The Principal of a call the owner makes as `who`.
+pub fn principal(o: Owner, take who: store.Caller) -> Principal in o {
+    Principal(who: take who)
+}
+
+/// One transaction of `db` run as the call of `who` (`as_owner` with one Caller).
+pub fn as_runner[E: inert, R, A](mut db: store.Db, steps: Option[u64], take who: store.Caller,
+    take env: E, body: fn(mut store.Tx, Principal, E) -> Result[R, A]) -> Result[store.Outcome[R,
+    A], store.Error] waits {
+    store.run(mut db, steps, (take who, take env, body), fn(mut tx: store.Tx, e: (store.Caller, E,
+        fn(mut store.Tx, Principal, E) -> Result[R, A])) -> Result[R, A] {
+        (e.2)(mut tx, Principal(who: clone(e.0)), e.1)
+    })
+}
+
+/// The rows this file holds, and the rows that name `uid` or `email` (its admission and its
+/// membership): what the laws compare after a purge or a `Forget`. Directory only.
+pub fn access_rows(tx: store.Tx, t: AccessTables, _d: Directory, uid: iface.Uid,
+    email: iface.Email) -> Result[(u64, u64), store.Error] {
+    let mut all = store.count(tx, t.admissions, Unbounded, Unbounded)? + store.count(tx,
+        t.admission_floor, Unbounded, Unbounded)?
+    all += store.count(tx, t.collaborators, Unbounded, Unbounded)? + store.count(tx, t.activity,
+        Unbounded, Unbounded)?
+    all += store.count(tx, t.seen, Unbounded, Unbounded)?
+    if let Some(_) = store.cell_fetch(tx, t.access_seq)? {
+        all += 1
+    }
+    let mut naming: u64 = 0
+    if let Some(_) = store.fetch(tx, t.admissions, clone(uid))? {
+        naming += 1
+    }
+    if let Some(_) = store.fetch(tx, t.collaborators, clone(email))? {
+        naming += 1
+    }
+    Ok((all, naming))
+}
+
+// ---- The dev harness's activity seams (Directory only) ------------------------------------------
+/// Records a feed event the way a push webhook would.
+pub fn activity_seed(mut tx: store.Tx, t: DraftTables, _d: Directory, branch: String, at_ms: u64,
+    take row: iface.ActivityRow) -> Result[(), store.Error] {
+    activity_add(mut tx, t.deps.access, branch, at_ms, take row)
+}
+
+/// Drops the branch's events on `path`, or all of them for `""`.
+pub fn activity_drop(mut tx: store.Tx, t: DraftTables, _d: Directory, branch: String,
+    path: String) -> Result[(), store.Error] {
+    let mut keys: List[ActivityKey] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.deps.access.activity, string.from(branch),
+            std.codec.key_string())?
+        while let Some((key, take row)) = store.next_in(tx, mut rows)? {
+            if path == "" || row.path == path {
+                list.push(mut keys, take key)
+            }
+        }
+    }
+    for key in keys {
+        let _ = store.delete(mut tx, t.deps.access.activity, key)?
+    }
+    Ok(())
+}
+
+/// Drops at most `budget` feed events; answers the budget left.
+pub fn activity_clear(mut tx: store.Tx, t: DraftTables, _d: Directory, budget: u64) -> Result[u64,
+    Fault] {
+    drain(mut tx, t.deps.access.activity, budget)
 }
 
 /// Whether a member has an account yet: `Invited` until a verified user is bound to the row.
@@ -509,9 +721,10 @@ fn filled(text: String) -> Option[String] {
 }
 
 /// The members of the repository in email order, for a manager (the `collaborators` view).
-pub fn collaborators_list(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Result[
-    List[Member], iface.Refusal] {
-    let _ = authorize(tx, t, uid, now_ms, None, Manage)?
+pub fn collaborators_list(tx: store.Tx, t: AccessTables, p: Principal, now_ms: u64) -> Result[List[
+    Member], iface.Refusal] {
+    let c = check(tx, t, uid_of(p), now_ms)?
+    let _ = decide(None, c.can, Manage)?
     let mut out: List[Member] = list.new()
     let mut rows = store.range(tx, t.collaborators, Unbounded, Unbounded) ?=> unavailable
     while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> unavailable {

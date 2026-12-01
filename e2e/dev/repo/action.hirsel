@@ -34,10 +34,10 @@ fn find(cfg: iface.Config, name: String) -> Option[iface.Action] {
     None
 }
 
-fn run(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RunArgs) -> Result[Started,
-    iface.Refusal] {
+fn run(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: RunArgs) -> Result[
+    Started, iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    let _ = repo.allowed(tx, t, caller, a.branch, Run(string.from(a.action)))?
+    let ok = repo.allowed(tx, t, p, a.branch, Run(string.from(a.action)))?
     let Some(cfg) = repo.config_of(tx, t, a.branch)? else {
         return Error(NotFound(string.from("The repository has no configuration")))
     }
@@ -55,7 +55,7 @@ fn run(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RunArgs)
     let inputs = repo_kernel.action_inputs(action.fields, a.inputs) ?=> repo.fault
     let ask = iface.ActionAsk(run_key: string.from(run_key), workflow: string.from(action.workflow),
         ref_name: take ref_name, context: clone(a.context), inputs: take inputs)
-    let got = repo_kernel.action_run(mut tx, t.k, now, repo.uid_of(caller), a.action, ask)
+    let got = repo_kernel.action_run(mut tx, t.k, now, ok, ask)
     let op = repo.op_out(mut tx, t, now, take got)?
     Ok(Started(run_key: take run_key, op: take op))
 }
@@ -64,19 +64,22 @@ pub type CancelArgs: codec + send {
     run: String
 }
 
-fn cancel(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CancelArgs) -> Result[
+fn cancel(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: CancelArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
     // A cancel needs the run's action, under the configuration of the ref it runs on.
-    if let Some(row) = store.fetch(tx, t.k.action_runs, string.from(a.run)) ?=> repo.sf {
-        let _ = repo.allowed(tx, t, caller, row.ref_name, Run(string.from(row.action_name)))?
+    let Some(row) = store.fetch(tx, t.k.action_runs, string.from(a.run)) ?=> repo.sf else {
+        return Error(NotFound(string.from("Action run not found.")))
     }
-    let got = repo_kernel.action_cancel(mut tx, t.k, now, repo.uid_of(caller), a.run)
+    let ok = repo.allowed(tx, t, p, row.ref_name, Run(string.from(row.action_name)))?
+    let got = repo_kernel.action_cancel(mut tx, t.k, now, ok, a.run)
     repo.op_out(mut tx, t, now, take got)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(run), repo.CALL_BYTES, runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(cancel), repo.CALL_BYTES, runner.DEFAULT_STEPS)
+    repo_kernel.transact_unrecovered(mut r, code.describe(run), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.transact_unrecovered(mut r, code.describe(cancel), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)
 }

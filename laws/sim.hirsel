@@ -470,8 +470,8 @@ type RepoEnv: send {
     input: RepoIn
 }
 
-fn repo_tx(mut tx: store.Tx, e: RepoEnv) -> Result[RepoOut, PortError] {
-    repo_step(mut tx, e.t, e.now_ms, e.input)
+fn repo_tx(mut tx: store.Tx, p: repo_kernel.Principal, e: RepoEnv) -> Result[RepoOut, PortError] {
+    repo_step(mut tx, e.t, p, e.now_ms, e.input)
 }
 
 fn refusal_of(mut w: World, take why: PortError) -> iface.Refusal {
@@ -637,8 +637,9 @@ fn repo_route(mut w: World, at: u64, effects: List[iface.RepoEffect]) {
 /// One step of the Repo at `at`, whose store is `dbs[at]`.
 fn repo_run(mut w: World, mut dbs: List[store.Db], at: u64, take input: RepoIn) -> Result[Option[
     iface.RepoReply], iface.Refusal] waits {
+    let caller = repo_caller(input)
     let env = RepoEnv(t: clone(w.places[at].t), now_ms: w.now_ms, input: take input)
-    match result.unwrap(store.run(mut dbs[at], None, env, repo_tx)) {
+    match result.unwrap(repo_kernel.as_runner(mut dbs[at], None, take caller, take env, repo_tx)) {
         Committed(take done) => {
             let store.Done(value: take out, ..) = take done
             let RepoOut(reply: take reply, effects: take effects, hold: hold) = take out

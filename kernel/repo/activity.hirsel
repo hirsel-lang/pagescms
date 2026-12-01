@@ -122,10 +122,10 @@ fn av_encoded(item: ActivityItem) -> u64 {
 /// the newest `ACTIVITY_KEPT` of them together are what pages. `before` is the `(at_ms, id)` of
 /// the previous page's last row. A page holds at most `size` rows and never more bytes than one
 /// image may take: a page cut short by its bytes is continued from its last row like any other.
-pub fn activity_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn activity_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, before: Option[(u64, u64)], size: u32) -> Result[List[ActivityItem], Fault] {
     ob_live(tx, t)?
-    let who = ob_admitted(tx, t, uid, now)?
+    let who = ob_admitted(tx, t, p, now)?
     if size == 0 || size > PAGE_SIZE_MAX {
         return refuse(Invalid(string.from("The page size is out of range.")))
     }

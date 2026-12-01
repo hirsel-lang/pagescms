@@ -21,13 +21,25 @@ pub const PURGE_ROWS: u64 = 256
 /// Terminal `outbox` rows are kept this long, for the op state a view shows after a save.
 pub const OUTBOX_KEEP_MS: u64 = 86400000
 
-/// A draft, and the repository path its entry id resolves to under the branch's config: `None`
-/// only for a `New` entry that has no path yet.
-pub type DraftRef: send {
+/// The caller's draft of `entry` on `branch`, and the repository path its entry id resolves to
+/// under the branch's config: `None` only for a `New` entry that has no path yet.
+pub type DraftAt: send {
+    branch: String,
+    entry: iface.EntryId,
+    path: Option[String]
+}
+
+/// A draft of one user: `DraftAt` with the uid of the caller it was checked for.
+type DraftRef: send {
     uid: iface.Uid,
     branch: String,
     entry: iface.EntryId,
     path: Option[String]
+}
+
+fn ob_ref(uid: iface.Uid, at: DraftAt) -> DraftRef {
+    DraftRef(uid: clone(uid), branch: string.from(at.branch), entry: clone(at.entry), path: clone(
+        at.path))
 }
 
 /// A queued `DirectoryItem` that is not a `GitHubOp`. `until_ms` is 0 while it is not leased.
@@ -54,10 +66,10 @@ pub type NewFile: send {
     change: NewChange
 }
 
+/// One commit of several files. The branch and the author are those of the `Allowed` it is
+/// submitted under, and every file is one that `Allowed` names (`ob_covers`).
 pub type NewOp: send {
-    uid: iface.Uid,
     kind: iface.OpKind,
-    branch: String,
     message: String,
     files: List[NewFile]
 }
@@ -328,8 +340,8 @@ fn ob_live(tx: store.Tx, t: DraftTables) -> Result[(), Fault] {
 }
 
 /// The caller of a draft or outbox call, by the one check of `access.hirsel`.
-fn ob_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid, now: u64) -> Result[Who, Fault] {
-    match caller(tx, t.deps.access, uid, now) {
+fn ob_admitted(tx: store.Tx, t: DraftTables, p: Principal, now: u64) -> Result[Who, Fault] in p {
+    match caller(tx, t.deps.access, p, now) {
         Ok(take who) => Ok(take who),
         Error(take why) => Error(Refused(take why)),
     }
@@ -338,8 +350,8 @@ fn ob_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid, now: u64) -> Result
 /// Whether an op's author still has access when the op is claimed. A token that ran out since
 /// the save is not a loss of access: the Directory says that with `revoke` or `collab_remove`,
 /// so the admission is read as of time 0.
-pub fn author_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result[bool, Fault] {
-    match caller(tx, t.deps.access, uid, 0) {
+fn author_admitted(tx: store.Tx, t: DraftTables, uid: iface.Uid) -> Result[bool, Fault] {
+    match check(tx, t.deps.access, uid, 0) {
         Ok(_) => Ok(true),
         Error(Unavailable(why)) => Error(Refused(Unavailable(string.from(why)))),
         Error(_) => Ok(false),
@@ -600,10 +612,11 @@ fn ob_new_draft(tx: store.Tx, t: DraftTables, r: DraftRef, now: u64) -> Result[(
 /// `draft.put`: the user's text for an entry. Answers the draft's new revision; while a `Part`
 /// upload is under way that is still `expected_rev`, and the last part raises it. `expected_rev`
 /// is 0 for an entry with no draft. A writer that is behind is refused `Stale(rev)`.
-pub fn draft_put(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, expected_rev: u64,
-    patch: iface.Patch) -> Result[u64, Fault] {
+pub fn draft_put(mut tx: store.Tx, t: DraftTables, now: u64, by: Principal, at: DraftAt,
+    expected_rev: u64, patch: iface.Patch) -> Result[u64, Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, r.uid, now)?
+    let who = ob_admitted(tx, t, by, now)?
+    let r = ob_ref(who.c.uid, at)
     let k = ob_key(r)
     let mut row = match st(store.fetch(tx, t.drafts, clone(k)))? {
         Some(take found) => {
@@ -672,9 +685,11 @@ pub fn draft_put(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, expect
 }
 
 /// `draft.discard`: refused while a save is under way.
-pub fn draft_discard(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef) -> Result[(), Fault] {
+pub fn draft_discard(mut tx: store.Tx, t: DraftTables, now: u64, p: Principal, at: DraftAt) ->
+    Result[(), Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, r.uid, now)?
+    let who = ob_admitted(tx, t, p, now)?
+    let r = ob_ref(who.c.uid, at)
     let k = ob_key(r)
     let Some(take row) = st(store.fetch(tx, t.drafts, clone(k)))? else {
         return Ok(())
@@ -708,11 +723,11 @@ fn ob_path_free(tx: store.Tx, t: DraftTables, branch: String, path: String) -> R
     Ok(())
 }
 
-fn ob_author(a: Who) -> iface.Author {
+fn ob_author(a: Checked) -> iface.Author {
     Person(string.from(a.name), clone(a.email))
 }
 
-fn ob_insert_op(mut tx: store.Tx, t: DraftTables, now: u64, a: Who, kind: iface.OpKind,
+fn ob_insert_op(mut tx: store.Tx, t: DraftTables, now: u64, a: Checked, kind: iface.OpKind,
     branch: String, message: String, files: u32) -> Result[u64, Fault] {
     let op = ob_next_item(mut tx, t)?
     st(store.put(mut tx, t.outbox, op, iface.OutboxRow(uid: clone(a.uid), source: clone(a.source),
@@ -728,7 +743,7 @@ fn ob_queue_op(op: u64) -> List[iface.RepoEffect] {
 }
 
 /// Enqueues the draft's `Local` at `row.rev` as one single-file commit and marks it `Saving`.
-fn ob_save(mut tx: store.Tx, t: DraftTables, now: u64, a: Who, r: DraftRef,
+fn ob_save(mut tx: store.Tx, t: DraftTables, now: u64, a: Checked, r: DraftRef,
     take row: iface.DraftRow, message: String) -> Result[Out[iface.OpId], Fault] {
     let k = ob_key(r)
     let Some(take path) = ob_path(r)? else {
@@ -754,11 +769,30 @@ fn ob_save(mut tx: store.Tx, t: DraftTables, now: u64, a: Who, r: DraftRef,
     Ok(Out(reply: iface.OpId(n: op), effects: ob_queue_op(op)))
 }
 
+/// The caller's draft of `entry` that `g` allows committing: `.pages.yml` under `Manage`, any
+/// other entry under an `Entry` create or update of the path the draft resolves to.
+fn ob_saving(g: Allowed, entry: iface.EntryId) -> Result[DraftRef, Fault] {
+    let path: Option[String] = match entry {
+        Config => match g.ask {
+            Manage => None,
+            _ => return refuse(PermissionDenied(string.from(DENIED))),
+        },
+        _ => match g.ask {
+            Entry(Create, _, _) => Some(string.from(g.decision.path)),
+            Entry(Update, _, _) => Some(string.from(g.decision.path)),
+            _ => return refuse(PermissionDenied(string.from(DENIED))),
+        },
+    }
+    Ok(DraftRef(uid: clone(g.c.uid), branch: string.from(g.branch), entry: clone(entry),
+        path: take path))
+}
+
 /// `entry.save` and `config.save`: one commit of the draft's text at `rev`.
-pub fn entry_save(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, rev: u64,
-    message: String) -> Result[Out[iface.OpId], Fault] {
+pub fn entry_save(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, entry: iface.EntryId,
+    rev: u64, message: String) -> Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
-    let a = ob_admitted(tx, t, r.uid, now)?
+    let r = ob_saving(g, entry)?
+    let a: Checked = clone(g.c)
     let Some(take row) = st(store.fetch(tx, t.drafts, ob_key(r)))? else {
         return refuse(NotFound(string.from("There is no draft to save.")))
     }
@@ -776,10 +810,11 @@ pub fn entry_save(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, rev: 
 
 /// `entry.resolve`: the conflict is settled with `Local` at `rev`, or with `merged` when given.
 /// `Base` becomes `Latest`, and the result is saved on the latest blob.
-pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, rev: u64,
-    merged: Option[Bytes], message: String) -> Result[Out[iface.OpId], Fault] {
+pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, entry: iface.EntryId,
+    rev: u64, merged: Option[Bytes], message: String) -> Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
-    let a = ob_admitted(tx, t, r.uid, now)?
+    let r = ob_saving(g, entry)?
+    let a: Checked = clone(g.c)
     let k = ob_key(r)
     let Some(take found) = st(store.fetch(tx, t.drafts, clone(k)))? else {
         return refuse(NotFound(string.from("There is no draft to resolve.")))
@@ -810,21 +845,58 @@ pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, r: DraftRef, re
 
 // ---- Structural ops and actions ----------------------------------------------------------------
 /// Enqueues one commit of several files: the structural content and media calls of §2.5.
-pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, ask: NewOp) -> Result[Out[iface.OpId],
-    Fault] {
+/// Whether `g` allows the change `f`: a write or removal of its path, a folder's `.gitkeep`, or
+/// the move of its path to its destination.
+fn ob_covers(g: Allowed, f: NewFile) -> bool {
+    let path = string.from(g.decision.path)
+    if string.byte_len(path) == 0 {
+        return false
+    }
+    match f.change {
+        MoveFrom(old) => match view g.decision.dest {
+            Some(dest) => old == path && f.path == dest,
+            None => false,
+        },
+        Write(_) => match g.ask {
+            Folder(_, _, _) => f.path == ob_keep(path),
+            MediaFolder(_, _, _) => f.path == ob_keep(path),
+            Entry(Create, _, _) => f.path == path,
+            Entry(Update, _, _) => f.path == path,
+            Media(Write, _, _) => f.path == path,
+            Media(Replace, _, _) => f.path == path,
+            _ => false,
+        },
+        Remove => match g.ask {
+            Entry(Delete, _, _) => f.path == path,
+            Media(Delete, _, _) => f.path == path,
+            _ => false,
+        },
+    }
+}
+
+fn ob_keep(folder: String) -> String {
+    let mut out = string.from(folder)
+    string.push(mut out, "/.gitkeep")
+    take out
+}
+
+pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, ask: NewOp) -> Result[Out[
+    iface.OpId], Fault] {
     ob_live(tx, t)?
-    let a = ob_admitted(tx, t, ask.uid, now)?
     if list.len(ask.files) == 0 {
         return refuse(Invalid(string.from("The change names no file.")))
     }
     for f in ask.files {
-        ob_path_free(tx, t, ask.branch, f.path)?
+        if !ob_covers(g, f) {
+            return refuse(PermissionDenied(string.from(DENIED)))
+        }
+        ob_path_free(tx, t, g.branch, f.path)?
         match f.change {
-            MoveFrom(old) => ob_path_free(tx, t, ask.branch, old)?,
+            MoveFrom(old) => ob_path_free(tx, t, g.branch, old)?,
             _ => {},
         }
     }
-    let op = ob_insert_op(mut tx, t, now, a, ask.kind, ask.branch, ask.message, ob_narrow(list.len(
+    let op = ob_insert_op(mut tx, t, now, g.c, ask.kind, g.branch, ask.message, ob_narrow(list.len(
         ask.files)))?
     let mut file_no: u32 = 0
     for f in ask.files {
@@ -849,7 +921,7 @@ pub fn submit(mut tx: store.Tx, t: DraftTables, now: u64, ask: NewOp) -> Result[
 }
 
 /// The name a run shows for who started it: their name, or their email when they have none.
-fn ob_run_actor(who: Who) -> iface.RunActor {
+fn ob_run_actor(who: Checked) -> iface.RunActor {
     let name = if string.byte_len(who.name) == 0 {
         string.from(who.email.lower)
     } else {
@@ -860,10 +932,20 @@ fn ob_run_actor(who: Who) -> iface.RunActor {
 
 /// `action.run`: records the run as `Dispatching`, with who started it and the inputs they
 /// gave, and enqueues its workflow dispatch.
-pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, action_name: String,
-    ask: iface.ActionAsk) -> Result[Out[iface.OpId], Fault] {
+/// The action a `Run` proof names, or the refusal.
+fn ob_running(g: Allowed) -> Result[String, Fault] {
+    match g.ask {
+        Run(n) => Ok(string.from(n)),
+        _ => refuse(PermissionDenied(string.from(DENIED))),
+    }
+}
+
+pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, ask: iface.ActionAsk) ->
+    Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
-    let a = ob_admitted(tx, t, uid, now)?
+    let action_name = ob_running(g)?
+    let a: Checked = clone(g.c)
+    let uid: iface.Uid = clone(a.uid)
     if let Some(_) = st(store.fetch(tx, t.action_runs, string.from(ask.run_key)))? {
         return refuse(Conflict(string.from("This action run already exists.")))
     }
@@ -878,13 +960,16 @@ pub fn action_run(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, ac
 }
 
 /// `action.cancel`: enqueues the cancel of a run GitHub has given an id.
-pub fn action_cancel(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, run_key: String) ->
+pub fn action_cancel(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, run_key: String) ->
     Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
-    let a = ob_admitted(tx, t, uid, now)?
     let Some(run) = st(store.fetch(tx, t.action_runs, string.from(run_key)))? else {
         return refuse(NotFound(string.from("Action run not found.")))
     }
+    if ob_running(g)? != run.action_name || g.branch != run.ref_name {
+        return refuse(PermissionDenied(string.from(DENIED)))
+    }
+    let a: Checked = clone(g.c)
     let Some(id) = run.workflow_run_id else {
         return refuse(Invalid(string.from("The run has not started on GitHub yet.")))
     }
@@ -1645,10 +1730,11 @@ pub const VISITS_KEPT: u64 = 50
 
 /// Records that the caller opened an entry, and drops their oldest visits of the branch past
 /// `VISITS_KEPT`.
-pub fn visit_put(mut tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, branch: String,
+pub fn visit_put(mut tx: store.Tx, t: DraftTables, now: u64, p: Principal, branch: String,
     entry: iface.EntryId, title: String) -> Result[(), Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, uid, now)?
+    let who = ob_admitted(tx, t, p, now)?
+    let uid: iface.Uid = clone(who.c.uid)
     st(store.put(mut tx, t.visits, (clone(uid), string.from(branch), now), iface.VisitRow(
         entry: clone(entry), title: clip(title, OVERVIEW_TITLE_MAX))))?
     let mut held: List[u64] = list.new()
@@ -1714,11 +1800,12 @@ fn ob_draft_title(tx: store.Tx, t: DraftTables, cfg: Option[iface.Config], k: (i
 /// The `overview` view (§2.5): the caller's drafts of the branch from `by_user_recent` and
 /// their visits. One page of at most `page_rows_max(image_max, OVERVIEW_ITEM_MAX)` rows:
 /// the visits take at most half of it, the drafts the rest.
-pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
     iface.FieldCell], String]) -> Result[Overview, Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, uid, now)?
+    let who = ob_admitted(tx, t, p, now)?
+    let uid: iface.Uid = clone(who.c.uid)
     let rows = ob_wide(page_rows_max(image_max, OVERVIEW_ITEM_MAX))
     if rows == 0 {
         return refuse(Invalid(string.from("The frame is too small for a page.")))
@@ -1766,8 +1853,8 @@ pub fn overview(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: ifa
 /// the user. Running it twice changes nothing more. It queues nothing: the Directory sent it
 /// and drops its own rows of the user, and a queued membership note would keep the user's id
 /// and email in a row.
-pub fn forget_user(mut tx: store.Tx, t: DraftTables, uid: iface.Uid, email: iface.Email) -> Result[(
-    iface.RepoReply, List[iface.RepoEffect]), Fault] {
+pub fn forget_user(mut tx: store.Tx, t: DraftTables, _d: Directory, uid: iface.Uid,
+    email: iface.Email) -> Result[(iface.RepoReply, List[iface.RepoEffect]), Fault] {
     ob_live(tx, t)?
     let mut out = st(forget(mut tx, t.deps.access, uid, email))?
     forget_drafts(mut tx, t, uid)?

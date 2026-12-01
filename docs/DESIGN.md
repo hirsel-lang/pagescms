@@ -319,6 +319,8 @@ read is in the view's read set, so deleting either row re-runs the view and ends
 | `activity` | `(branch, before, size)` | One page |
 | `actions`, `action_statuses` | `(branch, context)` | Configured actions and their latest runs |
 
+Access notes (11038, proofs): `kernel/repo/access.hirsel` owns `AccessTables` as an opaque type, so only it reads or writes `admissions`, `admission_floor`, `collaborators`, `activity`, `seen` and `access_seq`. A body never sees a raw Caller: the Place registers every entry through `repo_kernel.transact_unrecovered` / `query_as`, which hand the body a scoped `Principal`. From it `caller` gives `Who` (the admitted user and its `Can`), `authorize(branch, ask)` gives `Allowed` (the user, the branch and the policy `Decision`; a purged Repo answers `Purged` first), and `directory` gives `Directory`. Each is scoped to the call and cannot be built outside the module. Draft and visit calls take the `Principal`, so a draft is keyed by the caller's own uid. `entry.save`, `entry.resolve`, `submit` and `action.run` take `Allowed`; `submit` refuses a file the proof does not cover. `admit`, `revoke`, `collab_*`, `forget_user` and `authorize_media` take `Directory`. The other Directory-only entries (mirror, outbox, claim) are gated by `directory(p)?` in the Place, not in their kernel signatures (a follow-up). Kernel dependents grant `[Dir, Clock, Random]` because runner@1's via forms reach them. The laws stand in for the runner with `as_owner`/`principal` (an opaque scoped `Owner`), which only the holder of a `store.Db` can call.
+
 #### Typed calls (browser)
 
 | Call | Purpose |

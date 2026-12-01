@@ -11,28 +11,29 @@ pub type PutArgs: codec + send {
     patch: iface.Patch
 }
 
-fn put(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: PutArgs) -> Result[u64,
+fn put(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: PutArgs) -> Result[u64,
     iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    let r = repo.draft_ref(tx, t, caller, a.key.branch, a.key.entry_id, None)?
-    Ok(repo_kernel.draft_put(mut tx, t.k, now, r, a.expected_rev, a.patch) ?=> repo.fault)
+    let r = repo.draft_ref(tx, t, a.key.branch, a.key.entry_id, None)?
+    Ok(repo_kernel.draft_put(mut tx, t.k, now, p, r, a.expected_rev, a.patch) ?=> repo.fault)
 }
 
 pub type DiscardArgs: codec + send {
     key: DraftKey
 }
 
-fn discard(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: DiscardArgs) -> Result[
-    (), iface.Refusal] {
+fn discard(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: DiscardArgs) ->
+    Result[(), iface.Refusal] {
     let now = repo.now_of(tx, t)?
-    let r = repo.draft_ref(tx, t, caller, a.key.branch, a.key.entry_id, None)?
-    repo_kernel.draft_discard(mut tx, t.k, now, r) ?=> repo.fault
+    let r = repo.draft_ref(tx, t, a.key.branch, a.key.entry_id, None)?
+    repo_kernel.draft_discard(mut tx, t.k, now, p, r) ?=> repo.fault
     Ok(())
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(put), repo.CALL_BYTES, runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(discard), repo.CALL_BYTES,
+    repo_kernel.transact_unrecovered(mut r, code.describe(put), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)?
+    repo_kernel.transact_unrecovered(mut r, code.describe(discard), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)
 }

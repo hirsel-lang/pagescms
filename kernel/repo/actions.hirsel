@@ -78,19 +78,19 @@ fn ac_fitting(found: List[ActionRunItem], image_max: u64) -> List[ActionRunItem]
 
 /// The `actions` view: the runs of `branch` in `context`, newest first, at most
 /// `ACTION_RUNS_MAX` and never more than one image holds.
-pub fn action_runs_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn action_runs_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, context: iface.ActionContext) -> Result[List[ActionRunItem], Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, uid, now)?
+    let _ = ob_admitted(tx, t, p, now)?
     Ok(ac_fitting(ac_runs(tx, t, branch, context)?, image_max))
 }
 
 /// The `action_statuses` view: the newest run in `context` of each action the branch's typed
 /// `Config` still defines, newest first.
-pub fn action_statuses(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+pub fn action_statuses(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, p: Principal,
     branch: String, context: iface.ActionContext) -> Result[List[ActionRunItem], Fault] {
     ob_live(tx, t)?
-    let _ = ob_admitted(tx, t, uid, now)?
+    let _ = ob_admitted(tx, t, p, now)?
     let mut latest: List[ActionRunItem] = list.new()
     let cfg = load_config(tx, t.deps.mirror, branch)?
     let Some(c) = view cfg else {

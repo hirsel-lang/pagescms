@@ -195,7 +195,7 @@ pub fn commit_message(settings: iface.Commit, local: iface.Commit, tk: CommitTok
 
 /// Who a commit is made as: the caller when the item or, failing that, `settings` says `User`,
 /// else the app. A caller with no name commits under their email.
-pub fn commit_author(settings: iface.Commit, local: iface.Commit, who: Who) -> iface.Author {
+fn commit_author(settings: iface.Commit, local: iface.Commit, who: Checked) -> iface.Author {
     let chosen = match view local.identity {
         Some(identity) => identity,
         None => match view settings.identity {
@@ -305,13 +305,17 @@ fn md_root(cfg: iface.Config, name: String) -> Result[u64, Fault] {
 /// and get the path after the root's rename policy; `Read` and `Delete` name the file as it is.
 /// `sha` is the blob the mirror holds at that path. `Write` commits with the create template,
 /// `Replace` with the update one, or the create one when nothing is there to replace.
-pub fn authorize_media(tx: store.Tx, t: DraftTables, now: u64, ask: iface.MediaAsk) -> Result[
-    iface.MediaGrant, Fault] {
+pub fn authorize_media(tx: store.Tx, t: DraftTables, _d: Directory, now: u64,
+    ask: iface.MediaAsk) -> Result[iface.MediaGrant, Fault] {
     ob_live(tx, t)?
     let cfg = load_config(tx, t.deps.mirror, ask.branch)?
     let want: Ask = Media(clone(ask.verb), string.from(ask.media), string.from(ask.path))
-    let (take who, take allowed) = match authorize(tx, t.deps.access, ask.uid, now, cfg, want) {
-        Ok(take pair) => take pair,
+    let who = match check(tx, t.deps.access, ask.uid, now) {
+        Ok(take c) => take c,
+        Error(take why) => return Error(Refused(take why)),
+    }
+    let allowed = match decide(cfg, who.can, want) {
+        Ok(take d) => take d,
         Error(take why) => return Error(Refused(take why)),
     }
     let Some(c) = view cfg else {

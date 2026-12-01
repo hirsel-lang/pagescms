@@ -232,31 +232,32 @@ fn rk_done(take effects: List[iface.RepoEffect]) -> RepoOut {
 }
 
 /// The Directory-only entries of a Repo (§2.5).
-fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) -> Result[RepoOut,
-    PortError] {
+fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u64,
+    call: iface.RepoCall) -> Result[RepoOut, PortError] {
     match call {
         Admit(a) => {
-            let got = repo_kernel.admit(mut tx, t.k.deps.access, a)
+            let got = repo_kernel.admit(mut tx, t.k.deps.access, d, a)
             rk_pair(mut tx, t, now_ms, take got)
         },
         Revoke(uid, version) => {
-            let reply = rk_sto(repo_kernel.revoke(mut tx, t.k.deps.access, uid, version))?
+            let reply = rk_sto(repo_kernel.revoke(mut tx, t.k.deps.access, d, uid, version))?
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
         CollabPut(op, items) => {
-            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, op, items, now_ms)
+            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, d, op, items, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         CollabRemove(op, email) => {
-            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, op, email, now_ms)
+            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, d, op, email, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         CollabRevoke(op, which) => {
-            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, op, which, now_ms)
+            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, d, op, which, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         Forget(uid, email) => {
-            let (take reply, take effects) = rk(repo_kernel.forget_user(mut tx, t.k, uid, email))?
+            let (take reply, take effects) = rk(repo_kernel.forget_user(mut tx, t.k, d, uid,
+                email))?
             Ok(RepoOut(reply: Some(take reply), effects: take effects, hold: None))
         },
         Ingest(delivery, event) => {
@@ -318,7 +319,7 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
             rk_mirror(mut tx, t, now_ms, take got)
         },
         AuthorizeMedia(ask) => {
-            let reply: iface.RepoReply = Media(rk(repo_kernel.authorize_media(tx, t.k, now_ms,
+            let reply: iface.RepoReply = Media(rk(repo_kernel.authorize_media(tx, t.k, d, now_ms,
                 clone(ask)))?)
             Ok(RepoOut(reply: Some(take reply), effects: list.new(), hold: None))
         },
@@ -333,35 +334,104 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
     }
 }
 
-/// The two browser calls the sim makes: a visit, and a folder as one commit of its `.gitkeep`.
-fn rk_browser(mut tx: store.Tx, t: RepoTables, now_ms: u64, uid: iface.Uid, call: BrowserCall) ->
-    Result[RepoOut, PortError] {
+/// The collection the sim's browsers create folders in, the one item of the sim's `.pages.yml`.
+pub const RK_NOTES: String = "notes"
+
+/// The sim's `.pages.yml` of `main`: the collection `notes` under `notes/`, with subfolders. The
+/// sim's executor has no parser, so a Repo's first start writes it as parsed.
+fn rk_config(mut tx: store.Tx, t: RepoTables, now_ms: u64) -> Result[(), PortError] {
+    let held = rk_sto(store.fetch(tx, t.k.deps.mirror.configs, string.from("main")))?
+    if let Some(_) = held {
+        return Ok(())
+    }
+    let mut items: List[iface.ContentItem] = list.new()
+    list.push(mut items, content(RK_NOTES, Collection, RK_NOTES, "md", true, true, true, true,
+        None))
+    rk_sto(store.put(mut tx, t.k.deps.mirror.configs, string.from("main"), iface.ConfigRow(
+        sha: iface.Sha(hex: string.new()), version: 0, config: Some(config_of(take items,
+        list.new())), errors: list.new(), checked_ms: now_ms)))
+}
+
+fn rk_refused[T](take r: Result[T, iface.Refusal]) -> Result[T, PortError] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take why) => Error(Refused(take why)),
+    }
+}
+
+/// The two browser calls the sim makes: a visit, and a folder as one commit of its `.gitkeep`
+/// under the caller's `Folder` proof.
+fn rk_browser(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_ms: u64,
+    call: BrowserCall) -> Result[RepoOut, PortError] {
     match call {
         Visit(branch, entry, title) => {
-            rk(repo_kernel.visit_put(mut tx, t.k, now_ms, uid, branch, entry, title))?
+            rk(repo_kernel.visit_put(mut tx, t.k, now_ms, p, branch, entry, title))?
             Ok(RepoOut(reply: None, effects: list.new(), hold: None))
         },
         FolderCreate(branch, path) => {
-            let mut keep = string.from(path)
+            let segs = rk_refused(repo_kernel.path_segments(path))?
+            let n = list.len(segs)
+            let mut parent = string.new()
+            let mut i: u64 = 0
+            while i + 1 < n {
+                if i > 0 {
+                    string.push(mut parent, "/")
+                }
+                string.push(mut parent, segs[i])
+                i += 1
+            }
+            let leaf = if n == 0 {
+                string.new()
+            } else {
+                string.from(segs[n - 1])
+            }
+            let ok = match repo_kernel.authorize(tx, t.k, p, now_ms, branch, Folder(string.from(
+                RK_NOTES), take parent, take leaf)) {
+                Ok(take g) => take g,
+                Error(take why) => return Error(Refused(take why)),
+            }
+            let mut keep = string.from(repo_kernel.allowed_path(ok))
             string.push(mut keep, "/.gitkeep")
             let mut files: List[repo_kernel.NewFile] = list.new()
             list.push(mut files, repo_kernel.NewFile(path: take keep, base: None, change: Write(
                 list.new())))
             let repo_kernel.Out(effects: take effects, ..) = rk(repo_kernel.submit(mut tx, t.k,
-                now_ms, repo_kernel.NewOp(uid: clone(uid), kind: FolderCreate, branch: string.from(
-                branch), message: string.from("Create folder"), files: take files)))?
+                now_ms, ok, repo_kernel.NewOp(kind: FolderCreate, message: string.from(
+                "Create folder"), files: take files)))?
             Ok(RepoOut(reply: None, effects: take effects, hold: None))
         },
     }
 }
 
-pub fn repo_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: RepoIn) -> Result[RepoOut,
-    PortError] {
+/// The Caller the runner binds for `input`: the Browser's user, else the Directory.
+pub fn repo_caller(input: RepoIn) -> store.Caller {
+    let subject = match input {
+        Browser(uid, _) => string.into_bytes(string.from(uid.ulid)),
+        _ => string.into_bytes(string.from(repo_kernel.DIRECTORY)),
+    }
+    store.Caller(issuer: 3u8, subject: take subject)
+}
+
+/// One kernel input under the Caller `p` of `repo_caller(input)`.
+pub fn repo_step(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_ms: u64,
+    input: RepoIn) -> Result[RepoOut, PortError] {
     match input {
-        Start(seed) => Ok(RepoOut(reply: None, effects: rk(repo_kernel.start(mut tx, t.k, now_ms,
-            clone(seed)))?, hold: None)),
-        Entry(call) => rk_entry(mut tx, t, now_ms, call),
-        Browser(uid, call) => rk_browser(mut tx, t, now_ms, uid, call),
+        Start(seed) => {
+            if let Error(take why) = repo_kernel.directory(p) {
+                return Error(Refused(take why))
+            }
+            let effects = rk(repo_kernel.start(mut tx, t.k, now_ms, clone(seed)))?
+            rk_config(mut tx, t, now_ms)?
+            Ok(RepoOut(reply: None, effects: take effects, hold: None))
+        },
+        Entry(call) => {
+            let d = match repo_kernel.directory(p) {
+                Ok(take d) => take d,
+                Error(take why) => return Error(Refused(take why)),
+            }
+            rk_entry(mut tx, t, d, now_ms, call)
+        },
+        Browser(_, call) => rk_browser(mut tx, t, p, now_ms, call),
         Tick => Ok(RepoOut(reply: None, effects: rk(repo_kernel.wake(mut tx, t.k, now_ms,
             repo_kernel.PURGE_ROWS))?, hold: None)),
     }
