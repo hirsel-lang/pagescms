@@ -1,7 +1,7 @@
 import { expect, test } from "./test";
 import type { Page } from "@playwright/test";
 import { anotherEditor } from "./editors";
-import { file, push } from "./harness/seam";
+import { file, holdCommit, push } from "./harness/seam";
 import { placeWire, REPO_WIRE } from "./place-wire";
 
 const entry =
@@ -111,22 +111,20 @@ test("structured drafts survive reload and successful file saves clear them", as
 
 test("failed saves keep recoverable content and retry through the original file save", async ({
   page,
+  request,
 }) => {
   await page.goto(entry);
   const title = page.getByRole("textbox", { name: "Title", exact: true });
   await page.waitForLoadState("networkidle");
   await title.fill("Keep this after failure");
   await expectDraft(page, "Keep this after failure");
-  await page.route("**/*", async (route) => {
-    if (["POST", "PATCH", "DELETE"].includes(route.request().method()))
-      await route.abort("failed");
-    else await route.continue();
-  });
+  // The Repo queues the save; its commit fails at GitHub.
+  const commit = await holdCommit(request);
   await page.getByRole("button", { name: "Save", exact: true }).click();
+  await commit.fail();
   await expect(
     page.getByRole("button", { name: "Save", exact: true }),
   ).toBeEnabled();
-  await page.unroute("**/*");
   await page.reload();
   await expect(title).toHaveValue("Keep this after failure");
   await page.getByRole("button", { name: "Save", exact: true }).click();

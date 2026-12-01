@@ -201,12 +201,16 @@ export class DraftSession<T> {
           : 'editing'
     const baseSha = row.base_sha.tag === 'Some' ? row.base_sha.value.hex : null
     try {
-      // With no base file (a new entry, or one not created yet) there is no base text to read.
+      // With no base file (a new entry, or one not created yet) the base is the absent file: the
+      // mirror while the file is still missing, else empty text, since a file that appeared
+      // since is the other side of a review.
       next.base = {
         value:
-          row.base_sha.tag === 'None'
-            ? mirror.value
-            : this.codec.decode(joinParts(view.base)),
+          row.base_sha.tag === 'Some'
+            ? this.codec.decode(joinParts(view.base))
+            : mirror.sha === null
+              ? mirror.value
+              : this.codec.decode(''),
       }
       next.latest =
         row.state.tag === 'Conflict'

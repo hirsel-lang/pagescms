@@ -1,7 +1,8 @@
 import { expect, test } from "./test";
 import { readFile } from "node:fs/promises";
-import type { Page, Route } from "@playwright/test";
+import type { Page } from "@playwright/test";
 import { anotherEditor } from "./editors";
+import { holdCommit } from "./harness/seam";
 
 const entry = "/github/pagescms/fixture/main/file/merge-review";
 const field = (page: Page, name: string) =>
@@ -469,6 +470,7 @@ test("a failed reviewed save retains choices and allows a new selection before r
   page,
   browser,
   isolation,
+  request,
 }) => {
   await page.goto(entry);
   await page.waitForLoadState("networkidle");
@@ -487,18 +489,11 @@ test("a failed reviewed save retains choices and allows a new selection before r
     await review(page)
       .getByRole("radio", { name: /Use my changes$/ })
       .click();
-    let release!: (route: Route) => void;
-    const request = new Promise<Route>((resolve) => {
-      release = resolve;
-    });
-    await page.route("**/*", async (route) => {
-      if (route.request().method() === "PATCH") release(route);
-      else await route.continue();
-    });
+    // The Repo queues the reviewed save; its commit waits at GitHub, then fails.
+    const commit = await holdCommit(request);
     await review(page)
       .getByRole("button", { name: "Save changes", exact: true })
       .click();
-    const pending = await request;
     await expect(
       review(page).getByRole("button", { name: "Save changes", exact: true }),
     ).toBeDisabled();
@@ -506,8 +501,7 @@ test("a failed reviewed save retains choices and allows a new selection before r
       review(page).getByRole("button", { name: "Cancel", exact: true }),
     ).toBeDisabled();
     await expect(review(page).getByRole("radio").first()).toBeDisabled();
-    await pending.abort("failed");
-    await page.unroute("**/*");
+    await commit.fail();
     await expect(
       review(page).getByRole("button", { name: "Save changes", exact: true }),
     ).toBeEnabled();
@@ -538,7 +532,6 @@ test("a failed reviewed save retains choices and allows a new selection before r
     await expect(field(remote, "Title")).toHaveValue("Latest retry title");
     await expect(field(remote, "Author name")).toHaveValue("My retry author");
   } finally {
-    await page.unroute("**/*");
     await remoteContext.close();
   }
 });
