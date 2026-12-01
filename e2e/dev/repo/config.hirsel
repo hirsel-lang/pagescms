@@ -7,6 +7,7 @@ pub type SaveArgs: codec + send {
 fn save(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: SaveArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
+    let _ = repo.allowed(tx, t, caller, a.branch, Manage)?
     let r = repo_kernel.DraftRef(uid: repo.uid_of(caller), branch: string.from(a.branch),
         entry: Config, path: None)
     let got = repo_kernel.entry_save(mut tx, t.k, now, r, a.rev, string.new())

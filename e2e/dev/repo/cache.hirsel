@@ -6,7 +6,7 @@ pub type RefreshArgs: codec + send {
 
 fn refresh(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RefreshArgs) -> Result[
     (), iface.Refusal] {
-    let _ = repo.who_of(tx, t, caller)?
+    let _ = repo.allowed(tx, t, caller, a.branch, Manage)?
     let now = repo.now_of(tx, t)?
     repo_kernel.enqueue(mut tx, t.k, now, Sync(string.from(a.branch), Refresh(
         a.scope))) ?=> repo.fault

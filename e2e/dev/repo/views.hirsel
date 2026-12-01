@@ -110,6 +110,61 @@ pub fn entry_path(tx: store.Tx, t: main.Tables, branch: String, e: iface.EntryId
     }
 }
 
+/// What the caller may do for `ask` under `branch`'s configuration (kernel `authorize`): the
+/// canonical path of the request, and a move's destination. Every call binding that writes asks
+/// it first, so a role binds on calls as it does on views.
+pub fn allowed(tx: store.Tx, t: main.Tables, caller: runner.Caller, branch: String,
+    ask: repo_kernel.Ask) -> Result[repo_kernel.Allowed, iface.Refusal] {
+    let now = now_of(tx, t)?
+    let config = config_of(tx, t, branch)?
+    let (_, take ok) = repo_kernel.authorize(tx, t.k.deps.access, uid_of(caller), now, config, ask)?
+    Ok(take ok)
+}
+
+/// The ask a commit of the draft of `entry` needs: `.pages.yml` is a manager's, a new entry is a
+/// create at the path the client names, and any other entry an update of its path.
+pub fn entry_ask(tx: store.Tx, t: main.Tables, branch: String, entry: iface.EntryId, path: Option[
+    String]) -> Result[repo_kernel.Ask, iface.Refusal] {
+    match entry {
+        Config => Ok(Manage),
+        New(item, _) => match path {
+            Some(p) => Ok(Entry(Create, string.from(item), string.from(p))),
+            None => Error(Invalid(string.from("A new entry needs a path"))),
+        },
+        Entry(name, p) => Ok(Entry(Update, string.from(name), string.from(p))),
+        File(name) => match file_path(tx, t, branch, name)? {
+            Some(p) => Ok(Entry(Update, string.from(name), take p)),
+            None => Error(NotFound(string.from("Repository configuration not found"))),
+        },
+    }
+}
+
+/// The one-file commit of an allowed move: the destination written from the source at `sha`.
+pub fn moved(take ok: repo_kernel.Allowed, sha: iface.Sha) -> Result[List[repo_kernel.NewFile],
+    iface.Refusal] {
+    let repo_kernel.Allowed(path: take from, dest: take dest) = take ok
+    let Some(to) = take dest else {
+        return Error(Invalid(string.from("The move names no destination")))
+    }
+    Ok(one(repo_kernel.NewFile(path: take to, base: Some(clone(sha)), change: MoveFrom(take from))))
+}
+
+/// `path` as its parent folder and its last segment.
+pub fn parent_and_leaf(path: String) -> Result[(String, String), iface.Refusal] {
+    let segs = repo_kernel.path_segments(path)?
+    let n = list.len(segs)
+    if n == 0 {
+        return Error(Invalid(string.from("Folder name is invalid")))
+    }
+    let mut parent: List[String] = list.new()
+    let mut i = 0u64
+    while i + 1 < n {
+        list.push(mut parent, string.from(segs[i]))
+        i += 1
+    }
+    Ok((string.join(parent, "/"), string.from(segs[n - 1])))
+}
+
 // ---- collection, media, references --------------------------------------------------------
 fn collection(tx: store.Tx, t: main.Tables, caller: runner.Caller,
     take a: repo_kernel.CollectionArgs) -> Result[runner.Answer[Result[repo_kernel.CollectionPage,

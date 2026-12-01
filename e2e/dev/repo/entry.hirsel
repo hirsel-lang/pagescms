@@ -38,6 +38,8 @@ pub type SaveArgs: codec + send {
 fn save(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: SaveArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
+    let _ = repo.allowed(tx, t, caller, a.key.branch, repo.entry_ask(tx, t, a.key.branch,
+        a.key.entry_id, None)?)?
     let r = repo.draft_ref(tx, t, caller, a.key.branch, a.key.entry_id, None)?
     let got = repo_kernel.entry_save(mut tx, t.k, now, r, a.rev, message_of(a.message))
     repo.op_out(mut tx, t, now, take got)
@@ -53,6 +55,8 @@ pub type ResolveArgs: codec + send {
 fn resolve(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ResolveArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
+    let _ = repo.allowed(tx, t, caller, a.key.branch, repo.entry_ask(tx, t, a.key.branch,
+        a.key.entry_id, None)?)?
     let r = repo.draft_ref(tx, t, caller, a.key.branch, a.key.entry_id, None)?
     let got = repo_kernel.entry_resolve(mut tx, t.k, now, r, a.rev, clone(a.merged), message_of(
         a.message))
@@ -69,6 +73,8 @@ pub type CreateArgs: codec + send {
 fn create(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CreateArgs) -> Result[
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
+    let _ = repo.allowed(tx, t, caller, a.key.branch, repo.entry_ask(tx, t, a.key.branch,
+        a.key.entry_id, Some(string.from(a.path)))?)?
     let r = repo.draft_ref(tx, t, caller, a.key.branch, a.key.entry_id, Some(string.from(a.path)))?
     let got = repo_kernel.entry_save(mut tx, t.k, now, r, a.rev, message_of(a.message))
     repo.op_out(mut tx, t, now, take got)
@@ -82,7 +88,9 @@ pub type DeleteArgs: codec + send {
 
 fn delete(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: DeleteArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.file.path), base: Some(clone(
+    let ok = repo.allowed(tx, t, caller, a.branch, Entry(Delete, string.from(a.collection),
+        string.from(a.file.path)))?
+    let files = repo.one(repo_kernel.NewFile(path: string.from(ok.path), base: Some(clone(
         a.file.sha)), change: Remove))
     repo.commit(mut tx, t, caller, EntryDelete, a.branch, repo.joined("Delete ", a.file.path,
         " (via Pages CMS)"), take files)
@@ -98,8 +106,9 @@ pub type RenameArgs: codec + send {
 
 fn rename(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RenameArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.new_path), base: Some(clone(
-        a.file.sha)), change: MoveFrom(string.from(a.file.path))))
+    let ok = repo.allowed(tx, t, caller, a.branch, EntryMove(string.from(a.collection), string.from(
+        a.file.path), string.from(a.new_path)))?
+    let files = repo.moved(take ok, a.file.sha)?
     repo.commit(mut tx, t, caller, EntryRename, a.branch, repo.joined("Rename ", a.file.path,
         " (via Pages CMS)"), take files)
 }
@@ -113,8 +122,9 @@ pub type MoveArgs: codec + send {
 
 fn move(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.new_path), base: Some(clone(
-        a.file.sha)), change: MoveFrom(string.from(a.file.path))))
+    let ok = repo.allowed(tx, t, caller, a.branch, EntryMove(string.from(a.collection), string.from(
+        a.file.path), string.from(a.new_path)))?
+    let files = repo.moved(take ok, a.file.sha)?
     repo.commit(mut tx, t, caller, EntryMove, a.branch, repo.joined("Move ", a.file.path,
         " (via Pages CMS)"), take files)
 }

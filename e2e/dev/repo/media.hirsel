@@ -25,8 +25,11 @@ pub type FolderArgs: codec + send {
 
 fn folder(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: FolderArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: repo.joined(a.path, "/.gitkeep", ""), base: None,
-        change: Write(string.into_bytes(string.new()))))
+    let (take parent, take leaf) = repo.parent_and_leaf(a.path)?
+    let ok = repo.allowed(tx, t, caller, a.branch, MediaFolder(string.from(a.media), take parent,
+        take leaf))?
+    let files = repo.one(repo_kernel.NewFile(path: repo.joined(ok.path, "/.gitkeep", ""),
+        base: None, change: Write(string.into_bytes(string.new()))))
     repo.commit(mut tx, t, caller, MediaFolder, a.branch, repo.joined("Create folder ", a.path,
         " (via Pages CMS)"), take files)
 }
@@ -40,16 +43,18 @@ pub type MoveArgs: codec + send {
 
 fn rename(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.new_path), base: Some(clone(
-        a.file.sha)), change: MoveFrom(string.from(a.file.path))))
+    let ok = repo.allowed(tx, t, caller, a.branch, MediaMove(string.from(a.media), string.from(
+        a.file.path), string.from(a.new_path)))?
+    let files = repo.moved(take ok, a.file.sha)?
     repo.commit(mut tx, t, caller, MediaRename, a.branch, repo.joined("Rename ", a.file.path,
         " (via Pages CMS)"), take files)
 }
 
 fn move(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.new_path), base: Some(clone(
-        a.file.sha)), change: MoveFrom(string.from(a.file.path))))
+    let ok = repo.allowed(tx, t, caller, a.branch, MediaMove(string.from(a.media), string.from(
+        a.file.path), string.from(a.new_path)))?
+    let files = repo.moved(take ok, a.file.sha)?
     repo.commit(mut tx, t, caller, MediaMove, a.branch, repo.joined("Move ", a.file.path,
         " (via Pages CMS)"), take files)
 }
@@ -62,7 +67,9 @@ pub type DeleteArgs: codec + send {
 
 fn delete(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: DeleteArgs) -> Result[
     iface.OpId, iface.Refusal] {
-    let files = repo.one(repo_kernel.NewFile(path: string.from(a.file.path), base: Some(clone(
+    let ok = repo.allowed(tx, t, caller, a.branch, Media(Delete, string.from(a.media), string.from(
+        a.file.path)))?
+    let files = repo.one(repo_kernel.NewFile(path: string.from(ok.path), base: Some(clone(
         a.file.sha)), change: Remove))
     repo.commit(mut tx, t, caller, MediaDelete, a.branch, repo.joined("Delete ", a.file.path,
         " (via Pages CMS)"), take files)
