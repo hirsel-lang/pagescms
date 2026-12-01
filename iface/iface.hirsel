@@ -128,6 +128,39 @@ pub type AuthState: codec + send {
 /// email through the App installation.
 pub type Source: codec + key + send = User | Installation
 
+/// The content operations a collaborator's role allows.
+pub type EntryOps: codec + send {
+    create: bool,
+    update: bool,
+    rename: bool,
+    delete: bool
+}
+
+/// The media operations a collaborator's role allows. `write` uploads a file to a path that
+/// has none and makes a folder; `replace` uploads over the file at a path.
+pub type MediaOps: codec + send {
+    write: bool,
+    replace: bool,
+    rename: bool,
+    delete: bool
+}
+
+/// What a membership allows its collaborator (docs/DESIGN.md §3.7 "Roles"): which content and
+/// media operations, and which configured actions, by name. Reading is not a role's to
+/// withhold, and nothing here reaches past what `.pages.yml` exposes.
+pub type Role: codec + send {
+    entry: EntryOps,
+    media: MediaOps,
+    actions: List[String]
+}
+
+/// Upstream's collaborator: every content and media operation, and no action.
+pub fn collaborator() -> Role {
+    Role(entry: EntryOps(create: true, update: true, rename: true, delete: true),
+        media: MediaOps(write: true, replace: true, rename: true, delete: true),
+        actions: list.new())
+}
+
 /// What the Directory tells a Repo about one user at each token mint. It is also the value of
 /// `admissions[uid]`. A higher `version` wins; `good_until_ms` is the token's expiry.
 pub type Admission: codec + send {

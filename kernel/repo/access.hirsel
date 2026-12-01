@@ -288,7 +288,8 @@ pub fn collab_put(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, items: Lis
         }
         store.put(mut tx, t.collaborators, clone(item.email), iface.CollaboratorRow(
             uid: clone(item.uid), name: clone(item.name), invited_by: Some(clone(item.invited_by)),
-            created_ms: now_ms, installation_id: item.installation_id, owner_id: item.owner_id))?
+            created_ms: now_ms, installation_id: item.installation_id, owner_id: item.owner_id,
+            role: clone(item.role)))?
         list.push(mut effects, notice(mut tx, t, item.email, clone(item.uid), true)?)
         let inviter = store.fetch(tx, t.admissions, clone(item.invited_by))?
         let kind: iface.ActivityKind = match view item.uid {

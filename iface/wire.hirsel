@@ -237,7 +237,8 @@ pub type CollabItem: codec + send {
     name: Option[String],
     invited_by: Uid,
     installation_id: u64,
-    owner_id: u64
+    owner_id: u64,
+    role: Role
 }
 
 /// Which members a `CollabRevoke` removes: everyone, those invited under one installation, or
@@ -305,7 +306,8 @@ pub type ConfigPut: codec + send {
 
 pub type MediaVerb: codec + send = Read | Write | Replace | Delete
 
-/// `media` is the media root's name and `path` the path under it. `upload_key` is the
+/// `media` is the media root's name and `path` the full repository path of the file, at or
+/// below that root's `input` folder: the path the policy checks. `upload_key` is the
 /// idempotency key a `Random` rename derives the name from.
 pub type MediaAsk: codec + send {
     uid: Uid,

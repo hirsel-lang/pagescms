@@ -186,7 +186,7 @@ fn rd_access_write(mut tx: store.Tx, t: RdSimTables, u: u64, on: bool) -> Result
     if on {
         return rd_sto(store.put(mut tx, t.k.deps.access.collaborators, rd_email_of(u), iface.CollaboratorRow(
             uid: Some(rd_uid_of(u)), name: None, invited_by: None, created_ms: 0, installation_id: 7,
-            owner_id: 9)))
+            owner_id: 9, role: iface.collaborator())))
     }
     let _ = rd_sto(store.delete(mut tx, t.k.deps.access.collaborators, rd_email_of(u)))?
     Ok(())

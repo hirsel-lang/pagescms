@@ -267,7 +267,7 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `admissions` | `uid` | `name`, `image`, `email`, `email_verified`, `github_login?`, `source` (`User`/`Installation`), `version`, `good_until_ms` | — |
 | `admission_floor` | `uid` | The highest `version` an `admit` or `revoke` of this user carried, so an older `admit` arriving late grants nothing; `forget` leaves the maximum | — |
 | `access_seq` | cell | Counter for `activity` ids and `Membership` notice versions | — |
-| `collaborators` | lowercased email | `uid?`, `name?`, `invited_by`, `created_at`, `installation_id`, `owner_id` | — (`forget` scans; a Repo has few members) |
+| `collaborators` | lowercased email | `uid?`, `name?`, `invited_by`, `created_at`, `installation_id`, `owner_id`, `role` (§3.7 Roles) | — (`forget` scans; a Repo has few members) |
 | `branches` | branch | `head_sha`, `protected?`, `sync` (`Fresh(sha)`/`Syncing(target)`/`Failed(err)`), `synced_at` | — |
 | `configs` | branch | `sha`, `version`, `config: Option[Config]`, `errors`, `checked_at`. The YAML text is not copied here: it is the `file_parts` of `.pages.yml` (area `Config`) | — |
 | `tree` | `(branch, path)` | `sha`, `size`, `kind` (`File`/`Dir`), `area` (`Content(collection)`/`File(name)`/`Media(name)`/`Config`/`Other`), `parts` (number of `file_parts` rows; 0 when the text is not held) | `by_parent (branch, parent_path, name)` |
@@ -283,6 +283,8 @@ Grants: `Clock`, `Random`, `Tasks`, `places.Seed`. No `Net`, no `Secret`, no `Di
 | `activity` | `(branch, occurred_at, id)`; branch `""` is repo-wide | `kind`, `area`, `subject` (upstream's `resource`, a reserved word in Hirsel), `path`, `previous_path?`, `actor`, `actor_image`, `actor_id`, `title`, `commit_sha?`, `origin` | — |
 | `action_runs` | run key | `ref`, `workflow`, `workflow_run_id?`, `action_name`, context, `status`, `conclusion?`, `html_url?`, `triggered_by`, `actor` (name and email when started), `inputs`, `failure?`, timestamps | `by_run_id` unique; `by_context` |
 | `seen` | `(kind, key)` | The committed reply of a Directory entry, returned to a retry: delivery ids, `(uid, version)`, mirror batch ids, leases | — |
+
+Note (11029, iface): `CollaboratorRow` and `CollabItem` carry the member's `Role` (`EntryOps`, `MediaOps`, action names; `iface.collaborator()` is upstream's collaborator), and `MediaAsk.path` is documented as the full repository path the policy checks.
 
 Mirror notes (K4): a tree node whose path is over 1,024 bytes or whose sha is over 64 hex characters is not mirrored. A mirror batch is idempotent by `(target, seq)` against the staged row and takes no `seen` row. `MirrorSeal` always leaves the branch `Fresh(target)`; a newer head re-queues a sync through `ingest`.
 

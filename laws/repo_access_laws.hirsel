@@ -65,7 +65,8 @@ fn collab_put_under(mut db: store.Db, t: Tables, op: String, mail: String, insta
     owner: u64) -> iface.RepoReply waits {
     let mut items: List[iface.CollabItem] = list.new()
     list.push(mut items, iface.CollabItem(email: ra_email(mail), uid: None, name: None,
-        invited_by: ra_uid("manager"), installation_id: installation, owner_id: owner))
+        invited_by: ra_uid("manager"), installation_id: installation, owner_id: owner,
+        role: iface.collaborator()))
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
     let (take reply, _) = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
         Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {

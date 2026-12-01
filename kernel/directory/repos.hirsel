@@ -1115,7 +1115,8 @@ fn invite_effects(tx: store.Tx, t: RepoTables, id: iface.DirOp, op_row: iface.Op
                 }
                 list.push(mut put, iface.CollabItem(email: clone(item.email),
                     uid: clone(item.uid), name: None, invited_by: take by,
-                    installation_id: inst, owner_id: row.owner_id))
+                    installation_id: inst, owner_id: row.owner_id,
+                    role: iface.collaborator()))
             },
             Failed(_) => {
                 if let Some(_) = store.fetch(tx, t.mail_outbox, mail_id(id, i)) ?=> Store {

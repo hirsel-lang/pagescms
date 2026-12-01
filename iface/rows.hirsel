@@ -113,7 +113,8 @@ pub type CollaboratorRow: codec + send {
     invited_by: Option[Uid],
     created_ms: u64,
     installation_id: u64,
-    owner_id: u64
+    owner_id: u64,
+    role: Role
 }
 
 pub type SyncState: codec + send = Fresh(Sha) | Syncing(Sha) | Failed(String)
