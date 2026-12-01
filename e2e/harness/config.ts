@@ -21,6 +21,12 @@ const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 const strings = (v: unknown): string[] =>
   list(v).filter((x): x is string => typeof x === 'string')
 
+/** `operations: false` turns all three off; an absent key is allowed. */
+function operations(v: unknown) {
+  const allowed = (key: string) => v !== false && !(isRec(v) && v[key] === false)
+  return { create: allowed('create'), rename: allowed('rename'), delete: allowed('delete') }
+}
+
 const FORMATS: Record<string, string> = {
   'yaml-frontmatter': 'YamlFrontmatter',
   'json-frontmatter': 'JsonFrontmatter',
@@ -182,7 +188,7 @@ function contentOf(entry: Rec): unknown {
     subfolders: entry.subfolders !== false,
     exclude: strings(entry.exclude),
     large: false,
-    operations: { create: true, rename: true, delete: true },
+    operations: operations(entry.operations),
     listing: {
       layout: layout === 'tree' ? some(tag('Tree')) : layout === 'list' ? some(tag('Flat')) : none,
       folders_first: none,

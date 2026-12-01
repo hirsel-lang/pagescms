@@ -1,6 +1,8 @@
 import { expect, test } from "./test";
 import type { Page } from "@playwright/test";
 import { anotherEditor } from "./editors";
+import { file, push } from "./harness/seam";
+import { placeWire, REPO_WIRE } from "./place-wire";
 
 const entry =
   "/github/pagescms/fixture/main/collection/posts/entry/content/posts/hello.md";
@@ -141,7 +143,8 @@ test("Duplicate creates an independent local draft in the selected file language
   await expect(page).toHaveURL(/\/new\?.*draft=/);
   const title = page.getByRole("textbox", { name: "Title", exact: true });
   await expect(title).toHaveValue("Bonjour");
-  await expectDraft(page, "hero.svg");
+  // The copy is the Repo's draft: another tab opening the same address finds it.
+  await expectDraft(page, "Bonjour");
   await page.reload();
   await expect(title).toHaveValue("Bonjour");
   await title.fill("Bonjour encore");
@@ -156,6 +159,7 @@ test("Duplicate from the open entry saves two copies with an unchanged primary f
 }) => {
   const original =
     "/github/pagescms/fixture/main/collection/languages/entry/content/languages/hello.fr.json";
+  const wire = await placeWire(page, REPO_WIRE);
   const title = page.getByRole("textbox", { name: "Title", exact: true });
   for (const ending of ["bonjour.fr.json", "bonjour-1.fr.json"]) {
     await page.goto(original);
@@ -175,14 +179,8 @@ test("Duplicate from the open entry saves two copies with an unchanged primary f
       name: sourceMode ? "Body source" : "Body",
       exact: true,
     });
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await page.route("**/api/entries**", async (route) => {
-      if (route.request().method() === "POST") await gate;
-      await route.continue();
-    });
+    // The create's calls wait outside the Repo while the form shows it pending.
+    const held = wire.intercept();
     await page
       .getByRole("button", { name: "Create entry", exact: true })
       .click();
@@ -194,22 +192,22 @@ test("Duplicate from the open entry saves two copies with an unchanged primary f
         await expect(body).toHaveAttribute("contenteditable", "false");
       await expect(body).toHaveCSS("opacity", "0.5");
     } finally {
-      release();
+      held.forward();
     }
     await expect(page).toHaveURL((url) => url.pathname.endsWith("/" + ending));
     await expect(title).toHaveValue("Bonjour");
-    await page.unroute("**/api/entries**");
   }
 });
 
 test("the entry menu omits Duplicate when creation is disabled", async ({
   page,
+  request,
 }) => {
-  await page.route("**/api/collections?**", async (route) => {
-    const response = await route.fetch();
-    const data = await response.json();
-    data.collection.operations.create = false;
-    await route.fulfill({ response, json: data });
+  const config = (await file(request, ".pages.yml"))!;
+  const posts = "    path: content/posts\n";
+  expect(config).toContain(posts);
+  await push(request, {
+    ".pages.yml": config.replace(posts, posts + "    operations:\n      create: false\n"),
   });
   await page.goto("/github/pagescms/fixture/main/collection/posts");
   await page.getByRole("button", { name: "Actions for hello.md" }).click();
