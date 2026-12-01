@@ -31,6 +31,7 @@ export {
   refusalMessage,
   useDirectoryCall,
   useDirectoryView,
+  usePendingRepoCalls,
   useRepoCall,
   useRepoView,
   useRepoRead,

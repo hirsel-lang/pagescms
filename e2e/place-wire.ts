@@ -95,8 +95,9 @@ export interface PlaceWire {
   /** Closes the open sockets as a dropped connection would. */
   drop(): void;
   /**
-   * Withholds the page's calls (or, given an entry path such as `media/list`, its
-   * subscriptions to that view) so what is asked now has not reached the Place: `forward`
+   * Withholds the page's calls (or, given an entry path such as `media/list` or `entry/create`,
+   * its subscriptions to that view or its calls to that entry) so what is asked now has not
+   * reached the Place: `forward`
    * sends the withheld frames on. `fail` makes them fail, the withheld ones or, when none was
    * withheld yet, the next one. A failed frame reaches the Place with arguments it refuses;
    * a call whose entry has no such arguments is lost instead (the sockets drop), which fails it
@@ -129,17 +130,19 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
     for (const socket of sockets)
       void socket.close({ code: 1011, reason: "dropped" });
   };
-  /** Whether `frame` asks what an intercept of `view` covers: a call, or a subscription to it. */
-  const covers = (frame: Frame, view: string | undefined) => {
+  /** Whether `frame` asks what an intercept of `entry` covers: a call, or one to or on it. */
+  const covers = (frame: Frame, entry: string | undefined) => {
     const read = decoded(frame);
-    if (view === undefined)
-      return (
-        read?.tag === "Call" &&
-        read.values[0].length + read.values[1].length > 0
-      );
+    if (read?.tag === "Call") {
+      const items = [...read.values[0], ...read.values[1]];
+      return entry === undefined
+        ? items.length > 0
+        : items.some((item) => entryPath(place, item.slot) === entry);
+    }
     return (
+      entry !== undefined &&
       read?.tag === "Subscribe" &&
-      entryPath(place, Number(read.values[1])) === view
+      entryPath(place, Number(read.values[1])) === entry
     );
   };
   /** Sends `frame` (one `covers` matched) with arguments the Place refuses. */
@@ -148,7 +151,9 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
     if (read.tag === "Subscribe") {
       const [id, slot, args, opt] = read.values;
       const view = entryPath(place, slot);
-      const refused = place.unservable[view](args);
+      const spoil = place.unservable[view];
+      if (!spoil) throw new Error(`no refused arguments are known for ${view}`);
+      const refused = spoil(args);
       return send(
         Buffer.from(
           Frames.encode({ tag: "Subscribe", values: [id, slot, refused, opt] }),
@@ -216,8 +221,6 @@ export async function placeWire(page: Page, place: Place): Promise<PlaceWire> {
     },
     drop: dropAll,
     intercept(view) {
-      if (view !== undefined && !place.unservable[view])
-        throw new Error(`no refused arguments are known for ${view}`);
       withheld ??= { view, frames: [] };
       const release = () => {
         const frames = withheld?.frames ?? [];

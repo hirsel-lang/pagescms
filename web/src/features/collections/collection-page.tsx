@@ -61,6 +61,10 @@ import {
   type CollectionItem,
   type CollectionSchema,
 } from '#/features/collections/collection-data'
+import {
+  usePendingCreations,
+  withCreations,
+} from '#/features/collections/pending-creations'
 import { configuredMediaSchemas } from '#/shared/configuration-content'
 import { useRepository } from '#/features/repository/repository-context'
 import { useHeldView } from '#/features/repository/use-held-view'
@@ -253,13 +257,13 @@ export function CollectionPage({
   })
   const held = useHeldView(live)
   const isFetching = held.fetching
-  const page = useMemo(
-    () =>
-      held.value
-        ? collectionRows(collection, held.value.items)
-        : { contents: [], parseErrorPaths: [] },
-    [held.value, collection],
-  )
+  const creating = usePendingCreations(params.branch, collection)
+  const page = useMemo(() => {
+    const rows = held.value
+      ? collectionRows(collection, held.value.items)
+      : { contents: [], parseErrorPaths: [] }
+    return { ...rows, contents: withCreations(rows.contents, creating) }
+  }, [held.value, collection, creating])
 
   /** Previews a change of one row of the shown page; the Repo's reply reconciles it. */
   const projectRows = useCallback(
@@ -718,6 +722,7 @@ export function CollectionPage({
           children={childRows}
           data={page.contents}
           loading={loadingRows}
+          creating={creating}
           media={media}
           model={tableModel}
           repository={params}

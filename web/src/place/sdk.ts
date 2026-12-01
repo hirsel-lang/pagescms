@@ -29,9 +29,23 @@ export type ClientState =
   | 'SubjectTooLong'
   | 'Closed'
 
+/** A call this tab sent that the Place has not answered yet (CLIENT-SPEC §6). */
+export interface PendingIntent {
+  readonly entry: unknown
+  readonly arguments: Uint8Array
+}
+
 export interface GeneratedClient {
   readonly state: ClientState | object
   observeState(listener: (state: ClientState) => void): () => void
+  /** The session's unanswered calls, in every connection state. */
+  pending(access: 'arguments'): PendingIntent[]
+  /** The stub path (`repo.entry.create`) and decoded arguments of a pending call. */
+  decodeIntent(
+    intent: PendingIntent,
+  ): { path: string; args: unknown } | undefined
+  /** Every published batch; a settled call arrives as one of its `fates`. */
+  observe(listener: () => void): () => void
   whenReady(): Promise<void>
   close(): Promise<void>
 }
@@ -65,6 +79,7 @@ interface ClientModule {
       storage: unknown
       crashDurable: boolean
       credential: () => Promise<Uint8Array | undefined>
+      stubs: unknown
       onDiagnostic?: (message: string) => void
     }): Promise<GeneratedClient>
   }
@@ -79,6 +94,7 @@ interface EntriesModule {
   identity: unknown
   want: unknown
   kind: unknown
+  stub: unknown
   bind(client: GeneratedClient): BoundApi
 }
 
@@ -136,6 +152,8 @@ export async function loadSdk(program: Program): Promise<Sdk> {
         storage: new memory.MemoryStorage(),
         crashDurable: false,
         credential,
+        // Lets `decodeIntent` name a pending call and read its arguments.
+        stubs: entries.stub,
         onDiagnostic: hooks.onDiagnostic,
       })
       client.observeState(hooks.onState)

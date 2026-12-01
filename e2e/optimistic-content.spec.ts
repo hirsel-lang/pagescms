@@ -18,9 +18,9 @@ let wire: PlaceWire
 test.beforeEach(async ({ page }) => {
   wire = await placeWire(page, REPO_WIRE)
 })
-/** Withholds the next Repo call from the Place until `continue` or `abort`. */
-function holdCall() {
-  const held = wire.intercept()
+/** Withholds Repo calls (to `entry`, or all) from the Place until `continue` or `abort`. */
+function holdCall(entry?: string) {
+  const held = wire.intercept(entry)
   return {
     continue: async () => held.forward(),
     abort: async (_reason: 'failed') => held.fail(),
@@ -101,7 +101,7 @@ test('background create displays a pending row, then a usable confirmed entry', 
   await page.goto(collection)
   await page.getByRole('link', { name: 'New entry', exact: true }).click()
   await title(page).fill('Created in background')
-  const held = holdCall()
+  const held = holdCall('entry/create')
   await page.getByRole('button', { name: 'Create entry', exact: true }).click()
   const route = held
   await page.getByRole('link', { name: 'Posts', exact: true }).first().click()
@@ -282,7 +282,7 @@ test('resuming a pending creation opens its confirmed entry when the request com
   await page.goto(collection)
   await page.getByRole('link', { name: 'New entry', exact: true }).click()
   await title(page).fill('Resumed pending creation')
-  const held = holdCall()
+  const held = holdCall('entry/create')
   await page.getByRole('button', { name: 'Create entry', exact: true }).click()
   const route = held
   await overview(page).click()

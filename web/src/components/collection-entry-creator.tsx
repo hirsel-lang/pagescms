@@ -24,12 +24,18 @@ import {
   useContentDraft,
   useCreationId,
 } from '#/features/drafts/use-content-draft'
-import { maybe, useRepoView, type EntryId } from '#/place'
+import {
+  maybe,
+  some,
+  usePendingRepoCalls,
+  useRepoView,
+  type EntryId,
+} from '#/place'
 import {
   DraftBadge,
   DraftSaveButton,
 } from '#/features/drafts/draft-save-button'
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from '@tanstack/react-router'
 
 import { StructuredContentField } from '#/components/structured-content-field'
@@ -158,7 +164,29 @@ export function CollectionEntryCreator({
     draft.setValue((current) => ({ ...current, source: value }))
   const setFilename = (value: string) =>
     draft.setValue((current) => ({ ...current, filename: value }))
-  const saving = messagePending || create.busy
+  // A create this tab sent for the draft, from this page or one left before it was answered.
+  const creating = usePendingRepoCalls('entry.create').find(
+    (call) =>
+      call.key.branch === coordinates.branch &&
+      call.key.entry_id.tag === 'New' &&
+      call.key.entry_id.values[1] === creationId,
+  )?.path
+  const created = useRef<string | undefined>(undefined)
+  if (creating !== undefined) created.current = creating
+  const storedDraft =
+    stored.status === 'ready' ? some(stored.value.draft) : undefined
+  // Answered while this page was open, and the Repo dropped the draft it committed: open the
+  // entry. The page that sent the create does this itself when it is still the one shown.
+  useEffect(() => {
+    const path = created.current
+    if (creating !== undefined || path === undefined || create.busy) return
+    if (stored.status !== 'ready' || storedDraft !== undefined) return
+    created.current = undefined
+    void router.navigate({
+      href: `${collectionHref}/entry/${path.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`,
+    })
+  })
+  const saving = messagePending || create.busy || creating !== undefined
   useUnsavedWarning(draft.dirty || saving)
   const [error, setError] = useState<unknown>(null)
   const validation = useFieldValidation(
@@ -230,7 +258,7 @@ export function CollectionEntryCreator({
         { key, rev, path, message: maybe(message || undefined) },
         {
           failureMessage,
-          successMessage: _t({ message: 'Entry created' }),
+          successMessage: _t({ message: 'File created' }),
         },
       )
       fileRev = undefined

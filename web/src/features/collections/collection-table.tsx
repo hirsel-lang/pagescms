@@ -58,8 +58,10 @@ import type {
   CollectionSchema,
 } from './collection-data'
 import { COLLECTION_PAGE, type CollectionSorting } from './collection-page'
+import type { EntryId } from '#/place'
 
 import { CollectionCell } from './collection-cell'
+import { CreatingTitle } from './pending-creations'
 import { collectionFluidColumn, collectionValue } from './collection-model'
 
 import type { CollectionViewModel } from './collection-model'
@@ -111,6 +113,7 @@ export function CollectionTable({
   media,
   children,
   loading,
+  creating,
   canCreate,
   canRename,
   canDelete,
@@ -138,6 +141,8 @@ export function CollectionTable({
   media: CollectionMedia
   children: Partial<Record<string, CollectionItem[]>>
   loading: ReadonlySet<string>
+  /** Rows of entries a create call sent from this tab is still writing: shown, not opened. */
+  creating: ReadonlyMap<string, EntryId>
   canCreate: boolean
   canRename: boolean
   canDelete: boolean
@@ -249,6 +254,19 @@ export function CollectionTable({
                 >
                   {content}
                 </Link>
+              ) : entry.type === 'file' &&
+                isPrimary &&
+                creating.has(entry.path) ? (
+                <span className="min-w-0 flex-1 truncate font-medium">
+                  <CreatingTitle
+                    collection={collection}
+                    entryId={creating.get(entry.path)!}
+                    path={entry.path}
+                  />
+                  <span className="ml-2 text-xs font-normal text-muted-foreground">
+                    <UiTrans>Creating…</UiTrans>
+                  </span>
+                </span>
               ) : entry.type === 'file' && isPrimary ? (
                 <Link
                   className="block min-w-0 flex-1 truncate font-medium hover:underline"
@@ -281,7 +299,15 @@ export function CollectionTable({
             <div className="flex justify-end">
               {entry.type === 'file' ? (
                 <div className="flex items-center gap-2">
-                  {
+                  {creating.has(entry.path) ? (
+                    <Button disabled size="sm" type="button" variant="outline">
+                      {collection.editable !== false ? (
+                        <UiTrans>Edit</UiTrans>
+                      ) : (
+                        <UiTrans>View</UiTrans>
+                      )}
+                    </Button>
+                  ) : (
                     <Button asChild size="sm" variant="outline">
                       <Link
                         params={{ ...repository, _splat: entry.path }}
@@ -295,7 +321,7 @@ export function CollectionTable({
                         )}
                       </Link>
                     </Button>
-                  }
+                  )}
                   {canViewGitHub || canRename || canDelete || canCreate ? (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
@@ -303,6 +329,7 @@ export function CollectionTable({
                           aria-label={_t({
                             message: `Actions for ${entry.name}`,
                           })}
+                          disabled={creating.has(entry.path)}
                           size="icon-sm"
                           variant="outline"
                         >
@@ -386,6 +413,7 @@ export function CollectionTable({
     canDelete,
     canViewGitHub,
     canRename,
+    creating,
     loading,
     media,
     model,

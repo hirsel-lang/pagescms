@@ -3,7 +3,7 @@
 // on the Place re-runs it, so there is no cache to invalidate. A call is `useAction` with an
 // optional optimistic projection, which the Place's reply reconciles.
 import { usePlace, useAction, useLive, type Settled } from '@hirsel/react'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState, useSyncExternalStore } from 'react'
 import type { DirectoryCalls, DirectoryViews } from './directory-api'
 import type { Refusal } from './iface'
 import type { PagesPlace } from './places'
@@ -148,6 +148,37 @@ export const useDirectoryCall = callHook<DirectoryCalls & CallMap>(
 export const useRepoView = viewHook<RepoViews & ViewMap>(useRepoPlace)
 /** A call on the current repository. */
 export const useRepoCall = callHook<RepoCalls & CallMap>(useRepoPlace)
+
+/**
+ * The arguments of each `name` call to the current repository this tab sent and the Repo has
+ * not answered, read from the client's own queue (CLIENT-SPEC §6). Re-read when the Repo
+ * publishes, which is when a call settles; a page that mounts after the call reads it at once.
+ */
+export function usePendingRepoCalls<N extends keyof RepoCalls & string>(
+  name: N,
+): RepoCalls[N]['args'][] {
+  const { client } = useRepoPlace()
+  useSyncExternalStore(
+    useCallback(
+      (changed: () => void) =>
+        client.observe(() => {
+          published.set(client, (published.get(client) ?? 0) + 1)
+          changed()
+        }),
+      [client],
+    ),
+    () => published.get(client) ?? 0,
+  )
+  return client.pending('arguments').flatMap((intent) => {
+    const call = client.decodeIntent(intent)
+    return call?.path === `repo.${name}`
+      ? [call.args as RepoCalls[N]['args']]
+      : []
+  })
+}
+
+/** How many publications each client has made, so a pending read re-runs after each. */
+const published = new WeakMap<object, number>()
 
 /** The sentence to show for a refusal: the kernel's own text where it has one. */
 export function refusalMessage(refusal: Frozen<Refusal>): string {
