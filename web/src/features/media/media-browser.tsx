@@ -409,12 +409,15 @@ export function MediaBrowser({
   function restoreFileFocus(event: Event) {
     const filePath = dialogFilePath.current
     const results = resultsRef.current
-    if (!filePath || !results) return
+    if (filePath === null || !results) return
     dialogFilePath.current = null
     event.preventDefault()
-    const trigger = results.querySelector<HTMLButtonElement>(
-      `[data-media-path="${CSS.escape(filePath)}"] button[aria-haspopup="menu"]`,
-    )
+    // An empty path names no file: the one the dialog was about was deleted.
+    const trigger = filePath
+      ? results.querySelector<HTMLButtonElement>(
+          `[data-media-path="${CSS.escape(filePath)}"] button[aria-haspopup="menu"]`,
+        )
+      : null
     const target = trigger ?? results
     target.focus({ preventScroll: true })
   }
@@ -524,7 +527,11 @@ export function MediaBrowser({
     if (!canDelete || !entry?.sha || deleting) return
     const origin = currentView.current
     const removed = await wentThrough(operations.remove(entry))
-    if (removed && sameView(origin)) setDeleteEntry(null)
+    if (removed && sameView(origin)) {
+      // The view may show the file until the Repo's next change: focus returns to the results.
+      if (dialogFilePath.current === entry.path) dialogFilePath.current = ''
+      setDeleteEntry(null)
+    }
   }
   async function move(entry: MediaEntry, destination: string) {
     const sourceDirectory = mediaParent(entry.path)
