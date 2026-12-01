@@ -1,0 +1,13 @@
+hunvreus/pagescms e23a34b (MIT, © 2025 Ronan Berder); imported trees:
+  src/features, src/components, src/shared, src/lib, src/routes, src/hooks, src/fields,
+  src/i18n, src/locales, src/router.tsx, src/client.tsx, src/styles.css,
+  src/shadcn-tailwind.css, src/package/{configured-icons,icon-path}.ts → web/src/
+  public (without _headers), index.html, components.json, tsr.config.json,
+  package.json, tsconfig.json, vite.config.ts, scripts/check-performance-budget.mjs → web/
+  tests/field-validation.ts → web/tests/
+  tests/e2e → e2e/
+Not imported: src/server, src/client, src/plugins, src/deployment, src/integrations,
+  the rest of src/package, pagescms.config.ts, deployment.config.ts, drizzle*, wrangler*,
+  worker-configuration.d.ts and every Node, Cloudflare, Vercel and Netlify entry point.
+No upstream history was imported. Notices: LICENSES/MIT-pagescms.txt,
+LICENSES/MIT-vercel-avatar.txt (web/src/lib/avatar-gradient.ts).
