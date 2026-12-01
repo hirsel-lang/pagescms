@@ -77,8 +77,9 @@ type FileItem = Extract<CollectionItem, { type: 'file' }>
 
 /** Rows per page of the `collection` view (§5.3: at most 100). */
 export const COLLECTION_PAGE = 25
-/** The first page of an expanded folder in the tree layout. */
-const FOLDER_PAGE = 100
+/** The first page of an expanded folder in the tree layout: as many entry rows as fit the
+ * view's first image at the default frame (docs/DESIGN.md §5.3, rule 1). */
+const FOLDER_PAGE = 61
 
 export interface CollectionSorting {
   id: string
@@ -124,18 +125,21 @@ function CollectionFolder({
   })
   const report = useRef(onChange)
   report.current = onChange
+  // The view state is a new object each render; report only when what it holds changes.
+  const value = view.status === 'ready' ? view.value : undefined
+  const refusal = view.status === 'refused' ? view.refusal : undefined
   useEffect(() => {
-    if (view.status === 'ready')
+    if (value)
       report.current({
         loading: false,
         error: undefined,
-        ...collectionRows(collection, view.value.items),
+        ...collectionRows(collection, value.items),
       })
-    else if (view.status === 'refused')
-      report.current({ loading: false, error: refusalMessage(view.refusal) })
+    else if (refusal)
+      report.current({ loading: false, error: refusalMessage(refusal) })
     else if (view.status === 'ended')
       report.current({ loading: false, error: 'The repository closed' })
-  }, [view, collection])
+  }, [value, refusal, view.status, collection])
   return null
 }
 
