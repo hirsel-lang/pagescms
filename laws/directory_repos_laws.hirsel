@@ -32,6 +32,16 @@ fn chance(mut g: Rng, percent: u64) -> bool {
     under(mut g, 100) < percent
 }
 
+/// A fresh op id, as the shell mints one for each request: 26 Crockford base32 characters.
+fn ulid(mut g: Rng) -> String {
+    let letters = string.as_bytes("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    let mut raw: Bytes = list.new()
+    for _ in 0u64 .. 26 {
+        list.push(mut raw, letters[under(mut g, 32)])
+    }
+    result.unwrap(string.from_utf8(take raw))
+}
+
 /// The parts of `csv` between its commas.
 fn words(csv: String) -> List[String] {
     let b = string.as_bytes(csv)
@@ -212,6 +222,13 @@ fn look_members(mut tx: store.Tx, e: Look) -> Result[List[String], store.Error] 
 }
 
 // ---- The model outside -----------------------------------------------------------------------
+/// The installation and the repository owner an invitation was made under (§3.7).
+type Stamp {
+    email: String,
+    installation: u64,
+    owner: u64
+}
+
 /// One Repo Place, as §2.5 describes what the Directory may call on it.
 type Place {
     id: u64,
@@ -219,6 +236,7 @@ type Place {
     name: String,
     facts_version: u64,
     members: List[String],
+    stamps: List[Stamp],
     put_ops: List[String],
     put_replies: List[List[iface.CollabResult]],
     ingested: List[String],
@@ -320,9 +338,22 @@ fn model_ensure(mut w: World, seed: iface.Seed) -> Result[iface.Ensured, iface.E
         return Ok(Exists(reach_of(id)))
     }
     list.push(mut w.places, Place(id: id, purged: false, name: string.new(), facts_version: 0,
-        members: list.new(), put_ops: list.new(), put_replies: list.new(), ingested: list.new(),
+        members: list.new(), stamps: list.new(), put_ops: list.new(), put_replies: list.new(), ingested: list.new(),
         queue: list.new(), leased_until: 0, grant: 0, item_no: 0, version: 0))
     Ok(Created(reach_of(id)))
+}
+
+fn model_drop(mut w: World, at: u64, email: String) {
+    let kept = without(w.places[at].members, email)
+    w.places[at].members = take kept
+    let mut stamps: List[Stamp] = list.new()
+    for stamp in w.places[at].stamps {
+        if stamp.email != email {
+            list.push(mut stamps, Stamp(email: clone(stamp.email),
+                installation: stamp.installation, owner: stamp.owner))
+        }
+    }
+    w.places[at].stamps = take stamps
 }
 
 fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoReply,
@@ -362,6 +393,8 @@ fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoR
                         outcome: Duplicate))
                 } else {
                     list.push(mut w.places[at].members, clone(email))
+                    list.push(mut w.places[at].stamps, Stamp(email: clone(email),
+                        installation: item.installation_id, owner: item.owner_id))
                     w.places[at].version += 1
                     let version = w.places[at].version
                     list.push(mut w.places[at].queue, Membership(iface.MembershipNote(
@@ -378,12 +411,35 @@ fn model_repo(mut w: World, id: u64, what: iface.RepoCall) -> Result[iface.RepoR
         },
         CollabRemove(_, email) => {
             if count_of(w.places[at].members, email.lower) > 0 {
-                let kept = without(w.places[at].members, email.lower)
-                w.places[at].members = take kept
+                model_drop(mut w, at, email.lower)
                 w.places[at].version += 1
                 let version = w.places[at].version
                 list.push(mut w.places[at].queue, Membership(iface.MembershipNote(
                     email: clone(email), uid: None, present: false, version: version)))
+            }
+            Ok(Done)
+        },
+        // Upstream's `revokeCollaborators`: every member, those invited under one installation,
+        // or those invited under an owner other than the one named.
+        CollabRevoke(_, which) => {
+            let mut gone: List[String] = list.new()
+            for stamp in w.places[at].stamps {
+                let hit = match which {
+                    AllMembers => true,
+                    OfInstallation(n) => stamp.installation == n,
+                    NotOfOwner(n) => stamp.owner != n,
+                }
+                if hit {
+                    list.push(mut gone, clone(stamp.email))
+                }
+            }
+            for email in gone {
+                model_drop(mut w, at, email)
+                w.places[at].version += 1
+                let version = w.places[at].version
+                list.push(mut w.places[at].queue, Membership(iface.MembershipNote(
+                    email: iface.Email(lower: clone(email)), uid: None, present: false,
+                    version: version)))
             }
             Ok(Done)
         },
@@ -622,6 +678,19 @@ fn installation_repos_json(id: u64, name: String) -> String {
     "{\"action\":\"added\",\"installation\":{\"id\":9,\"account\":{\"login\":\"acme\",\"id\":500,\"type\":\"Organization\"}},\"repository_selection\":\"selected\",\"repositories_added\":[{\"id\":\(id),\"name\":\"\(name)\",\"full_name\":\"acme/\(name)\",\"private\":true}],\"repositories_removed\":[]}"
 }
 
+fn installation_deleted_json() -> String {
+    "{\"action\":\"deleted\",\"installation\":{\"id\":9,\"account\":{\"login\":\"acme\",\"id\":500,\"type\":\"Organization\"},\"repository_selection\":\"selected\"},\"repositories\":[]}"
+}
+
+fn repos_removed_json(id: u64, name: String) -> String {
+    "{\"action\":\"removed\",\"installation\":{\"id\":9,\"account\":{\"login\":\"acme\",\"id\":500,\"type\":\"Organization\"}},\"repository_selection\":\"selected\",\"repositories_added\":[],\"repositories_removed\":[{\"id\":\(id),\"name\":\"\(name)\",\"full_name\":\"acme/\(name)\",\"private\":true}]}"
+}
+
+/// The repository as its new owner, account 600, holds it.
+fn transferred_json(id: u64, name: String) -> String {
+    "{\"action\":\"transferred\",\"changes\":{\"owner\":{\"from\":{\"organization\":{\"login\":\"acme\",\"id\":500}}}},\"repository\":{\"id\":\(id),\"name\":\"\(name)\",\"full_name\":\"other/\(name)\",\"private\":true,\"default_branch\":\"main\",\"owner\":{\"login\":\"other\",\"id\":600,\"type\":\"Organization\"}}}"
+}
+
 fn installation_target_json() -> String {
     "{\"action\":\"renamed\",\"account\":{\"login\":\"acme\",\"id\":500,\"type\":\"Organization\"},\"changes\":{\"login\":{\"from\":\"acme-old\"}},\"installation\":{\"id\":9},\"target_type\":\"Organization\"}"
 }
@@ -633,8 +702,8 @@ fn hook(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, event: S
         Ok(take e) => take e,
         Error(_) => return Error("a well-formed \(event) payload was refused"),
     }
-    match feed(mut db, t, mut w, DoAccept(directory_kernel.Accept(event: take normal,
-        op: iface.DirOp(ulid: "hook-\(id)")))) {
+    let op = iface.DirOp(ulid: ulid(mut w.g))
+    match feed(mut db, t, mut w, DoAccept(directory_kernel.Accept(event: take normal, op: take op))) {
         Ok(_) => Ok(()),
         Error(_) => Error("delivery \(id) was not accepted"),
     }
@@ -1354,6 +1423,90 @@ fn invite_mail_failure_removes_member() -> Result[(), String] waits {
         }
         if look(mut db, looking(t, 0, 0, "", ""), look_mail_count) != 0 {
             return Error(seeded(seed, "a mail row is left in the outbox"))
+        }
+    }
+    Ok(())
+}
+
+fn invite_some(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, op: String,
+    repo: u64, app_owner: String, emails: String) -> Result[(), String] waits {
+    match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(
+        ulid: clone(op)), manage: directory_kernel.Manage(actor: actor(1), push: Granted,
+        app: Installed(9, clone(app_owner))), repo_id: iface.RepoId(id: repo),
+        emails: words(emails), people: list.new(), mail: true, locale: "en"))) {
+        Ok(_) => Ok(()),
+        Error(_) => Error("invitation \(op) was refused"),
+    }
+}
+
+fn wanted(csv: String) -> List[String] {
+    if string.byte_len(csv) == 0 {
+        list.new()
+    } else {
+        words(csv)
+    }
+}
+
+/// Access ends when what grants it ends (upstream's webhook handler): an installation that is
+/// deleted takes the members invited under it, a repository taken out of the installation loses
+/// every member, and a transferred repository loses the members invited under its old owner.
+///
+/// Wrong implementations this catches: leaving the collaborator rows in the Repo, where they
+/// still authorize, after the installation is gone; dropping only the Directory's index;
+/// asking the Repo once and giving up when the call or its answer is lost; ending the members
+/// of a repository the event did not name; and ending the members the new owner invited when
+/// a second transfer delivery arrives.
+@test
+fn installation_end_revokes_members() -> Result[(), String] waits {
+    for seed in 0u64 .. 12 {
+        let mut db = open_store()
+        let t = declare_repos(mut db)
+        let mut w = world(seed + 700)
+        open_repo(mut db, t, mut w, 41, "acme", "site")?
+        open_repo(mut db, t, mut w, 42, "acme", "blog")?
+        invite_some(mut db, t, mut w, "op-a", 41, "acme", "a@example.com,b@example.com")?
+        invite_some(mut db, t, mut w, "op-b", 42, "acme", "c@example.com")?
+        rounds(mut db, t, mut w, 20, 10000)
+        let kind = seed % 3
+        w.chaos = true
+        let (take want_site, take want_blog) = if kind == 0 {
+            hook(mut db, t, mut w, "installation", "d-\(seed)", installation_deleted_json())?
+            (string.new(), string.new())
+        } else if kind == 1 {
+            hook(mut db, t, mut w, "installation_repositories", "d-\(seed)", repos_removed_json(
+                41, "site"))?
+            (string.new(), "c@example.com")
+        } else {
+            hook(mut db, t, mut w, "repository", "d-\(seed)", transferred_json(41, "site"))?
+            rounds(mut db, t, mut w, 30, 10000)
+            w.chaos = false
+            rounds(mut db, t, mut w, 60, 300000)
+            invite_some(mut db, t, mut w, "op-c", 41, "other", "d@example.com")?
+            rounds(mut db, t, mut w, 20, 10000)
+            w.chaos = true
+            hook(mut db, t, mut w, "repository", "e-\(seed)", transferred_json(41, "site"))?
+            ("d@example.com", "c@example.com")
+        }
+        rounds(mut db, t, mut w, 30, 10000)
+        w.chaos = false
+        rounds(mut db, t, mut w, 60, 300000)
+        let Some(site) = place_at(w, 41) else {
+            return Error(seeded(seed, "repository 41 has no Place"))
+        }
+        let Some(blog) = place_at(w, 42) else {
+            return Error(seeded(seed, "repository 42 has no Place"))
+        }
+        if !same(sorted(w.places[site].members), wanted(want_site)) {
+            return Error(seeded(seed,
+                "case \(kind): repository 41 holds \(list.len(w.places[site].members)) collaborators, want '\(want_site)'"))
+        }
+        if !same(sorted(w.places[blog].members), wanted(want_blog)) {
+            return Error(seeded(seed,
+                "case \(kind): repository 42 holds \(list.len(w.places[blog].members)) collaborators, want '\(want_blog)'"))
+        }
+        if !same(look(mut db, looking(t, 41, 0, "", ""), look_members), wanted(want_site))
+            || !same(look(mut db, looking(t, 42, 0, "", ""), look_members), wanted(want_blog)) {
+            return Error(seeded(seed, "case \(kind): the membership index does not match the Repos"))
         }
     }
     Ok(())

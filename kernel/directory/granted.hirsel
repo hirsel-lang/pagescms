@@ -1,7 +1,8 @@
 // The granted calls that join a session to a repository (§2.6): `repos.open` and the token
 // mint. Each asks GitHub, with the user's own token, what the user may do in the repository,
 // and then runs the admission decision of `repos.hirsel` in the transaction that hears the
-// answer. The session is checked when the call begins and again when the answer arrives, so a
+// answer. `repos.open` of a repository whose App installation the Directory does not know
+// asks GitHub for it as the App before it decides, so the row it writes names the installation. The session is checked when the call begins and again when the answer arrives, so a
 // user revoked in between gets nothing.
 //
 // Every transition is `fn(mut tx, t, now_ms, input)`, as in `identity.hirsel`.
@@ -10,11 +11,19 @@ const GRANTED_MS: u64 = 600000
 
 pub type GrantedWant: codec + send = WantOpen(String, String) | WantToken(iface.RepoId)
 
-/// `granted_calls[req]`: a call waiting for GitHub.
+/// What the user's own token showed of the repository, kept while the App is asked.
+pub type GrantedSeen: codec + send {
+    seen: RepoSeen,
+    push: Push
+}
+
+/// `granted_calls[req]`: a call waiting for GitHub. `held` is set once the user's token was
+/// answered and the call waits for the repository's installation.
 pub type GrantedCall: codec + send {
     sid: String,
     uid: iface.Uid,
     want: GrantedWant,
+    held: Option[GrantedSeen],
     expires_ms: u64
 }
 
@@ -40,19 +49,25 @@ pub fn seed_put(mut tx: store.Tx, g: GrantedTables, now_ms: u64, input: SeedBase
 
 const TICKET_GRANTED: u8 = 71
 
-fn granted_ticket(req: u64) -> iface.Ticket {
+/// The second byte of a ticket: which of a call's two questions it answers.
+const ASKED_USER: u8 = 0
+
+const ASKED_APP: u8 = 1
+
+fn granted_ticket(req: u64, asked: u8) -> iface.Ticket {
     let mut raw: Bytes = list.new()
     list.push(mut raw, TICKET_GRANTED)
+    list.push(mut raw, asked)
     result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[u64]), req, mut raw))
     iface.Ticket(raw: take raw)
 }
 
 /// The request a ticket of this file answers.
 pub fn granted_req(of: iface.Ticket) -> Option[u64] {
-    if list.len(of.raw) < 2 || of.raw[0] != TICKET_GRANTED {
+    if list.len(of.raw) < 3 || of.raw[0] != TICKET_GRANTED {
         return None
     }
-    match std.codec.decode_at((std.codec.of() : std.codec.Codec[u64]), of.raw, 1) {
+    match std.codec.decode_at((std.codec.of() : std.codec.Codec[u64]), of.raw, 2) {
         Ok(req) => Some(req),
         Error(_) => None,
     }
@@ -164,7 +179,7 @@ pub fn granted_begin(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: G
         return Error(Refused(Conflict("call in flight")))
     }
     let call = GrantedCall(sid: clone(input.sid), uid: clone(meta.uid), want: clone(input.want),
-        expires_ms: now_ms + GRANTED_MS)
+        held: None, expires_ms: now_ms + GRANTED_MS)
     let Some(take wrapped) = github_token(tx, t.identity, now_ms, meta.uid)? else {
         return granted_finish(mut tx, t, now_ms, input.req, call, meta.expires_ms, None, NoToken)
     }
@@ -174,7 +189,7 @@ pub fn granted_begin(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: G
     }
     store.put(mut tx, t.granted.calls, input.req, take call) ?=> Store
     let mut effects: List[iface.DirectoryEffect] = list.new()
-    list.push(mut effects, GitHub(granted_ticket(input.req), github.repository(Wrapped(
+    list.push(mut effects, GitHub(granted_ticket(input.req, ASKED_USER), github.repository(Wrapped(
         take wrapped), take target)))
     Ok(GrantedStep(effects: take effects, ended: None))
 }
@@ -184,8 +199,30 @@ pub type GrantedAnswer: codec + send {
     answer: iface.Answer
 }
 
+/// Whether `repos.open` has to learn the repository's installation: the Directory does not
+/// know one, and a row will exist to hold it. A row is written only for a user who can push,
+/// and a member opens one that is already there.
+fn installation_wanted(tx: store.Tx, t: DirectoryTables, call: GrantedCall, id: iface.RepoId,
+    push: Push) -> Result[bool, IdentityFault] {
+    if let WantToken(_) = call.want {
+        return Ok(false)
+    }
+    match repo_get(tx, t.repos, id) ?=> Store {
+        Some(row) => match row.installation_id {
+            Some(_) => Ok(false),
+            None => Ok(true),
+        },
+        None => match push {
+            Granted => Ok(true),
+            _ => Ok(false),
+        },
+    }
+}
+
 /// GitHub answered. A repository the user cannot see is one they cannot push to; any other
-/// failure ends the call as unavailable.
+/// failure of the user's question ends the call as unavailable. The App's answer names the
+/// installation or leaves it unknown: a deployment with no App, or a repository the App is not
+/// installed on, opens all the same.
 pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: GrantedAnswer) ->
     Result[GrantedStep, IdentityFault] {
     let nothing = GrantedStep(effects: list.new(), ended: None)
@@ -195,12 +232,31 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
     let Some(take call) = store.fetch(tx, t.granted.calls, req) ?=> Store else {
         return Ok(take nothing)
     }
+    let asked = input.ticket.raw[1]
+    // An answer to the question the call no longer waits on is a repeat.
+    let waits_on_app = match call.held {
+        Some(_) => true,
+        None => false,
+    }
+    if waits_on_app != (asked == ASKED_APP) {
+        return Ok(take nothing)
+    }
     let _ = store.delete(mut tx, t.granted.calls, req) ?=> Store
     let Some(meta) = session_check(tx, t.identity, now_ms, call.sid)? else {
         return Ok(granted_turned(req, Unauthenticated))
     }
     if meta.uid != call.uid {
         return Ok(granted_turned(req, Unauthenticated))
+    }
+    if let Some(held) = call.held {
+        let mut seen: RepoSeen = clone(held.seen)
+        if let GitHub(Ok(resp)) = input.answer {
+            if let Ok(found) = github.decode_installation(resp) {
+                seen.installation_id = Some(found.id)
+            }
+        }
+        return granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen),
+            held.push)
     }
     let read = match input.answer {
         GitHub(Ok(resp)) => github.decode_repository(resp),
@@ -215,6 +271,15 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
                 Granted
             } else {
                 Denied
+            }
+            if installation_wanted(tx, t, call, seen.id, push)? {
+                let mut waiting: GrantedCall = clone(call)
+                waiting.held = Some(GrantedSeen(seen: clone(seen), push: push))
+                store.put(mut tx, t.granted.calls, req, take waiting) ?=> Store
+                let mut effects: List[iface.DirectoryEffect] = list.new()
+                list.push(mut effects, GitHub(granted_ticket(req, ASKED_APP),
+                    github.repo_installation(seen.owner, seen.name)))
+                return Ok(GrantedStep(effects: take effects, ended: None))
             }
             granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen), push)
         },

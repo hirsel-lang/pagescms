@@ -7,7 +7,7 @@
 // `identity.hirsel`), `Hook` and `Tick` (K2: `repos.hirsel`), `Open` and `Token`
 // (`granted.hirsel`, which joins a session to K2's `open` and `mint`), and the answers under
 // each file's tickets. `kernel/repo` maps
-// the access entries (`Admit`, `Revoke`, `CollabPut`, `CollabRemove`: K3), the mirror entries
+// the access entries (`Admit`, `Revoke`, `CollabPut`, `CollabRemove`, `CollabRevoke`: K3), the mirror entries
 // (`MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4) and the drafts, outbox and
 // queue half (`Ingest` with its workflow runs, `Forget`, `Claim`, `Complete`, `Release`, the
 // outbox reads, `Purge`, the two browser calls and `Tick`: K5), and genesis (`Start`),
@@ -119,15 +119,12 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             let mut notes: List[DirNote] = list.new()
             if let Some(end) = step.ended {
                 match end.outcome {
-                    Signed(how) => match how {
-                        SignedIn(start) => list.push(mut notes, SignedIn(end.req, clone(
-                            start.uid))),
-                        Linked(uid) => list.push(mut notes, SignedIn(end.req, clone(uid))),
-                        Denied(_) => list.push(mut notes, Refused(end.req, PermissionDenied(
-                            "sign-in refused"))),
-                    },
-                    Failed(text) => list.push(mut notes, Refused(end.req, Unavailable(clone(
-                        text)))),
+                    SignedIn(start) => list.push(mut notes, SignedIn(end.req, clone(start.uid))),
+                    Linked(uid) => list.push(mut notes, SignedIn(end.req, clone(uid))),
+                    Denied(OAuthCallback(_)) => list.push(mut notes, Refused(end.req, Unavailable(
+                        "the callback failed"))),
+                    Denied(_) => list.push(mut notes, Refused(end.req, PermissionDenied(
+                        "sign-in refused"))),
                 }
             }
             Ok(DirOut(effects: clone(step.effects), notes: take notes))
@@ -142,11 +139,8 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             }
             Ok(dir_effects(take effects))
         },
-        // The port carries no fresh id for the purge a delivery may start; the delivery id is
-        // unique, so the op id is derived from it.
-        Hook(event) => Ok(dir_effects(directory_kernel.accept(mut tx, t.repos, now_ms,
-            directory_kernel.Accept(event: clone(event), op: iface.DirOp(
-            ulid: "hook-\(event.delivery)"))) ?=> dir_repos_fault)),
+        Hook(event, op) => Ok(dir_effects(directory_kernel.accept(mut tx, t.repos, now_ms,
+            directory_kernel.Accept(event: clone(event), op: clone(op))) ?=> dir_repos_fault)),
         Open(req, sid, owner, name) => Ok(dir_granted(directory_kernel.granted_begin(mut tx, t.all,
             now_ms, directory_kernel.GrantedAsk(req: req, sid: clone(sid), want: WantOpen(clone(
             owner), clone(name)))) ?=> dir_fault)),
@@ -225,6 +219,10 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, now_ms: u64, call: iface.RepoCall) 
         },
         CollabRemove(op, email) => {
             let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, op, email, now_ms)
+            rk_pair(mut tx, t, now_ms, take got)
+        },
+        CollabRevoke(op, which) => {
+            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, op, which, now_ms)
             rk_pair(mut tx, t, now_ms, take got)
         },
         Forget(uid, email) => {

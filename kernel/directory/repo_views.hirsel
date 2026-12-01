@@ -8,21 +8,8 @@
 // admin rule are lane K1's and run first.
 //
 // A view's first image must fit one frame (§7.3), so each one takes `image_max`, the bytes an
-// image may take, and holds no more rows than fit in the worst case.
-/// The outcome reserve of a frame: five outcomes of 8,192 bytes with a 48-byte header each.
-pub const VIEW_OUTCOME_RESERVE: u64 = 41200
-
-/// The envelope of an image and its group headers.
-pub const VIEW_IMAGE_OVERHEAD: u64 = 40
-
-/// The bytes a view's first image may take under a session's `socket.max_frame`.
-pub fn view_image_max(max_frame: u64) -> u64 {
-    if max_frame <= VIEW_OUTCOME_RESERVE + VIEW_IMAGE_OVERHEAD {
-        return 0
-    }
-    max_frame - VIEW_OUTCOME_RESERVE - VIEW_IMAGE_OVERHEAD
-}
-
+// image may take (`iface.image_max_of` of the session's `socket.max_frame`), and holds no more
+// rows than fit in the worst case.
 /// The bytes a view takes besides its rows.
 pub const VIEW_HEAD_MAX: u64 = 64
 

@@ -2,23 +2,9 @@
 //
 // A view's first image must fit one frame (§7.3), so every view here takes `image_max`, the
 // bytes one image may take, and refuses a page that could exceed it in the worst case. The
-// shell derives `image_max` from the session's `socket.max_frame` with `image_max_of`.
+// shell derives `image_max` from the session's `socket.max_frame` with `iface.image_max_of`.
 //
 // None of these checks the caller: the membership check of a view is K3's and runs first.
-/// The outcome reserve of a frame: five outcomes of 8,192 bytes with a 48-byte header each.
-pub const OUTCOME_RESERVE: u64 = 41200
-
-/// The envelope of an image and its group headers.
-pub const IMAGE_OVERHEAD: u64 = 40
-
-/// The bytes a view's first image may take under a session's `socket.max_frame`.
-pub fn image_max_of(max_frame: u64) -> u64 {
-    if max_frame <= OUTCOME_RESERVE + IMAGE_OVERHEAD {
-        return 0
-    }
-    max_frame - OUTCOME_RESERVE - IMAGE_OVERHEAD
-}
-
 /// The largest page a view may ask for whatever the frame (§5.3).
 pub const PAGE_SIZE_MAX: u32 = 100
 

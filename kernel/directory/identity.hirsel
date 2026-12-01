@@ -419,6 +419,23 @@ fn user_new(mut tx: store.Tx, t: IdentityTables, now_ms: u64, uid: iface.Uid, em
     Ok(())
 }
 
+/// A session id is the one `auth.create` makes (§3.3): 16 random bytes in unpadded base64url,
+/// 22 characters. Nothing else names a session.
+pub fn session_id_ok(sid: String) -> bool {
+    let raw = string.as_bytes(sid)
+    if list.len(raw) != 22 {
+        return false
+    }
+    for b in raw {
+        let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        let digit = b >= 48 && b <= 57
+        if !letter && !digit && b != 45 && b != 95 {
+            return false
+        }
+    }
+    true
+}
+
 /// The one place a session is made. Upstream's `assertUserCanSignIn` runs on every session
 /// creation: the user must exist, not be under deletion, and still pass the allowlist.
 fn session_start(mut tx: store.Tx, t: IdentityTables, now_ms: u64, uid: iface.Uid,
@@ -429,7 +446,7 @@ fn session_start(mut tx: store.Tx, t: IdentityTables, now_ms: u64, uid: iface.Ui
     if !is_active(user) || !email_allowed(tx, t, user.email)? {
         return Ok(None)
     }
-    if string.byte_len(ask.sid) == 0 || string.byte_len(ask.sid) > 64 {
+    if !session_id_ok(ask.sid) {
         return Error(Refused(Invalid("session id")))
     }
     if let Some(_) = store.fetch(tx, t.session_meta, clone(ask.sid)) ?=> Store {
@@ -1609,12 +1626,11 @@ pub type Callback: codec + send {
     expires_ms: u64
 }
 
-/// `Failed` is a callback GitHub did not carry through: no token, or no readable profile.
-pub type CallbackOutcome: codec + send = Signed(SignIn) | Failed(String)
-
+/// How a callback ended. One GitHub did not carry through (no token, no readable profile, no
+/// address) is `Denied(OAuthCallback(..))`: the shell redirects with that code (§3.10 E5).
 pub type CallbackEnd: codec + send {
     req: u64,
-    outcome: CallbackOutcome
+    outcome: SignIn
 }
 
 /// What an answer led to: more effects, and the callback that ended with it, if one did.
@@ -1633,7 +1649,7 @@ pub fn callback_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: C
     if let Some(_) = store.fetch(tx, t.callbacks, input.req) ?=> Store {
         return Error(Refused(Conflict("callback in flight")))
     }
-    if string.byte_len(input.session.sid) == 0 || string.byte_len(input.session.sid) > 64 {
+    if !session_id_ok(input.session.sid) {
         return Error(Refused(Invalid("session id")))
     }
     if let Some(_) = store.fetch(tx, t.session_meta, clone(input.session.sid)) ?=> Store {
@@ -1648,7 +1664,12 @@ pub fn callback_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: C
     Ok(take effects)
 }
 
-fn callback_end(mut tx: store.Tx, t: IdentityTables, req: u64, take outcome: CallbackOutcome) ->
+fn callback_failed(mut tx: store.Tx, t: IdentityTables, req: u64, why: iface.CallbackFailure) ->
+    Result[IdentityStep, IdentityFault] {
+    callback_end(mut tx, t, req, Denied(OAuthCallback(why)))
+}
+
+fn callback_end(mut tx: store.Tx, t: IdentityTables, req: u64, take outcome: SignIn) ->
     Result[IdentityStep, IdentityFault] {
     let _ = store.delete(mut tx, t.callbacks, req) ?=> Store
     Ok(IdentityStep(effects: list.new(), ended: Some(CallbackEnd(req: req, outcome: take outcome))))
@@ -1672,16 +1693,16 @@ fn callback_token(mut tx: store.Tx, t: IdentityTables, req: u64, grant: iface.To
 }
 
 /// The address GitHub vouches for: the primary one, else the first, with its own flag.
-fn callback_address(rows: List[github.EmailRow]) -> CallbackAddress {
+fn callback_address(rows: List[github.EmailRow]) -> Option[CallbackAddress] {
     for row in rows {
         if row.primary {
-            return CallbackAddress(email: clone(row.email), verified: row.verified)
+            return Some(CallbackAddress(email: clone(row.email), verified: row.verified))
         }
     }
     if list.len(rows) > 0 {
-        return CallbackAddress(email: clone(rows[0].email), verified: rows[0].verified)
+        return Some(CallbackAddress(email: clone(rows[0].email), verified: rows[0].verified))
     }
-    CallbackAddress(email: "", verified: false)
+    None
 }
 
 fn callback_account(p: github.Profile) -> CallbackAccount {
@@ -1708,14 +1729,17 @@ fn callback_read(mut tx: store.Tx, t: IdentityTables, now_ms: u64, req: u64, pro
             Ok(p) => {
                 next.account = Some(callback_account(p))
             },
-            Error(_) => return callback_end(mut tx, t, req, Failed("GitHub sent no profile")),
+            Error(_) => return callback_failed(mut tx, t, req, UnableToGetUserInfo),
         }
     } else {
         match github.decode_emails(resp) {
             Ok(rows) => {
-                next.address = Some(callback_address(rows))
+                let Some(take mail) = callback_address(rows) else {
+                    return callback_failed(mut tx, t, req, EmailNotFound)
+                }
+                next.address = Some(take mail)
             },
-            Error(_) => return callback_end(mut tx, t, req, Failed("GitHub sent no addresses")),
+            Error(_) => return callback_failed(mut tx, t, req, UnableToGetUserInfo),
         }
     }
     let ready: Option[OAuthProfile] = match next.account {
@@ -1738,11 +1762,11 @@ fn callback_read(mut tx: store.Tx, t: IdentityTables, now_ms: u64, req: u64, pro
         return Ok(step_none())
     }
     if let Some(_) = store.fetch(tx, t.session_meta, clone(found.session.sid)) ?=> Store {
-        return callback_end(mut tx, t, req, Failed("session id in use"))
+        return callback_failed(mut tx, t, req, InternalServerError)
     }
-    let outcome: CallbackOutcome = match oauth_sign_in(mut tx, t, now_ms, found) {
-        Ok(take signed) => Signed(take signed),
-        Error(Auth(why)) => Signed(Denied(clone(why))),
+    let outcome: SignIn = match oauth_sign_in(mut tx, t, now_ms, found) {
+        Ok(take signed) => take signed,
+        Error(Auth(why)) => Denied(clone(why)),
         Error(take other) => return Error(take other),
     }
     callback_end(mut tx, t, req, take outcome)
@@ -1760,15 +1784,15 @@ pub fn identity_answer(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: 
             ended: None)),
         Exchange(req) => match input.answer {
             Token(Ok(grant)) => callback_token(mut tx, t, req, grant),
-            _ => callback_end(mut tx, t, req, Failed("GitHub did not exchange the code")),
+            _ => callback_failed(mut tx, t, req, InvalidCode),
         },
         Profile(req) => match input.answer {
             GitHub(Ok(resp)) => callback_read(mut tx, t, now_ms, req, true, resp),
-            _ => callback_end(mut tx, t, req, Failed("GitHub did not answer")),
+            _ => callback_failed(mut tx, t, req, UnableToGetUserInfo),
         },
         Emails(req) => match input.answer {
             GitHub(Ok(resp)) => callback_read(mut tx, t, now_ms, req, false, resp),
-            _ => callback_end(mut tx, t, req, Failed("GitHub did not answer")),
+            _ => callback_failed(mut tx, t, req, UnableToGetUserInfo),
         },
     }
 }

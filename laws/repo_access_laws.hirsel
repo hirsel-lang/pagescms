@@ -57,9 +57,15 @@ fn revoke(mut db: store.Db, t: Tables, who: String, version: u64) -> iface.RepoR
 }
 
 fn collab_put(mut db: store.Db, t: Tables, op: String, mail: String) -> iface.RepoReply waits {
+    collab_put_under(mut db, t, op, mail, 1, 2)
+}
+
+/// An invitation made under one installation while the repository had one owner.
+fn collab_put_under(mut db: store.Db, t: Tables, op: String, mail: String, installation: u64,
+    owner: u64) -> iface.RepoReply waits {
     let mut items: List[iface.CollabItem] = list.new()
     list.push(mut items, iface.CollabItem(email: ra_email(mail), uid: None, name: None,
-        invited_by: ra_uid("manager"), installation_id: 1, owner_id: 2))
+        invited_by: ra_uid("manager"), installation_id: installation, owner_id: owner))
     let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take items)
     let (take reply, _) = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) ->
         Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
@@ -74,6 +80,39 @@ fn collab_remove(mut db: store.Db, t: Tables, op: String, mail: String) waits {
         iface.RepoReply, List[iface.RepoEffect]), store.Error] {
         repo_kernel.collab_remove(mut tx, e.0, e.1, e.2, 6000)
     })))
+}
+
+fn collab_revoke(mut db: store.Db, t: Tables, op: String, take which: iface.CollabMatch) waits {
+    let env = (store.copy_env(t), iface.DirOp(ulid: string.from(op)), take which)
+    let _ = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[(
+        iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+        repo_kernel.collab_revoke(mut tx, e.0, e.1, e.2, 7000)
+    })))
+}
+
+/// The `collaborators` view as the manager sees it, one line a member.
+fn ra_listed(mut db: store.Db, t: Tables) -> String waits {
+    let env = (store.copy_env(t), ra_uid("manager"))
+    let rows = ra_done(result.unwrap(store.run(mut db, None, take env, fn(mut tx, e) -> Result[
+        Result[List[repo_kernel.Member], iface.Refusal], store.Error] {
+        Ok(repo_kernel.collaborators_list(tx, e.0, e.1, 2000))
+    })))
+    let Ok(members) = rows else {
+        fail("the manager was refused the collaborators view")
+    }
+    let mut out = string.new()
+    for m in members {
+        let state: String = match m.state {
+            Invited => "invited",
+            Joined(uid) => "joined as \(uid.ulid)",
+        }
+        let image: String = match m.image {
+            Some(url) => clone(url),
+            None => "no image",
+        }
+        string.push(mut out, "\(m.email.lower) \(state), \(image); ")
+    }
+    take out
 }
 
 type Decision = Result[(repo_kernel.Who, repo_kernel.Allowed), iface.Refusal]
@@ -146,7 +185,16 @@ fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
     let config = site_config()
     let _ = admit(mut db, t, admission("manager", "boss@x.io", User, 1))
     let first = collab_put(mut db, t, "op-1", "ann@x.io")
-    let _ = admit(mut db, t, admission("ann", "ann@x.io", Installation, 2))
+    // An invitation is pending until its user exists; then the list shows their avatar.
+    if ra_listed(mut db, t) != "ann@x.io invited, no image; " {
+        fail("an invitation nobody has taken up is not listed as invited")
+    }
+    let mut ann = admission("ann", "ann@x.io", Installation, 2)
+    ann.image = "https://img.test/ann"
+    let _ = admit(mut db, t, take ann)
+    if ra_listed(mut db, t) != "ann@x.io joined as ann, https://img.test/ann; " {
+        fail("a member who signed in is not listed as joined with their avatar")
+    }
     expect_all(mut db, t, "ann", config, true, "a member is refused before removal")
     collab_remove(mut db, t, "op-2", "ann@x.io")
     expect_all(mut db, t, "ann", config, false, "a removed member is still served")
@@ -165,6 +213,32 @@ fn removed_member_reads_nothing() -> Result[(), store.Error] waits {
     // Membership is the row, not a flag about the user: a new invite serves them again.
     let _ = collab_put(mut db, t, "op-3", "ann@x.io")
     expect_all(mut db, t, "ann", config, true, "a re-invited member is refused")
+    // Access ends when what granted it ends, as upstream revokes: a deleted installation takes
+    // the members invited under it and no others.
+    let _ = collab_put_under(mut db, t, "op-4", "bea@x.io", 7, 2)
+    let _ = admit(mut db, t, admission("bea", "bea@x.io", Installation, 1))
+    let _ = collab_put_under(mut db, t, "op-5", "cy@x.io", 1, 3)
+    let _ = admit(mut db, t, admission("cy", "cy@x.io", Installation, 1))
+    collab_revoke(mut db, t, "op-6", OfInstallation(7))
+    expect_all(mut db, t, "bea", config, false, "a member of a deleted installation is served")
+    expect_all(mut db, t, "ann", config, true, "a deleted installation took another's member")
+    let _ = admit(mut db, t, admission("bea", "bea@x.io", Installation, 2))
+    expect_all(mut db, t, "bea", config, false, "a late admission restored a revoked member")
+    // A transfer to owner 3 ends the members invited under any earlier owner.
+    collab_revoke(mut db, t, "op-7", NotOfOwner(3))
+    expect_all(mut db, t, "ann", config, false, "a member of the old owner outlived a transfer")
+    expect_all(mut db, t, "cy", config, true, "a transfer took the new owner's member")
+    // The Directory retries the revocation it never saw answered, after a new invitation.
+    let _ = collab_put_under(mut db, t, "op-8", "ann@x.io", 1, 2)
+    collab_revoke(mut db, t, "op-7", NotOfOwner(3))
+    expect_all(mut db, t, "ann", config, true, "a retried revocation took a later invitation")
+    // A repository taken out of the installation keeps no member.
+    collab_revoke(mut db, t, "op-9", AllMembers)
+    expect_all(mut db, t, "ann", config, false, "a member outlived the repository's removal")
+    expect_all(mut db, t, "cy", config, false, "a member outlived the repository's removal")
+    if ra_listed(mut db, t) != "" {
+        fail("revoked members are still listed")
+    }
     Ok(())
 }
 

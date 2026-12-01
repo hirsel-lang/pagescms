@@ -313,6 +313,39 @@ pub fn collab_remove(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, email: 
     Ok((Done, take effects))
 }
 
+/// `CollabRevoke(op, which)`: the installation that granted these members their access ended,
+/// or the repository changed owner. Deletes every member `which` names, with the notice and the
+/// activity row of a removal for each; every view of a caller admitted through one of those rows
+/// ends at this commit. A retry of `op` changes nothing.
+pub fn collab_revoke(mut tx: store.Tx, t: AccessTables, op: iface.DirOp, which: iface.CollabMatch,
+    now_ms: u64) -> Result[(iface.RepoReply, List[iface.RepoEffect]), store.Error] {
+    let mut effects: List[iface.RepoEffect] = list.new()
+    if let Some(take reply) = seen_get(tx, t, Op, op.ulid)? {
+        return Ok((take reply, take effects))
+    }
+    let mut gone: List[(iface.Email, Option[iface.Uid])] = list.new()
+    {
+        let mut rows = store.range(tx, t.collaborators, Unbounded, Unbounded)?
+        while let Some((take key, take row)) = store.next_in(tx, mut rows)? {
+            let hit = match which {
+                AllMembers => true,
+                OfInstallation(id) => row.installation_id == id,
+                NotOfOwner(id) => row.owner_id != id,
+            }
+            if hit {
+                list.push(mut gone, (take key, clone(row.uid)))
+            }
+        }
+    }
+    for member in gone {
+        let _ = store.delete(mut tx, t.collaborators, clone(member.0))?
+        list.push(mut effects, notice(mut tx, t, member.0, clone(member.1), false)?)
+        activity_add(mut tx, t, "", now_ms, member_event(Removed, member.0, None, None))?
+    }
+    seen_put(mut tx, t, Op, op.ulid, Done)?
+    Ok((Done, take effects))
+}
+
 /// `Forget(uid, email)`: account deletion. Removes the admission, the membership of that email,
 /// the user's name, image and id from every activity row, the activity rows about that email,
 /// and the user as the inviter of other members. The floor stays at the largest version so no
@@ -423,14 +456,46 @@ pub fn authorize(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64, con
     Ok((take who, take allowed))
 }
 
-/// The members of the repository, for a manager (the `collaborators` view).
+/// Whether a member has an account yet: `Invited` until a verified user is bound to the row.
+pub type InviteState: codec + send = Invited | Joined(iface.Uid)
+
+/// One row of the `collaborators` view. `name` is the user's own name once this repository has
+/// admitted them, else the name the invitation gave. `image` is that user's avatar.
+pub type Member: codec + send {
+    email: iface.Email,
+    name: Option[String],
+    image: Option[String],
+    state: InviteState,
+    created_ms: u64
+}
+
+fn filled(text: String) -> Option[String] {
+    if string.byte_len(string.trim(text)) == 0 {
+        None
+    } else {
+        Some(clone(text))
+    }
+}
+
+/// The members of the repository in email order, for a manager (the `collaborators` view).
 pub fn collaborators_list(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64) -> Result[
-    List[(iface.Email, iface.CollaboratorRow)], iface.Refusal] {
+    List[Member], iface.Refusal] {
     let _ = authorize(tx, t, uid, now_ms, None, Manage)?
-    let mut out: List[(iface.Email, iface.CollaboratorRow)] = list.new()
+    let mut out: List[Member] = list.new()
     let mut rows = store.range(tx, t.collaborators, Unbounded, Unbounded) ?=> unavailable
     while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> unavailable {
-        list.push(mut out, (take key, take row))
+        let mut member = Member(email: take key, name: clone(row.name), image: None,
+            state: Invited, created_ms: row.created_ms)
+        if let Some(owner) = view row.uid {
+            member.state = Joined(clone(owner))
+            if let Some(a) = store.fetch(tx, t.admissions, clone(owner)) ?=> unavailable {
+                if let Some(own) = filled(a.name) {
+                    member.name = Some(take own)
+                }
+                member.image = filled(a.image)
+            }
+        }
+        list.push(mut out, take member)
     }
     Ok(take out)
 }

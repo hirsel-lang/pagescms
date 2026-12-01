@@ -55,6 +55,11 @@ fn text_of(prefix: String, n: u64) -> String {
     take out
 }
 
+const ULID_LETTERS: String = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// A session id is 16 random bytes in unpadded base64url: 22 of these.
+const SID_LETTERS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
 /// `count` characters of `alphabet`, drawn.
 fn drawn_text(mut g: Rng, alphabet: String, count: u64) -> String {
     let letters = string.as_bytes(alphabet)
@@ -879,7 +884,7 @@ fn act(mut w: World, mut g: Rng, mut db: store.Db, mut dbs: List[store.Db], a: A
             let sid: String = clone(w.browsers[browser].sid)
             let code = text_of("code-", req)
             gh_oauth_code(mut w.gh, code, "verifier", user_id(w.browsers[browser].account))
-            let uid = iface.Uid(ulid: drawn_text(mut g, "0123456789ABCDEFGHJKMNPQRSTVWXYZ", 26))
+            let uid = iface.Uid(ulid: drawn_text(mut g, ULID_LETTERS, 26))
             let _ = dir_run(mut w, mut g, mut db, SignIn(SignIn(req: req, sid: take sid,
                 uid: take uid, code: take code, verifier: "verifier")))
         },
@@ -1034,7 +1039,8 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
     list.push(mut admins, "u0@example.com")
     let mut browsers: List[Browser] = list.new()
     for b in 0u64 .. shape.browsers {
-        list.push(mut browsers, Browser(account: b, sid: text_of("session-", b), uid: None,
+        list.push(mut browsers, Browser(account: b, sid: drawn_text(mut g, SID_LETTERS, 22),
+            uid: None,
             tokens: list.new(), revoked_ms: None))
     }
     let mut w = World(now_ms: 0, calm_ms: shape.calm_ms, dir_t: take dir_t, dir_wake_ms: None,
@@ -1114,7 +1120,8 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
                 Homeward(take ticket, take a) => hear(mut w, mut g, mut db, sent, take ticket,
                     take a),
                 Hooked(take event) => {
-                    let _ = dir_run(mut w, mut g, mut db, Hook(take event))
+                    let op = iface.DirOp(ulid: drawn_text(mut g, ULID_LETTERS, 26))
+                    let _ = dir_run(mut w, mut g, mut db, Hook(take event, take op))
                 },
             }
         } else if cursor < list.len(script) && script[cursor].at_ms <= w.now_ms {

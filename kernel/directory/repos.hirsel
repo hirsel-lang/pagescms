@@ -1157,12 +1157,64 @@ fn op_effects(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, op_
                 id))))
             true
         },
+        RevokeCollaborators(_, _) => {
+            let done: u32 = match op_row.phase {
+                Running(n) => n,
+                _ => return Ok(false),
+            }
+            return revoke_step(mut tx, t, now_ms, id, clone(op_row), done, mut effects)
+        },
         DeleteAccount(_, _, _) => false,
     }
     if waiting {
         op_arm(mut tx, t, id, now_ms + RESEND_MS)?
     }
     Ok(waiting)
+}
+
+/// Calls the next repository of a `RevokeCollaborators` op, from position `from` of its list. A
+/// repository with no live Place holds no members and is passed over. The op's row is written
+/// here: `Running(n)` with the call to repository `n` out, or `Succeeded` past the last one.
+fn revoke_step(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
+    from: u32, mut effects: List[iface.DirectoryEffect]) -> Result[bool, Fault] {
+    let mut next: iface.OpRow = take op_row
+    let (which, repos): (iface.CollabMatch, List[iface.RepoId]) = match next.body {
+        RevokeCollaborators(w, r) => (clone(w), clone(r)),
+        _ => return Ok(false),
+    }
+    let mut at: u64 = int.widen(from)
+    while at < list.len(repos) {
+        if routable(tx, t, repos[at])? {
+            break
+        }
+        at += 1
+    }
+    if at >= list.len(repos) {
+        op_end(mut tx, t, now_ms, id, take next, Succeeded)?
+        return Ok(false)
+    }
+    let step: u32 = int.truncate(at)
+    list.push(mut effects, CallRepo(ticket(OpStep(clone(id), step)), repos[at], CollabRevoke(clone(
+        id), take which)))
+    next.phase = Running(step)
+    next.updated_ms = now_ms
+    store.put(mut tx, t.ops, clone(id), take next) ?=> Store
+    op_arm(mut tx, t, id, now_ms + RESEND_MS)?
+    Ok(true)
+}
+
+/// Ends the members `which` names in each of `repos` (upstream's `revokeCollaborators`): the
+/// Repo deletes them in its own transaction, and its notices then clear `memberships` here.
+fn revoke_members(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp,
+    which: iface.CollabMatch, take repos: List[iface.RepoId], mut effects: List[
+    iface.DirectoryEffect]) -> Result[(), Fault] {
+    if list.len(repos) == 0 {
+        return Ok(())
+    }
+    let op_row = iface.OpRow(starter: None, body: RevokeCollaborators(which, take repos),
+        phase: Running(0), created_ms: now_ms, updated_ms: now_ms)
+    let _ = revoke_step(mut tx, t, now_ms, id, take op_row, 0, mut effects)?
+    Ok(())
 }
 
 fn op_end(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, take op_row: iface.OpRow,
@@ -1366,13 +1418,15 @@ fn purge(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, op_id: 
 }
 
 /// An op's body, reduced to what its answer needs.
-type OpKind = Inviting | Removing(iface.RepoId, iface.Email) | Purging(iface.RepoId) | Foreign
+type OpKind = Inviting | Removing(iface.RepoId, iface.Email) | Purging(iface.RepoId) | Revoking(
+    List[iface.RepoId]) | Foreign
 
 fn op_kind(op_row: iface.OpRow) -> OpKind {
     match op_row.body {
         Invite(_, _) => Inviting,
         RemoveCollaborator(repo_id, email) => Removing(repo_id, clone(email)),
         PurgeRepo(repo_id) => Purging(repo_id),
+        RevokeCollaborators(_, repos) => Revoking(clone(repos)),
         DeleteAccount(_, _, _) => Foreign,
     }
 }
@@ -1385,8 +1439,8 @@ fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step
         return Ok(())
     }
     let op_row: iface.OpRow = take found
-    match op_row.phase {
-        Running(_) => {},
+    let running: u32 = match op_row.phase {
+        Running(n) => n,
         _ => return Ok(()),
     }
     let refused: Option[iface.Refusal] = match reply {
@@ -1436,6 +1490,17 @@ fn op_answer(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.DirOp, step
             // A Repo that answers `Purged` or `Retired` holds nothing any more.
             purged(mut tx, t, repo_id)?
             op_end(mut tx, t, now_ms, id, take op_row, Succeeded)
+        },
+        Revoking(repos) => {
+            // An answer to an earlier call of the list is a repeat. A Repo that refuses for
+            // good is purged or retired and holds no members.
+            let at: u64 = int.widen(step)
+            if step != running || at >= list.len(repos) {
+                return Ok(())
+            }
+            poke(mut tx, t, repos[at])?
+            let _ = revoke_step(mut tx, t, now_ms, id, take op_row, step + 1, mut effects)?
+            Ok(())
         },
         Foreign => Ok(()),
     }
@@ -1570,7 +1635,9 @@ fn routable(tx: store.Tx, t: RepoTables, id: iface.RepoId) -> Result[bool, Fault
     }
 }
 
-/// One verified webhook delivery. `op` is a new ULID, used when the delivery starts a purge.
+/// One verified webhook delivery. `op` is a new ULID, used when the delivery starts a purge
+/// or ends the members of an installation that was removed or of a repository that changed
+/// owner.
 pub type Accept: codec + send {
     event: iface.Event,
     op: iface.DirOp
@@ -1603,6 +1670,20 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
                             e.installation_id)) ?=> Store
                         let _ = store.delete(mut tx, t.installations, e.installation_id) ?=> Store
                     }
+                    let mut theirs: List[iface.RepoId] = list.new()
+                    {
+                        let mut rows = store.range(tx, t.repos, Unbounded, Unbounded) ?=> Store
+                        while let Some((k, row)) = store.next_in(tx, mut rows) ?=> Store {
+                            if row.installation_id == Some(e.installation_id) {
+                                list.push(mut theirs, k)
+                            }
+                        }
+                    }
+                    for r in theirs {
+                        set_installation(mut tx, t, r, None, None)?
+                    }
+                    revoke_members(mut tx, t, now_ms, input.op, OfInstallation(e.installation_id),
+                        take theirs, mut effects)?
                 },
                 Suspended => put_installation(mut tx, t, e.installation_id, e.account, Some(
                     e.selection), Some(true))?,
@@ -1622,9 +1703,12 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
             for r in e.added {
                 set_installation(mut tx, t, r.id, Some(e.installation_id), None)?
             }
+            let mut removed: List[iface.RepoId] = list.new()
             for r in e.removed {
                 set_installation(mut tx, t, r.id, None, Some(e.installation_id))?
+                list.push(mut removed, r.id)
             }
+            revoke_members(mut tx, t, now_ms, input.op, AllMembers, take removed, mut effects)?
         },
         InstallationTarget(e) => {
             put_installation(mut tx, t, e.installation_id, e.account, None, None)?
@@ -1650,8 +1734,21 @@ pub fn accept(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Accept) -> Re
                 None => {
                     state = Dropped
                 },
-                Some(_) => match e.action {
+                Some(before) => match e.action {
                     Deleted => purge(mut tx, t, now_ms, e.repo.id, input.op, mut effects)?,
+                    Transferred => {
+                        // The installation of the account that gave the repository away no
+                        // longer covers it; `repos.open` asks GitHub for the new one.
+                        if before.owner_id != e.repo.owner_id {
+                            set_installation(mut tx, t, e.repo.id, None, None)?
+                        }
+                        refact(mut tx, t, e.repo.id, e.repo.owner_id, e.repo.owner, e.repo.name,
+                            e.default_branch)?
+                        let mut moved: List[iface.RepoId] = list.new()
+                        list.push(mut moved, e.repo.id)
+                        revoke_members(mut tx, t, now_ms, input.op, NotOfOwner(e.repo.owner_id),
+                            take moved, mut effects)?
+                    },
                     _ => refact(mut tx, t, e.repo.id, e.repo.owner_id, e.repo.owner, e.repo.name,
                         e.default_branch)?,
                 },

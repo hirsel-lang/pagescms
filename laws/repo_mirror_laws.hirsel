@@ -1683,7 +1683,7 @@ fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, 
 @test
 fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     // §7.3: 262,144 − 5 × (8,192 + 48) − 24 − 16 at the default `socket.max_frame`.
-    let image_max = repo_kernel.image_max_of(262144)
+    let image_max = iface.image_max_of(262144)
     if image_max != 220904 {
         return Error("page_is_stable: the frame bound is \(image_max), §7.3 says 220,904")
     }
