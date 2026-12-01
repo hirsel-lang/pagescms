@@ -27,7 +27,7 @@ export function RepositoryOverview({
   const { data: auth } = useQuery(authenticationQueryOptions())
   const { data: workspace } = useQuery(repositoryQueryOptions(coordinates))
   const account = auth?.user?.id
-  const local = useOverviewFiles(account, workspace?.source, coordinates)
+  const local = useOverviewFiles(coordinates)
   const configuration = workspace?.configuration?.object
   const navigation = configuration
     ? getConfigurationNavigation(configuration)
@@ -44,9 +44,12 @@ export function RepositoryOverview({
       <TooltipProvider>
         <div className="mx-auto max-w-3xl space-y-8 p-4 md:p-6">
           <OperationError
-            error={local.error}
-            onRetry={() => void local.refetch()}
-            retrying={local.isFetching}
+            error={
+              local.status === 'refused' || local.status === 'ended'
+                ? new Error(local.status)
+                : null
+            }
+            onRetry={() => window.location.reload()}
             fallback={_t({
               message:
                 'Local drafts could not be loaded. Keep any open editor tabs until you can save.',
@@ -74,10 +77,10 @@ export function RepositoryOverview({
                 key={scope}
                 configuration={configuration}
                 resources={navigation}
-                visits={local.data?.visits ?? []}
-                drafts={local.data?.drafts ?? []}
-                loading={local.isPending}
-                failed={local.isError}
+                visits={local.visits}
+                drafts={local.drafts}
+                loading={local.status === 'pending'}
+                failed={local.status === 'refused' || local.status === 'ended'}
               />
             </section>
           ) : null}

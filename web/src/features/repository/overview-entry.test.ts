@@ -4,19 +4,14 @@ import {
   overviewEntryBreadcrumb,
   overviewParentLabel,
 } from './overview-entry'
-import type { EntrySummary } from '#/features/drafts/draft-store'
+import type { OverviewEntry } from './overview-entry'
 
-const entry: EntrySummary = {
+const entry: OverviewEntry = {
   key: 'entry',
-  account: 'user',
-  source: 'github.com',
   title: 'Welcome',
   href: '/entry',
   updatedAt: 1,
   target: {
-    owner: 'pagescms',
-    repo: 'fixture',
-    branch: 'main',
     name: 'posts',
     path: 'content/posts/hello.md',
   },

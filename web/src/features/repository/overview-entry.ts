@@ -2,11 +2,24 @@ import { findContentSchema } from '#/shared/configuration-content'
 import { getConfigurationNavigationGroupTrail } from '#/shared/configuration-navigation'
 import { buildEntryBreadcrumb } from '#/features/editor/entry-breadcrumb'
 import type { EntryBreadcrumbSegment } from '#/features/editor/entry-breadcrumb'
-import type { EntrySummary } from '#/features/drafts/draft-store'
 import type { ConfigurationNavigationItem } from '#/shared/configuration-navigation'
 
+/** A row of the overview's drafts or visits, located in the SPA's routes. */
+export interface OverviewEntry {
+  key: string
+  target: {
+    name: string
+    path?: string
+    parent?: string
+    kind?: 'configuration'
+  }
+  title: string
+  href: string
+  updatedAt: number
+}
+
 export function overviewEntryBreadcrumb(
-  entry: EntrySummary,
+  entry: OverviewEntry,
   configuration: Record<string, unknown>,
   resource?: ConfigurationNavigationItem,
 ): EntryBreadcrumbSegment[] {

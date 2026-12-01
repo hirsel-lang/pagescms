@@ -70,8 +70,6 @@ export async function clearDeletedAccountData(account: string) {
   } catch {
     // IndexedDB may remain available when localStorage is disabled.
   }
-  const { clearAccountDrafts } = await import('#/features/drafts/draft-store')
-  await clearAccountDrafts(account)
   try {
     const accounts = localAccountReceipts()
     delete accounts[account]

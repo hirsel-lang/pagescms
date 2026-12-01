@@ -13,7 +13,7 @@ import {
   TooltipTrigger,
 } from '#/components/ui/tooltip'
 import { relativeAge } from '#/features/drafts/relative-age'
-import type { EntrySummary } from '#/features/drafts/draft-store'
+import type { OverviewEntry } from './overview-entry'
 import {
   overviewBreadcrumbLabel,
   overviewEntryBreadcrumb,
@@ -26,7 +26,7 @@ export function OverviewFileItem({
   configuration,
   draft = false,
 }: {
-  entry: EntrySummary
+  entry: OverviewEntry
   resource?: ConfigurationNavigationItem
   configuration: Record<string, unknown>
   draft?: boolean

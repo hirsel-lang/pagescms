@@ -12,30 +12,13 @@ import {
 } from '#/components/ui/dialog'
 import { EditorSkeleton } from '#/components/editor-skeleton'
 import { OperationError } from '#/components/operation-error'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
-import {
-  assertOperationAccount,
-  accountIsActive,
-} from '#/features/pending-writes/account-operation'
-import { fieldValidationIssues } from '#/shared/field-validation-error'
-import {
-  withErrorNotification,
-  OperationAcknowledgementError,
-} from '#/lib/notifications'
-import { isContentConflict } from '#/shared/content-conflict'
+import { lazy, Suspense, useState, useSyncExternalStore } from 'react'
+import { withErrorNotification } from '#/lib/notifications'
 import { mergeField } from './draft-merge-fields'
-import { equalMergeValue, mergeDraft } from './merge-draft'
-import type { DraftMerge } from './merge-draft'
-import type { DraftSession } from './draft-session'
+import { mergeDraft } from './merge-draft'
+import type { DraftSession, DraftState } from './draft-session'
 import type { ReferenceContext } from '#/features/editor/fields/field-types'
 import type { DraftMergeDialog as DraftMergeDialogComponent } from './draft-merge-dialog'
-
-type LoadLatest<T> = () => Promise<{
-  value: T
-  sha: string | null
-  onApplied?: () => void
-}>
 
 // React.lazy erases generic props; the loaded component keeps the same contract.
 const DraftMergeDialog = lazy(() =>
@@ -44,171 +27,93 @@ const DraftMergeDialog = lazy(() =>
   })),
 ) as typeof DraftMergeDialogComponent
 
+const noopSubscribe = () => () => {}
+const none = () => undefined
+
+/**
+ * The three-way review of a draft in `Conflict` (docs/DESIGN.md §5.5): GitHub refused the save
+ * because the file changed, the Repo stored GitHub's text as `Latest`, and the view says so.
+ * The dialog opens by itself once per conflicting blob; `review()` reopens it. Applying calls
+ * `entry.resolve` with the merged value, which saves it on the latest blob.
+ */
 export function useDraftMerge<T>(
   session: DraftSession<T> | undefined,
   label: string,
   fields?: unknown,
   context?: ReferenceContext,
+  message?: () => string | undefined,
 ) {
   const { t: _t } = useUiMessages()
 
-  const client = useQueryClient()
-  const mounted = useRef(false)
-  const nextReview = useRef(0)
-  const applied = useRef<{ id: number; value: T } | undefined>(undefined)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  const [review, setReview] = useState<{
-    id: number
-    plan: DraftMerge<T>
-    mine: T
-    remote: T
-    sha: string | null
-    onApplied?: () => void
-    load: LoadLatest<T>
-    save: () => Promise<void>
-  }>()
+  const state = useSyncExternalStore<DraftState<T> | undefined>(
+    session?.subscribe ?? noopSubscribe,
+    session?.getSnapshot ?? none,
+    none,
+  )
+  const [dismissed, setDismissed] = useState<string>()
   const [error, setError] = useState<unknown>(null)
-  const [loading, setLoading] = useState(false)
-  async function openReview(load: LoadLatest<T>, save: () => Promise<void>) {
-    if (!session) return
-    setLoading(true)
-    try {
-      assertOperationAccount(client, session.summary.account)
-      const latest = await load()
-      if (
-        !mounted.current ||
-        !accountIsActive(client, session.summary.account)()
-      )
-        return
-      const current = session.getSnapshot()
-      setError(null)
-      setReview({
-        id: ++nextReview.current,
-        plan: mergeDraft(
-          current.base,
-          current.value,
-          latest.value,
+  const conflict =
+    state?.phase === 'conflict' && state.latest ? state.latest : undefined
+  const open = Boolean(session && conflict && dismissed !== conflict.sha)
+  const plan =
+    open && state && conflict
+      ? mergeDraft(
+          state.base,
+          state.value,
+          conflict.value,
           (path) => mergeField(path, fields)?.type === 'block',
-        ),
-        mine: current.value,
-        remote: latest.value,
-        sha: latest.sha,
-        onApplied: latest.onApplied,
-        load,
-        save,
-      })
-    } finally {
-      if (mounted.current) setLoading(false)
-    }
-  }
-  async function handle(
-    cause: unknown,
-    load: LoadLatest<T>,
-    save: () => Promise<void>,
-  ) {
-    if (!isContentConflict(cause) || !session) return false
-    try {
-      await openReview(load, save)
-    } catch (failure) {
-      if (mounted.current) setError(failure)
-    }
-    return true
-  }
-  function closeReview() {
+        )
+      : undefined
+
+  function close() {
     setError(null)
-    setReview(undefined)
+    if (conflict) setDismissed(conflict.sha)
   }
 
-  function applyReview(value: T) {
-    if (!review || !session) return Promise.resolve()
+  function apply(value: T) {
+    if (!session) return Promise.resolve()
     return withErrorNotification(
       async () => {
-        assertOperationAccount(client, session.summary.account)
-        const expected =
-          applied.current?.id === review.id
-            ? applied.current.value
-            : review.mine
-        if (!equalMergeValue(session.getSnapshot().value, expected))
-          throw new Error(
-            'Your draft changed during review. Close this dialog and review again.',
-          )
         try {
-          try {
-            await session.applyMerge(value, review.remote, review.sha)
-          } finally {
-            // A storage failure can follow the in-memory rebase. Allow a
-            // retry, while still rejecting unrelated edits during review.
-            const current = session.getSnapshot()
-            if (
-              current.baseSha === review.sha &&
-              equalMergeValue(current.value, value)
-            )
-              applied.current = { id: review.id, value }
-          }
-          assertOperationAccount(client, session.summary.account)
-          review.onApplied?.()
-          if (session.getSnapshot().dirty) await review.save()
-          if (mounted.current) {
-            setError(null)
-            setReview(undefined)
-          }
+          await session.resolve(value, message?.())
+          setError(null)
         } catch (cause) {
-          if (cause instanceof OperationAcknowledgementError) {
-            if (mounted.current) {
-              setError(null)
-              setReview(undefined)
-            }
-            throw cause
-          }
-          if (!isContentConflict(cause)) throw cause
-          try {
-            await openReview(review.load, review.save)
-          } catch (failure) {
-            if (mounted.current) setError(failure)
-          }
+          setError(cause)
+          throw cause
         }
       },
       _t({ message: 'Could not save your changes. Your draft is retained.' }),
-      {
-        active: accountIsActive(client, session.summary.account),
-        handled: (failure) => Boolean(fieldValidationIssues(failure)),
-      },
     )
   }
+
   return {
-    handle,
-    error: review ? null : error,
-    loading,
+    /** The draft is in conflict, whether or not the dialog is showing. */
+    conflicted: Boolean(conflict),
+    review: () => setDismissed(undefined),
+    error: plan ? null : error,
+    loading: false,
     clearError: () => setError(null),
-    dialog:
-      review &&
-      session &&
-      accountIsActive(client, session.summary.account)() ? (
-        <CatchBoundary
-          getResetKey={() => String(review.id)}
-          errorComponent={({ error: failure }) => (
-            <DraftReviewPending error={failure} onClose={closeReview} />
-          )}
-        >
-          <Suspense fallback={<DraftReviewPending onClose={closeReview} />}>
-            <DraftMergeDialog
-              key={review.id}
-              plan={review.plan}
-              label={label}
-              fields={fields}
-              context={context}
-              loadError={error}
-              onClose={closeReview}
-              onApply={applyReview}
-            />
-          </Suspense>
-        </CatchBoundary>
-      ) : null,
+    dialog: plan ? (
+      <CatchBoundary
+        getResetKey={() => conflict!.sha}
+        errorComponent={({ error: failure }) => (
+          <DraftReviewPending error={failure} onClose={close} />
+        )}
+      >
+        <Suspense fallback={<DraftReviewPending onClose={close} />}>
+          <DraftMergeDialog
+            key={conflict!.sha}
+            plan={plan}
+            label={label}
+            fields={fields}
+            context={context}
+            loadError={error}
+            onClose={close}
+            onApply={apply}
+          />
+        </Suspense>
+      </CatchBoundary>
+    ) : null,
   }
 }
 

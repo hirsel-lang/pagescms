@@ -1,74 +1,79 @@
-import {
-  knownRepositoryIdentity,
-  repositoryIdentityKey,
-} from '#/lib/repository-identity'
-import { useEffect } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { listOverviewEntries } from '#/features/drafts/draft-store'
-import { connectDraftReadCache } from '#/features/drafts/draft-read-cache'
-import { queryTimes } from '#/client/queries/keys'
+// The overview's "Recently visited" and "Drafts" lists: the Repo's `overview` view, the caller's
+// drafts from `drafts.by_user_recent` and visits (§5.5). Both follow the stored rows live.
+import { some, useRepoView, type EntryId, type OverviewItem } from '#/place'
+import type { OverviewEntry } from './overview-entry'
 
-export function useOverviewFiles(
-  account: string | undefined,
-  source: string | undefined,
-  coordinates: { owner: string; repo: string; branch: string; repoId?: string },
-) {
-  const client = useQueryClient()
+function segments(path: string) {
+  return path.split('/').map(encodeURIComponent).join('/')
+}
+
+function overviewEntry(
+  item: OverviewItem,
+  coordinates: { owner: string; repo: string; branch: string },
+): OverviewEntry {
   const { owner, repo, branch } = coordinates
-  const key = [
-    'pagescms',
-    'overview-files',
-    account,
-    source,
-    repositoryIdentityKey({ ...coordinates, source }),
-    branch,
-  ]
-  const query = useQuery({
-    queryKey: key,
-    enabled: Boolean(account && source),
-    queryFn: async () => {
-      if (!account || !source) return { drafts: [], visits: [] }
-      const repoId =
-        coordinates.repoId ??
-        knownRepositoryIdentity({ ...coordinates, source })?.id
-      if (repoId === undefined) return { drafts: [], visits: [] }
-      const target = { owner, repo, branch, repoId: String(repoId) }
-      const [drafts, visits] = await Promise.all([
-        listOverviewEntries('summaries', account, target, source),
-        listOverviewEntries('recent', account, target, source),
-      ])
+  const root = `/github/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}`
+  const id: EntryId = item.entry_id
+  const common = {
+    key: JSON.stringify(id),
+    title: some(item.title) ?? '',
+    updatedAt: Number(item.updated_ms),
+  }
+  switch (id.tag) {
+    case 'Entry': {
+      const [name, path] = id.values
       return {
-        drafts,
-        visits,
+        ...common,
+        target: { name, path },
+        href: `${root}/collection/${encodeURIComponent(name)}/entry/${segments(path)}`,
       }
-    },
-    staleTime: Infinity,
-    gcTime: queryTimes.gc,
-    retry: false,
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: false,
-  })
-  useEffect(() => {
-    if (!account || !source) return
-    connectDraftReadCache()
-    const refresh = () =>
-      void client.invalidateQueries({
-        queryKey: [
-          'pagescms',
-          'overview-files',
-          account,
-          source,
-          repositoryIdentityKey({ ...coordinates, source }),
-          branch,
-        ],
-        exact: true,
-      })
-    window.addEventListener('pagescms:drafts', refresh)
-    window.addEventListener('focus', refresh)
-    return () => {
-      window.removeEventListener('pagescms:drafts', refresh)
-      window.removeEventListener('focus', refresh)
     }
-  }, [account, source, owner, repo, branch, client])
-  return query
+    case 'File':
+      return {
+        ...common,
+        target: { name: id.value },
+        href: `${root}/file/${encodeURIComponent(id.value)}`,
+      }
+    case 'New': {
+      const [name, draft] = id.values
+      return {
+        ...common,
+        target: { name },
+        href: `${root}/collection/${encodeURIComponent(name)}/new?draft=${encodeURIComponent(draft)}`,
+      }
+    }
+    case 'Config':
+      return {
+        ...common,
+        target: {
+          name: 'Configuration',
+          path: '.pages.yml',
+          kind: 'configuration',
+        },
+        href: `${root}/configuration`,
+      }
+  }
+}
+
+export function useOverviewFiles(coordinates: {
+  owner: string
+  repo: string
+  branch: string
+}) {
+  const view = useRepoView('overview', { branch: coordinates.branch })
+  if (view.status !== 'ready')
+    return {
+      status: view.status,
+      drafts: [] as OverviewEntry[],
+      visits: [] as OverviewEntry[],
+    }
+  return {
+    status: view.status,
+    drafts: view.value.drafts.map((item) =>
+      overviewEntry(item as OverviewItem, coordinates),
+    ),
+    visits: view.value.visits.map((item) =>
+      overviewEntry(item as OverviewItem, coordinates),
+    ),
+  }
 }

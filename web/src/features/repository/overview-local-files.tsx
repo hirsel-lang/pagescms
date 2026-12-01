@@ -5,7 +5,7 @@ import {
 import { useState } from 'react'
 import type { ConfigurationNavigationItem } from '#/shared/configuration-navigation'
 import { Button } from '#/components/ui/button'
-import type { EntrySummary } from '#/features/drafts/draft-store'
+import type { OverviewEntry } from './overview-entry'
 import { OverviewFileItem } from './overview-file-item'
 import { OverviewFilesSkeleton } from './overview-loading'
 
@@ -19,8 +19,8 @@ export function OverviewLocalFiles({
 }: {
   resources: readonly ConfigurationNavigationItem[]
   configuration: Record<string, unknown>
-  visits: EntrySummary[]
-  drafts: EntrySummary[]
+  visits: OverviewEntry[]
+  drafts: OverviewEntry[]
   loading: boolean
   failed: boolean
 }) {
@@ -76,7 +76,7 @@ function FileList({
 }: {
   resources: readonly ConfigurationNavigationItem[]
   configuration: Record<string, unknown>
-  files: EntrySummary[]
+  files: OverviewEntry[]
   loading: boolean
   failed: boolean
   draft?: boolean

@@ -17,7 +17,6 @@ import {
   FieldValidationProvider,
   useFieldValidation,
 } from '#/features/editor/fields/field-validation'
-import { contentDraftKey, recordOpened } from '#/features/drafts/draft-store'
 import {
   confirmContentWrite,
   refreshContent,
@@ -27,7 +26,11 @@ import {
 import { getEntryTitle } from '#/features/editor/entry-title'
 import { useCommitMessage } from '#/features/editor/commit-message-dialog'
 import { useUnsavedWarning } from '#/hooks/use-unsaved-warning'
-import { useContentDraft } from '#/features/drafts/use-content-draft'
+import {
+  useContentDraft,
+  useCreationId,
+} from '#/features/drafts/use-content-draft'
+import { useRepoView, type EntryId } from '#/place'
 import {
   DraftBadge,
   DraftSaveButton,
@@ -55,7 +58,10 @@ import {
   createRawCollectionEntry,
   createStructuredCollectionEntry,
 } from '#/client/api/entry-write'
-import { collectionCreationDraft } from '#/features/drafts/collection-creation'
+import {
+  collectionCreationDraft,
+  creationCodec,
+} from '#/features/drafts/collection-creation'
 
 import type { JsonObject, JsonValue } from '#/shared/json'
 
@@ -102,13 +108,27 @@ export function CollectionEntryCreator({
     list: initial.collection.list,
   }
   const creationParent = parent || initial.collection.path
+  const creationId = useCreationId(true)
+  const entryId = useMemo<EntryId | undefined>(
+    () =>
+      creationId
+        ? { tag: 'New', values: [coordinates.name, creationId] }
+        : undefined,
+    [coordinates.name, creationId],
+  )
+  const stored = useRepoView('entry', {
+    branch: coordinates.branch,
+    entry_id: entryId ?? { tag: 'New', values: [coordinates.name, ''] },
+  })
+  const codec = useMemo(
+    () => creationCodec<typeof initialValue>(schema),
+    [schema],
+  )
   const draft = useContentDraft({
-    target: {
-      ...coordinates,
-      parent: creationParent,
-      ...(initial.collection.i18n?.scheme === 'files' ? { locale } : {}),
-    },
-    schema,
+    branch: coordinates.branch,
+    entryId,
+    view: entryId && stored.status === 'ready' ? stored.value.draft : undefined,
+    codec,
     initialValue,
     initialSha: null,
     title: (value) =>
@@ -141,7 +161,7 @@ export function CollectionEntryCreator({
     | Awaited<ReturnType<typeof createStructuredCollectionEntry>>
     | Awaited<ReturnType<typeof createRawCollectionEntry>>
   >()
-  const activity = useContentActivity(coordinates, draft.session?.key)
+  const activity = useContentActivity(coordinates, draft.session?.id)
   const saving = messagePending || activity.pending
   useUnsavedWarning(draft.dirty || saving)
   const error = mutation.error ?? activity.error
@@ -189,7 +209,7 @@ export function CollectionEntryCreator({
           : {}),
       }
       await mutation.run({
-        id: session.key,
+        id: session.id,
         coordinates,
         parent: creationParent,
         kind: 'create',
@@ -202,19 +222,15 @@ export function CollectionEntryCreator({
           schema: initial.collection,
         }),
         fields: fields.length ? submitted.content : undefined,
-        expectedAccount: session.summary.account,
-        retain: () => session.retain(),
-        prepare: () => session.flushForSave(),
+        prepare: () => session.flush(),
         run: () =>
           fields.length
             ? createStructuredCollectionEntry({
                 ...input,
-                repoId: session.summary.target.repoId,
                 content: submitted.content,
               })
             : createRawCollectionEntry({
                 ...input,
-                repoId: session.summary.target.repoId,
                 source: submitted.source,
               }),
         confirmed: async (result, isActiveAccount) => {
@@ -227,37 +243,8 @@ export function CollectionEntryCreator({
                 ? `${collectionHref}/entry/${result.path.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`
                 : collectionHref,
             })
-          await session.saved(submitted)
-          await recordOpened({
-            ...session.summary,
-            key: contentDraftKey(
-              session.summary.account,
-              session.summary.source,
-              {
-                ...coordinates,
-                repoId: session.summary.target.repoId,
-                path: result.path,
-              },
-            ),
-            target: {
-              ...coordinates,
-              repoId: session.summary.target.repoId,
-              path: result.path,
-            },
-            title: getEntryTitle({
-              content:
-                result.entry && result.entry.mode !== 'raw'
-                  ? result.entry.content
-                  : submitted.content,
-              filename: result.path.split('/').at(-1)!,
-              primaryField:
-                result.entry?.primaryField ?? initial.collection.primaryField,
-              schema: initial.collection,
-              locale,
-            }),
-            href: `${collectionHref}/entry/${result.path.split('/').map(encodeURIComponent).join('/')}${locale ? '?locale=' + encodeURIComponent(locale) : ''}`,
-            updatedAt: Date.now(),
-          })
+          // The entry exists now; its creation draft has served its purpose.
+          await session.discard()
         },
       })
     } catch (cause) {
@@ -281,7 +268,6 @@ export function CollectionEntryCreator({
     locale,
     locales: initial.collection.i18n?.locales ?? [],
     available: availableLocales,
-    account: draft.session?.summary.account,
     ready: draft.ready,
     onSelect: setLocale,
     onStart:

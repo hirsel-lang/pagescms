@@ -1,16 +1,35 @@
-import {
-  discardDraft,
-  readDraft,
-  recordOpened,
-  writeDraft,
-} from './draft-store'
-import type { ContentDraft, EntrySummary } from './draft-store'
+// One editor's draft, held by the Repo Place (docs/DESIGN.md §5.5). The Repo's `drafts` table is
+// the store: every write is a revision-checked `draft.put`, a save is `entry.save` of the stored
+// revision, and the outcome (commit, conflict, denial) arrives through the live view that carries
+// the draft. The session keeps only what the user typed and has not yet stored.
+import type { DraftView, Frozen, OpId, Patch, Refusal } from '#/place'
+import { refusalMessage } from '#/place'
+import type { Settled } from '@hirsel/react'
 import { equalMergeValue } from './merge-draft'
-import { connectDraftReadCache, draftReadCache } from './draft-read-cache'
+import { joinParts, textPatches } from './draft-text'
 
-export function draftValueKind(value: unknown) {
-  return Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value
+/** How an editor's value is stored: the file text the SPA would commit (D6). */
+export interface DraftCodec<T> {
+  encode(value: T): string
+  /** Throws when the text no longer fits the current configuration. */
+  decode(text: string): T
 }
+
+/** The Repo calls a draft makes, already bound to its `DraftKey`. */
+export interface DraftTransport {
+  put(expected: bigint, patch: Patch): Promise<Settled<bigint, Refusal>>
+  discard(): Promise<Settled<undefined, Refusal>>
+  save(rev: bigint, message?: string): Promise<Settled<OpId, Refusal>>
+  resolve(rev: bigint, message?: string): Promise<Settled<OpId, Refusal>>
+}
+
+/** Where the stored draft is: being edited, carried by an outbox op, or in conflict with GitHub. */
+export type DraftPhase = 'editing' | 'saving' | 'conflict'
+
+/** How the last save of this draft ended, as the view showed it. */
+export type DraftOutcome =
+  | { kind: 'committed'; sha: string | null; at: number }
+  | { kind: 'returned'; at: number }
 
 export function sameDraftValue(a: unknown, b: unknown) {
   return equalMergeValue(a, b)
@@ -18,64 +37,92 @@ export function sameDraftValue(a: unknown, b: unknown) {
 
 export interface DraftState<T> {
   value: T
-  // Latest loaded or confirmed values, used for dirty checks and discard.
+  /** The mirror's value: what the branch holds now. */
   baseline: T
+  /** The blob the draft started from (`base_sha`); the mirror's while there is no draft. */
   baseSha: string | null
-  // Original values at baseSha; these can predate the latest loaded version.
+  /** The text the draft started from (`Base`). */
   base: { value: T }
+  /** GitHub's text, in `Conflict` only. */
+  latest: { value: T; sha: string } | undefined
+  phase: DraftPhase
+  /** The draft's revision in the Repo; 0 when there is none. */
+  rev: bigint
   ready: boolean
   dirty: boolean
+  /** Edits typed and not yet stored, or a call in flight. */
   pending: number
   error: unknown
   attentionRevision: number
   status: string
+  /** When the Repo last stored this draft. */
   savedAt: number | null
+  outcome: DraftOutcome | undefined
 }
 
-// Kept alive by the editor or a mutation, so acknowledgement still owns the
-// latest edits when the editor unmounts or is reopened during the request.
+export class DraftRefusedError extends Error {
+  constructor(readonly refusal: Refusal) {
+    super(refusalMessage(refusal))
+  }
+}
+
+export class DraftFailureError extends Error {}
+
+function check<R>(settled: Settled<R, Refusal>): R {
+  if (settled.ok) return settled.value
+  if (settled.refusal) throw new DraftRefusedError(settled.refusal)
+  throw new DraftFailureError(settled.failure)
+}
+
+function stale(error: unknown): bigint | undefined {
+  return error instanceof DraftRefusedError && error.refusal.tag === 'Stale'
+    ? error.refusal.value
+    : undefined
+}
+
+/** How long typing waits before one `draft.put` (upstream debounces its local write the same). */
+export const DRAFT_PUT_DELAY_MS = 1500
+const REAPPLY_ATTEMPTS = 3
+
 export class DraftSession<T> {
   private listeners = new Set<() => void>()
   private chain: Promise<unknown> = Promise.resolve()
-  private loading?: Promise<void>
-  private revision = 0
-  private persisted?: string
-  private attempt?: ContentDraft<T>['pendingSave']
-  private incompatible?: ContentDraft<T>
-  private confirmedSha: string | null
-  private owners = 0
   private timer?: ReturnType<typeof setTimeout>
-  private detached = false
+  /** The text the Repo holds as `Local` at `rev`. */
+  private stored: string | undefined
+  /** The value changed since it was last stored or adopted. */
+  private typed = false
+  /** A `Local` the current configuration cannot read; kept for download. */
+  private unreadable: string | undefined
+  private mirrorSha: string | null
   private state: DraftState<T>
 
   constructor(
-    readonly key: string,
-    readonly schema: string,
-    readonly summary: EntrySummary,
+    /** A stable text naming the draft: its `DraftKey` and format. */
+    readonly id: string,
+    readonly codec: DraftCodec<T>,
+    public transport: DraftTransport,
     value: T,
     sha: string | null,
-    private title: (value: T) => string,
-    private dispose: () => void,
   ) {
-    this.confirmedSha = sha
+    this.mirrorSha = sha
     this.state = {
       value,
       baseline: value,
       baseSha: sha,
       base: { value },
+      latest: undefined,
+      phase: 'editing',
+      rev: 0n,
       ready: false,
       dirty: false,
       pending: 0,
       error: null,
       attentionRevision: 0,
-      status: 'Loading local draft…',
+      status: 'Loading draft…',
       savedAt: null,
+      outcome: undefined,
     }
-    connectDraftReadCache()
-    const cached = draftReadCache.get(key)
-    // Interrupted-save reconciliation can write to storage; leave that work to
-    // mount rather than performing it while React creates the editor.
-    if (cached && !cached.value?.pendingSave) void this.load()
   }
 
   getSnapshot = () => this.state
@@ -92,236 +139,233 @@ export class DraftSession<T> {
   }
   private report(error: unknown) {
     clearTimeout(this.timer)
-    this.set({ error, status: 'Could not save locally — keep this tab open' })
+    this.set({
+      error,
+      status: 'Could not store the draft — keep this tab open',
+    })
   }
-  private enqueue(action: () => Promise<void>) {
+  private enqueue<R>(action: () => Promise<R>): Promise<R> {
     const task = this.chain.catch(() => {}).then(action)
     this.chain = task
-    return task.catch((error: unknown) => {
-      this.report(error)
-      throw error
-    })
-  }
-  private removeIfUnused() {
-    if (!this.owners && !this.state.pending && !this.state.error) this.dispose()
-  }
-  mount() {
-    this.owners++
-    void this.load().then(() => {
-      if (this.state.ready && this.summary.target.path)
-        void recordOpened({
-          ...this.summary,
-          title: this.title(this.state.value),
-          updatedAt: Date.now(),
-        }).catch(() => {})
-    })
-    return () => {
-      this.owners--
-      void this.flush()
-        .then(() => this.removeIfUnused())
-        .catch(() => {})
-    }
-  }
-  retain() {
     this.set({ pending: this.state.pending + 1 })
-    return () => {
-      this.set({ pending: this.state.pending - 1 })
-      this.removeIfUnused()
-    }
-  }
-  load() {
-    if (this.loading) return this.loading
-    const cached = draftReadCache.get<T>(this.key)
-    const restored = cached
-      ? this.restore(cached.value)
-      : readDraft<T>(this.key).then((draft) => this.restore(draft))
-    return (this.loading = restored.catch((error: unknown) => {
-      this.set({
-        ready: true,
-        error,
-        status: 'Local draft unavailable — keep this tab open',
+    return task
+      .catch((error: unknown) => {
+        this.report(error)
+        throw error
       })
-    }))
+      .finally(() => this.set({ pending: this.state.pending - 1 }))
   }
-  private async restore(draft: ContentDraft<T> | undefined) {
-    if (draft) {
-      this.revision = draft.revision
-      this.set({ savedAt: draft.summary?.updatedAt ?? null })
-      this.persisted = JSON.stringify([
-        draft.schema,
-        draft.baseSha,
-        draft.base,
-        draft.value,
-        draft.pendingSave,
-      ])
-      if (
-        draft.schema !== this.schema ||
-        draftValueKind(draft.value) !== draftValueKind(this.state.baseline)
-      ) {
-        this.incompatible = draft
-        this.set({
-          value: draft.value,
-          error: new Error(
-            'The content configuration changed. Your local draft is retained; restore the previous configuration before reopening it.',
-          ),
-          status: 'Local draft unavailable — keep this tab open',
-        })
-        return
-      }
-      this.attempt = draft.pendingSave
-      this.set({
-        value: draft.value,
-        baseSha: draft.baseSha,
-        base: draft.base,
-        status: 'Restored draft saved on this device',
-      })
-      // A reload lost the running request, but the fresh server value proves
-      // that its submitted snapshot was committed. Rebase only that case.
-      if (
-        this.attempt &&
-        this.confirmedSha !== this.attempt.baseSha &&
-        sameDraftValue(this.state.baseline, this.attempt.value)
-      ) {
-        this.attempt = undefined
-        this.set({
-          baseSha: this.confirmedSha,
-          base: { value: this.state.baseline },
-        })
-        await this.persist()
-      }
+
+  /**
+   * The view's latest word on this entry: the caller's draft (or none) and the mirror's value.
+   * A revision this session did not write is another tab's or device's; it replaces the value
+   * unless the user has typed since, in which case the next put re-applies the typing over it.
+   */
+  receive(
+    view: Frozen<DraftView> | undefined,
+    mirror: { value: T; sha: string | null },
+  ) {
+    const was = this.state.phase
+    this.mirrorSha = mirror.sha
+    const next: Partial<DraftState<T>> = {
+      baseline: mirror.value,
+      ready: true,
     }
-    this.set({ ready: true, status: draft ? this.state.status : '' })
+    if (!view) {
+      if (this.state.rev !== 0n || !this.state.ready) {
+        this.stored = undefined
+        this.unreadable = undefined
+        if (!this.typed) next.value = mirror.value
+        if (this.state.error && !this.typed) next.error = null
+      }
+      Object.assign(next, {
+        rev: 0n,
+        phase: 'editing',
+        base: { value: mirror.value },
+        baseSha: mirror.sha,
+        latest: undefined,
+        savedAt: null,
+        status: this.typed ? this.state.status : '',
+      })
+      if (was === 'saving')
+        next.outcome = { kind: 'committed', sha: mirror.sha, at: Date.now() }
+      this.set(next)
+      return
+    }
+    const row = view.row
+    const phase: DraftPhase =
+      row.state.tag === 'Saving'
+        ? 'saving'
+        : row.state.tag === 'Conflict'
+          ? 'conflict'
+          : 'editing'
+    const baseSha = row.base_sha.tag === 'Some' ? row.base_sha.value.hex : null
+    try {
+      next.base = { value: this.codec.decode(joinParts(view.base)) }
+      next.latest =
+        row.state.tag === 'Conflict'
+          ? {
+              value: this.codec.decode(joinParts(view.latest)),
+              sha: row.state.value.hex,
+            }
+          : undefined
+      if (row.rev !== this.state.rev) {
+        const local = joinParts(view.local)
+        this.stored = local
+        if (!this.typed) {
+          next.value = this.codec.decode(local)
+          this.unreadable = undefined
+          next.error = null
+        }
+      }
+    } catch (error) {
+      this.unreadable = joinParts(view.local)
+      next.error = new Error(
+        'The content configuration changed. Your draft is retained; download it or restore the previous configuration before reopening it.',
+        { cause: error },
+      )
+      next.status = 'Draft unavailable'
+    }
+    Object.assign(next, {
+      rev: row.rev,
+      phase,
+      baseSha,
+      savedAt: Number(row.updated_ms),
+    })
+    if (was === 'saving' && phase === 'editing')
+      // Committed with edits made during the save (base moved), or returned unsaved.
+      next.outcome =
+        baseSha !== this.state.baseSha
+          ? { kind: 'committed', sha: baseSha, at: Date.now() }
+          : { kind: 'returned', at: Date.now() }
+    if (next.error === undefined && !this.unreadable && !this.typed)
+      next.status = phase === 'saving' ? 'Saving…' : 'Draft saved'
+    this.set(next)
   }
+
   setValue = (value: T | ((current: T) => T)) => {
+    if (this.unreadable) return
     const next =
       typeof value === 'function'
         ? (value as (current: T) => T)(this.state.value)
         : value
+    this.typed = true
     this.set({ value: next, ...(this.state.error ? {} : { status: '' }) })
     clearTimeout(this.timer)
     if (this.state.error) return
     this.timer = setTimeout(() => {
       void this.flush().catch(() => {})
-    }, 350)
+    }, DRAFT_PUT_DELAY_MS)
   }
-  private async persist() {
-    if (this.detached || (!this.state.ready && this.state.error)) return
-    if (!this.state.dirty && !this.attempt) {
-      if (this.state.error && !this.revision) return
-      if (this.revision) await discardDraft(this.key, this.revision)
-      this.revision = 0
-      this.persisted = undefined
-      this.set({ status: '', error: null, savedAt: null })
+
+  /** Puts `text` at the current revision; a `Stale` writer re-applies on the newer one. */
+  private async store(text: string) {
+    const patches = textPatches(text)
+    for (let attempt = 0; ; attempt++) {
+      let rev = this.state.rev
+      try {
+        for (const patch of patches)
+          rev = check(await this.transport.put(this.state.rev, patch))
+      } catch (error) {
+        const newer = stale(error)
+        if (newer === undefined || attempt + 1 >= REAPPLY_ATTEMPTS) throw error
+        this.set({ rev: newer })
+        continue
+      }
+      this.stored = text
+      this.typed = this.codec.encode(this.state.value) !== text
+      this.set({
+        rev,
+        status: 'Draft saved',
+        error: null,
+        savedAt: Date.now(),
+      })
       return
     }
-    const fingerprint = JSON.stringify([
-      this.schema,
-      this.state.baseSha,
-      this.state.base,
-      this.state.value,
-      this.attempt,
-    ])
-    if (fingerprint === this.persisted && !this.state.error) {
-      this.set({ status: 'Saved on this device' })
-      return
-    }
-    const snapshot = {
-      key: this.key,
-      schema: this.schema,
-      baseSha: this.state.baseSha,
-      base: this.state.base,
-      value: this.state.value,
-      summary: {
-        ...this.summary,
-        title: this.title(this.state.value),
-        updatedAt: Date.now(),
-      },
-      ...(this.attempt ? { pendingSave: this.attempt } : {}),
-    }
-    this.revision = await writeDraft(snapshot, this.revision)
-    this.persisted = fingerprint
-    this.set({
-      status: 'Saved on this device',
-      error: null,
-      savedAt: snapshot.summary.updatedAt,
-    })
   }
+
+  /** Stores the typed value now. A value equal to the branch's removes the draft. */
   async flush() {
     clearTimeout(this.timer)
-    await this.load()
-    if (this.state.error && !this.state.dirty && !this.attempt) return
-    await this.enqueue(() => {
-      if (this.state.error) throw this.state.error
-      return this.persist()
+    if (!this.typed || this.unreadable) return
+    await this.enqueue(async () => {
+      if (!this.typed) return
+      const text = this.codec.encode(this.state.value)
+      if (text === this.stored) {
+        this.typed = false
+        return
+      }
+      if (
+        this.state.phase === 'editing' &&
+        text === this.codec.encode(this.state.baseline)
+      ) {
+        if (this.state.rev !== 0n) check(await this.transport.discard())
+        this.stored = undefined
+        this.typed = false
+        this.set({ rev: 0n, status: '', error: null, savedAt: null })
+        return
+      }
+      await this.store(text)
     })
   }
-  async flushForSave() {
+
+  /** Enqueues one commit of the stored draft (`entry.save`). The view reports the outcome. */
+  async save(message?: string): Promise<OpId> {
     try {
-      clearTimeout(this.timer)
-      await this.load()
-      await this.enqueue(() => {
-        if (!this.state.ready && this.state.error) throw this.state.error
-        return this.persist()
+      await this.flush()
+      return await this.enqueue(async () => {
+        if (this.state.rev === 0n)
+          throw new Error('There are no changes to save.')
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const op = check(await this.transport.save(this.state.rev, message))
+            this.set({ phase: 'saving', status: 'Saving…', outcome: undefined })
+            return op
+          } catch (error) {
+            const newer = stale(error)
+            if (newer === undefined || attempt + 1 >= REAPPLY_ATTEMPTS)
+              throw error
+            // Another tab stored a newer revision: store this tab's text over it, then save.
+            this.set({ rev: newer })
+            await this.store(this.codec.encode(this.state.value))
+          }
+        }
       })
-      if (this.state.error) throw this.state.error
     } catch (error) {
       this.requestAttention()
       throw error
     }
   }
-  requestAttention() {
-    this.set({ attentionRevision: this.state.attentionRevision + 1 })
-  }
-  handlesVisibleError(error: unknown) {
-    return this.owners > 0 && error != null && this.state.error === error
-  }
-  async beginSave(submitted: T) {
-    await this.load()
-    this.attempt = { value: submitted, baseSha: this.state.baseSha }
-    await this.flushForSave()
-  }
-  async acknowledge(submitted: T, persisted: T, sha: string) {
+
+  /** Settles a conflict with `merged` and saves it on GitHub's latest text (`entry.resolve`). */
+  async resolve(merged: T, message?: string): Promise<OpId> {
     clearTimeout(this.timer)
-    await this.enqueue(async () => {
-      this.confirmedSha = sha
-      this.attempt = undefined
-      this.set({
-        baseline: persisted,
-        base: { value: persisted },
-        baseSha: sha,
-        ...(sameDraftValue(this.state.value, submitted)
-          ? { value: persisted }
-          : {}),
-      })
-      await this.persist()
-      if (this.summary.target.path)
-        await recordOpened({
-          ...this.summary,
-          title: this.title(persisted),
-          updatedAt: Date.now(),
-        })
-    }).catch(() => {})
+    this.typed = true
+    this.set({ value: merged })
+    return this.enqueue(async () => {
+      const text = this.codec.encode(merged)
+      if (text !== this.stored) await this.store(text)
+      const op = check(await this.transport.resolve(this.state.rev, message))
+      this.set({ phase: 'saving', status: 'Saving…', outcome: undefined })
+      return op
+    })
   }
-  async saved(submitted: T) {
-    await this.enqueue(async () => {
-      if (!sameDraftValue(this.state.value, submitted)) return
-      this.attempt = undefined
-      this.set({ baseline: submitted, base: { value: submitted } })
-      await this.persist()
-    }).catch(() => {})
-  }
+
+  /** Deletes the stored draft; refused while a save is under way. */
   async discard() {
     clearTimeout(this.timer)
     await this.enqueue(async () => {
-      await discardDraft(this.key, this.revision)
-      this.revision = 0
-      this.persisted = undefined
-      this.attempt = undefined
-      this.incompatible = undefined
+      check(await this.transport.discard())
+      this.stored = undefined
+      this.typed = false
+      this.unreadable = undefined
       this.set({
         value: this.state.baseline,
-        baseSha: this.confirmedSha,
+        rev: 0n,
+        phase: 'editing',
+        baseSha: this.mirrorSha,
         base: { value: this.state.baseline },
+        latest: undefined,
         error: null,
         status: '',
         savedAt: null,
@@ -329,46 +373,27 @@ export class DraftSession<T> {
       })
     })
   }
-  async applyMerge(value: T, latest: T, sha: string | null) {
-    clearTimeout(this.timer)
-    await this.enqueue(async () => {
-      this.confirmedSha = sha
-      this.attempt = undefined
-      this.set({
-        value,
-        baseline: latest,
-        base: { value: latest },
-        baseSha: sha,
-      })
-      await this.persist()
-    })
+
+  requestAttention() {
+    this.set({ attentionRevision: this.state.attentionRevision + 1 })
   }
-  detach() {
-    clearTimeout(this.timer)
-    this.detached = true
-  }
+
   localError(error: unknown) {
     this.report(error)
   }
-  download = () =>
-    downloadDraft(
-      this.incompatible ?? {
-        key: this.key,
-        schema: this.schema,
-        baseSha: this.state.baseSha,
-        base: this.state.base,
-        value: this.state.value,
-      },
-    )
+
+  /** The draft as a file: the stored text the configuration cannot read, or the current value. */
+  download = () => {
+    const text = this.unreadable ?? this.codec.encode(this.state.value)
+    downloadDraft(text)
+  }
 }
 
-export function downloadDraft(draft: unknown) {
-  const url = URL.createObjectURL(
-    new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' }),
-  )
+export function downloadDraft(text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
   const link = document.createElement('a')
   link.href = url
-  link.download = 'content-draft.json'
+  link.download = 'content-draft.txt'
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
