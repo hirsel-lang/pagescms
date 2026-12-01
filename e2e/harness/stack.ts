@@ -4,7 +4,7 @@
 //
 // Vite proxies `/api`, `/hirsel` and `/place/<key>` to the harness's fixed ports (ports.ts).
 import { spawn, type ChildProcess } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer as createTcpServer, connect, type Server as TcpServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,6 +20,24 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const DEV = join(ROOT, 'e2e/dev')
 const SDK = join(DEV, 'sdk')
 const WEB_SDK = join(ROOT, 'web/src/place/sdk')
+
+/**
+ * Makes `to` a copy of `from` without a moment in which a file of both is missing: the web
+ * server is already serving `to` when the stack starts, and an import it resolves while the
+ * tree is absent stays failed for the rest of the run.
+ */
+function replaceTree(from: string, to: string) {
+  mkdirSync(to, { recursive: true })
+  cpSync(from, to, { recursive: true, force: true })
+  const prune = (dir: string, source: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const there = join(source, entry.name)
+      if (!existsSync(there)) rmSync(join(dir, entry.name), { recursive: true, force: true })
+      else if (entry.isDirectory()) prune(join(dir, entry.name), there)
+    }
+  }
+  prune(to, from)
+}
 
 /**
  * The dev workspace cannot reach the root members (paths stay inside a workspace), so the
@@ -124,9 +142,7 @@ export async function startStack(options: { hirsel: string; log: (line: string) 
       )
     const repoAddress = await ready('repo')
     const directoryAddress = await ready('directory')
-    rmSync(WEB_SDK, { recursive: true, force: true })
-    mkdirSync(WEB_SDK, { recursive: true })
-    cpSync(SDK, WEB_SDK, { recursive: true })
+    replaceTree(SDK, WEB_SDK)
 
     const github = await startFakeGitHub({ port: PORTS.github })
     closers.push(() => github.close())
