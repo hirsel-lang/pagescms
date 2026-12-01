@@ -1924,6 +1924,32 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fau
     Ok(string.new())
 }
 
+fn rf_inputs() -> List[iface.ActionInputValue] {
+    let mut given: List[iface.ActionInputValue] = list.new()
+    list.push(mut given, iface.ActionInputValue(name: "target", value: Str("prod")))
+    take given
+}
+
+fn rf_context(on: Option[String]) -> iface.ActionContext {
+    let kind: iface.ContextKind = match on {
+        Some(_) => Collection,
+        None => Repository,
+    }
+    iface.ActionContext(kind: take kind, name: clone(on), path: None, data: list.new())
+}
+
+/// The run keys of a runs view, in order, joined by spaces.
+fn rf_keys(runs: List[repo_kernel.ActionRunItem]) -> String {
+    let mut out = string.new()
+    for run in runs {
+        if string.byte_len(out) > 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, run.run_key)
+    }
+    take out
+}
+
 fn rf_run(mut tx: store.Tx, t: RdSimTables, now: u64, key: String, action: String,
     workflow: String, on: Option[String]) -> Result[(), repo_kernel.Fault] {
     let kind: iface.ContextKind = match on {
@@ -1933,7 +1959,7 @@ fn rf_run(mut tx: store.Tx, t: RdSimTables, now: u64, key: String, action: Strin
     let _ = repo_kernel.action_run(mut tx, t.k, now, rd_uid_of(0), action, iface.ActionAsk(
         run_key: string.from(key), workflow: string.from(workflow), ref_name: rd_branch(),
         context: iface.ActionContext(kind: take kind, name: clone(on), path: None,
-        data: list.new()), inputs: list.new()))?
+        data: list.new()), inputs: rf_inputs()))?
     Ok(())
 }
 
@@ -2042,6 +2068,34 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault
     if list.len(paged) != 3 || paged[0] != 2 || paged[1] != 3 || paged[2] != 1 {
         return Ok("paging the feed one row at a time skipped or repeated a run or the upload")
     }
+    // The runs views: every run of the branch for the repository, a collection's own for the
+    // collection, and the newest run of each action the config still defines.
+    let every = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+        rf_context(None))?
+    if rf_keys(every) != "r3 r2 r1" {
+        return Ok("the repository's runs are not all three, newest first")
+    }
+    let named = every[0].actor.name == "Person" && every[0].actor.email == Some(string.from(
+        "a@example.com")) && list.len(every[0].row.inputs) == 1 && every[0].row.inputs[0].name
+        == "target"
+    if !named {
+        return Ok("a run does not carry who started it and the inputs they gave")
+    }
+    let of_posts = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rd_uid_of(1),
+        rd_branch(), rf_context(Some("posts")))?
+    if rf_keys(of_posts) != "r2" {
+        return Ok("a collection's runs are not the one run started on it")
+    }
+    rf_run(mut tx, t, RF_T + 45, "r4", "deploy", "deploy.yml", None)?
+    let latest = repo_kernel.action_statuses(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch(),
+        rf_context(None))?
+    if rf_keys(latest) != "r4 r2" {
+        return Ok("the statuses are not the newest run of each action the config defines")
+    }
+    if let Ok(_) = repo_kernel.action_runs_view(tx, t.k, image, RF_T + 50, rf_stranger(),
+        rd_branch(), rf_context(None)) {
+        return Ok("a user who was never admitted read the runs")
+    }
     // A run event binds the waiting run of its own workflow, and an older event changes nothing.
     let _ = repo_kernel.ingest_event(mut tx, t.k, RF_T + 60, "d1", rf_run_event(900, "deploy.yml",
         InProgress, None, RF_T + 60))?
@@ -2130,6 +2184,135 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     Ok(string.new())
 }
 
+/// The paths of a collection page, in order, joined by spaces.
+fn rf_paths(page: repo_kernel.CollectionPage) -> String {
+    let mut out = string.new()
+    for row in page.items {
+        if string.byte_len(out) > 0 {
+            string.push(mut out, " ")
+        }
+        match row {
+            Dir(path) => string.push(mut out, path),
+            Entry(path, _) => string.push(mut out, path),
+        }
+    }
+    take out
+}
+
+fn rf_posts(tx: store.Tx, t: RdSimTables, tongue: Option[String]) -> Result[String,
+    repo_kernel.Fault] {
+    let page = repo_kernel.collection_page(tx, t.k.deps.mirror, 131072, repo_kernel.CollectionArgs(
+        branch: rd_branch(), name: "posts", folder: string.new(), locale: clone(tongue),
+        search: string.new(), sort: string.new(), dir: Asc, page: 0, size: 10))?
+    if page.total != list.len(page.items) {
+        return Ok(string.from("total differs from the rows"))
+    }
+    Ok(rf_paths(page))
+}
+
+fn rf_media(tx: store.Tx, t: RdSimTables, search: String, sort: String, take dir: iface.Order)
+    -> Result[String, repo_kernel.Fault] {
+    let page = repo_kernel.media_page(tx, t.k.deps.mirror, 131072, repo_kernel.MediaArgs(
+        branch: rd_branch(), name: "uploads", folder: string.new(), search: string.from(search),
+        sort: string.from(sort), dir: take dir, page: 0, size: 10))?
+    let mut out = string.new()
+    for row in page.items {
+        if string.byte_len(out) > 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, row.path)
+    }
+    Ok(take out)
+}
+
+fn rf_plan(tx: store.Tx, t: RdSimTables, to: String) -> Result[String, repo_kernel.Fault] {
+    let steps = repo_kernel.rename_plan(tx, t.k, RF_T, rd_uid_of(1), rd_branch(), "posts",
+        "posts/hello.json", to)?
+    let mut out = string.new()
+    for step in steps {
+        if string.byte_len(out) > 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, step.path)
+        string.push(mut out, ">")
+        string.push(mut out, step.new_path)
+    }
+    Ok(take out)
+}
+
+fn rf_listings(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let _ = rf_setup(mut tx, t)?
+    rf_file(mut tx, t, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
+    rf_file(mut tx, t, RF_T, "posts/other.json", 23, "{\"title\":\"Other\"}")?
+    let mut pics: List[iface.MirrorItem] = list.new()
+    list.push(mut pics, rf_node("static/uploads/a-big.png", 24, 900))
+    list.push(mut pics, rf_node("static/uploads/b-small.png", 25, 10))
+    rf_patch(mut tx, t, RF_T, 26, None, take pics)?
+    // One locale to a listing: the unmarked files are the default's.
+    if rf_posts(tx, t, None)? != "posts/hello.json posts/other.json" {
+        return Ok("the default listing of a translated collection is not its unmarked files")
+    }
+    if rf_posts(tx, t, Some("fr"))? != "posts/hello.fr.json" {
+        return Ok("the French listing of a translated collection is not its French file")
+    }
+    if rf_posts(tx, t, Some("de"))? != "" {
+        return Ok("a locale with no files listed another locale's")
+    }
+    // A rename takes the existing translations along and stays in its locale.
+    if rf_plan(tx, t, "posts/hi.json")? !=
+        "posts/hello.json>posts/hi.json posts/hello.fr.json>posts/hi.fr.json" {
+        return Ok("a rename plan is not the entry and then its French file under the new name")
+    }
+    if let Ok(_) = rf_plan(tx, t, "posts/hi.fr.json") {
+        return Ok("a rename plan moved the English file onto a French path")
+    }
+    // Media by size and by name, and a search by name whatever the letter case.
+    let small = "static/uploads/b-small.png"
+    let big = "static/uploads/a-big.png"
+    let mut up = string.from(small)
+    string.push(mut up, " ")
+    string.push(mut up, big)
+    let mut down = string.from(big)
+    string.push(mut down, " ")
+    string.push(mut down, small)
+    if rf_media(tx, t, "", "size", Asc)? != up || rf_media(tx, t, "", "size", Desc)? != down {
+        return Ok("media sorted by size is not smallest first, or largest first when descending")
+    }
+    if rf_media(tx, t, "", "", Asc)? != down || rf_media(tx, t, "", "name", Desc)? != up {
+        return Ok("media sorted by name is not in path order, or its reverse when descending")
+    }
+    if rf_media(tx, t, "BIG", "", Asc)? != big {
+        return Ok("a media search did not keep exactly the file whose name contains it")
+    }
+    if let Ok(_) = rf_media(tx, t, "", "date", Asc) {
+        return Ok("media was listed under a sort it does not have")
+    }
+    // The entries a reference field's stored values point to.
+    let mut stored: List[String] = list.new()
+    list.push(mut stored, "posts/other.json")
+    list.push(mut stored, "posts/gone.json")
+    let found = repo_kernel.references_lookup(tx, t.k.deps.mirror, 131072, rd_branch(), "posts",
+        "path", stored)?
+    if found.total != 1 || rf_paths(found) != "posts/other.json" {
+        return Ok("looking references up by value did not find exactly the entry that has one")
+    }
+    // What the mirror holds: six files, the configuration, and the files a search names.
+    let held = repo_kernel.cache_status(tx, t.k.deps.mirror, 131072, rd_branch(), "HELLO", 0, 10)?
+    let config_ok = match view held.configuration {
+        Some(cfg) => rf_sha_is(Some(clone(cfg.sha)), 20) && cfg.checked_ms == RF_T,
+        None => false,
+    }
+    if held.files != 6 || !config_ok {
+        return Ok("the cache status does not count the six mirrored files or name the configuration")
+    }
+    if held.total != 2 || list.len(held.items) != 2 || held.items[0].path != "posts/hello.fr.json"
+        || held.items[1].path != "posts/hello.json" || !rf_sha_is(Some(clone(held.items[1].sha)),
+        21) {
+        return Ok("a cache search did not list exactly the two files whose path contains it")
+    }
+    Ok(string.new())
+}
+
 fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] waits {
     let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864, store.default_settings()))
         ?=> |_| string.from("harness: no memory store")
@@ -2141,6 +2324,8 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
             rf_grants(mut tx, e.t)
         } else if e.part == 1 {
             rf_feed(mut tx, e.t)
+        } else if e.part == 3 {
+            rf_listings(mut tx, e.t)
         } else {
             rf_views(mut tx, e.t)
         }
@@ -2199,4 +2384,13 @@ fn feed_shows_runs_and_uploads_once(c: Clock, r: Random) -> Result[(), String] w
 @test
 fn siblings_and_overview_are_the_callers(c: Clock, r: Random) -> Result[(), String] waits {
     rf_case(c, r, 2, "siblings_and_overview_are_the_callers")
+}
+
+/// Bug: a translated collection lists every locale's files as separate entries; a rename plan
+/// leaves a translation behind or crosses locales; media ignores its sort, direction or search;
+/// a reference value finds no entry or the wrong one; the cache status miscounts the mirror or
+/// its search lists files it does not name.
+@test
+fn listings_keep_to_what_was_asked(c: Clock, r: Random) -> Result[(), String] waits {
+    rf_case(c, r, 3, "listings_keep_to_what_was_asked")
 }

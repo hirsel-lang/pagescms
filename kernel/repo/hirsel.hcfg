@@ -14,6 +14,7 @@ pkg_v1.Package(
         ("activity.hirsel", "repo_kernel"),
         ("translations.hirsel", "repo_kernel"),
         ("identity.hirsel", "repo_kernel"),
+        ("actions.hirsel", "repo_kernel"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

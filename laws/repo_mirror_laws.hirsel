@@ -1621,7 +1621,7 @@ fn check_page(mut db: store.Db, mut w: World, image_max: u64, c: MColl, b: u64, 
     search: String, sort: String, descending: bool, page: u32, size: u32) -> Result[(), String]
     waits {
     let args = repo_kernel.CollectionArgs(branch: branch_name(b), name: string.from(c.name),
-        folder: string.from(folder), search: string.from(search), sort: string.from(sort),
+        folder: string.from(folder), locale: None, search: string.from(search), sort: string.from(sort),
         dir: if descending {
             Desc
         } else {
@@ -1788,7 +1788,8 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     }
     // One row more than fits is refused, not cut short.
     act(mut db, mut w, Page(repo_kernel.CollectionArgs(branch: branch_name(1), name: "posts",
-        folder: string.new(), search: string.new(), sort: string.new(), dir: Asc, page: 0,
+        folder: string.new(), locale: None, search: string.new(), sort: string.new(), dir: Asc,
+        page: 0,
         size: largest + 1), image_max))?
     if !w.refused {
         return Error(string.from("page_is_stable: a page larger than a frame was not refused"))

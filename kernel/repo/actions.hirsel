@@ -1,0 +1,114 @@
+// The `actions` and `action_statuses` views (docs/DESIGN.md §2.5): the runs of the configured
+// actions as the pages that start them show them.
+/// A run with its key and who started it.
+pub type ActionRunItem: codec + send {
+    run_key: String,
+    row: iface.ActionRunRow,
+    actor: iface.RunActor
+}
+
+/// The most runs one view answers, as upstream lists them.
+pub const ACTION_RUNS_MAX: u64 = 100
+
+/// Whether a run started in `run` is listed for `asked`. A `Repository` context names no
+/// resource and lists every run; any other lists the runs of the same kind, name and path.
+fn ac_within(asked: iface.ActionContext, run: iface.ActionContext) -> bool {
+    if let Repository = asked.kind {
+        return true
+    }
+    ob_context_tag(asked.kind) == ob_context_tag(run.kind) && ob_text_or_empty(asked.name) ==
+        ob_text_or_empty(run.name) && ob_text_or_empty(asked.path) == ob_text_or_empty(run.path)
+}
+
+fn ac_newer_first(a: ActionRunItem, b: ActionRunItem) -> Order {
+    if a.row.created_ms > b.row.created_ms {
+        return Less
+    }
+    if a.row.created_ms < b.row.created_ms {
+        return Greater
+    }
+    order.compare(a.run_key, b.run_key)
+}
+
+/// The runs of `branch` in `context`, newest first.
+fn ac_runs(tx: store.Tx, t: DraftTables, branch: String, context: iface.ActionContext) -> Result[
+    List[ActionRunItem], Fault] {
+    let mut out: List[ActionRunItem] = list.new()
+    let mut rows = store.range(tx, t.action_runs, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((take key, take run)) = st(store.next_in(tx, mut rows))? {
+        if run.ref_name != branch || !ac_within(context, run.context) {
+            continue
+        }
+        let actor: iface.RunActor = clone(run.actor)
+        list.push(mut out, ActionRunItem(run_key: take key, row: take run, actor: take actor))
+    }
+    list.sort(mut out, ac_newer_first)
+    Ok(take out)
+}
+
+fn ac_encoded(item: ActionRunItem) -> u64 {
+    match std.codec.encoded_len((std.codec.of() : std.codec.Codec[ActionRunItem]), item) {
+        Ok(n) => n,
+        Error(_) => 18446744073709551615,
+    }
+}
+
+/// The first rows of `found` that fit one image, at most `ACTION_RUNS_MAX`.
+fn ac_fitting(found: List[ActionRunItem], image_max: u64) -> List[ActionRunItem] {
+    let budget = if image_max > PAGE_HEAD_MAX {
+        image_max - PAGE_HEAD_MAX
+    } else {
+        0
+    }
+    let mut used: u64 = 0
+    let mut out: List[ActionRunItem] = list.new()
+    for item in found {
+        if list.len(out) >= ACTION_RUNS_MAX {
+            break
+        }
+        let cost = ac_encoded(item)
+        if cost > budget - used {
+            break
+        }
+        used += cost
+        list.push(mut out, clone(item))
+    }
+    take out
+}
+
+/// The `actions` view: the runs of `branch` in `context`, newest first, at most
+/// `ACTION_RUNS_MAX` and never more than one image holds.
+pub fn action_runs_view(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, context: iface.ActionContext) -> Result[List[ActionRunItem], Fault] {
+    ob_live(tx, t)?
+    let _ = ob_admitted(tx, t, uid, now)?
+    Ok(ac_fitting(ac_runs(tx, t, branch, context)?, image_max))
+}
+
+/// The `action_statuses` view: the newest run in `context` of each action the branch's typed
+/// `Config` still defines, newest first.
+pub fn action_statuses(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid: iface.Uid,
+    branch: String, context: iface.ActionContext) -> Result[List[ActionRunItem], Fault] {
+    ob_live(tx, t)?
+    let _ = ob_admitted(tx, t, uid, now)?
+    let mut latest: List[ActionRunItem] = list.new()
+    let cfg = load_config(tx, t.deps.mirror, branch)?
+    let Some(c) = view cfg else {
+        return Ok(take latest)
+    }
+    for item in ac_runs(tx, t, branch, context)? {
+        if !av_defined(c, item.row.action_name) {
+            continue
+        }
+        let mut seen = false
+        for kept in latest {
+            if kept.row.action_name == item.row.action_name {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut latest, clone(item))
+        }
+    }
+    Ok(ac_fitting(latest, image_max))
+}

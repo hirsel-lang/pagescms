@@ -111,3 +111,71 @@ pub fn translations(tx: store.Tx, t: DraftTables, image_max: u64, now: u64, uid:
     }
     Ok(take out)
 }
+
+/// One file a rename moves.
+pub type RenameStep: codec + send {
+    path: String,
+    new_path: String
+}
+
+/// `entry.rename_plan`: the files a rename of the entry at `path` to `new_path` moves together,
+/// the entry first. In a collection with one file per locale the others are the entry's
+/// existing translations, in the config's locale order, each moved to the new path encoded for
+/// its own locale; a rename cannot change the entry's locale. Nothing is written.
+pub fn rename_plan(tx: store.Tx, t: DraftTables, now: u64, uid: iface.Uid, branch: String,
+    collection: String, path: String, new_path: String) -> Result[List[RenameStep], Fault] {
+    ob_live(tx, t)?
+    let cfg = load_config(tx, t.deps.mirror, branch)?
+    let want: Ask = EntryMove(string.from(collection), string.from(path), string.from(new_path))
+    let (_, take allowed) = tr_ok(authorize(tx, t.deps.access, uid, now, cfg, want))?
+    let target = match view allowed.dest {
+        Some(dest) => string.from(dest),
+        None => return refuse(Invalid(string.from("A rename needs a new path."))),
+    }
+    let mut out: List[RenameStep] = list.new()
+    list.push(mut out, RenameStep(path: string.from(allowed.path), new_path: string.from(target)))
+    let Some(c) = view cfg else {
+        return Ok(take out)
+    }
+    let item = view c.content[tr_ok(content_of(c, collection))?]
+    let Some(i18n) = view item.i18n else {
+        return Ok(take out)
+    }
+    let Files = i18n.scheme else {
+        return Ok(take out)
+    }
+    let Some(rule) = view i18n.path else {
+        return Ok(take out)
+    }
+    let root = tr_ok(canon_path(item.path))?
+    let own = tr_ok(locale_of(item, i18n, rule, root, allowed.path))?
+    let next = tr_ok(locale_of(item, i18n, rule, root, target))?
+    let Some(code) = view own else {
+        return refuse(Invalid(string.from("Entry path does not match its configured locale path")))
+    }
+    let same = match view next {
+        Some(other) => other == code,
+        None => false,
+    }
+    if !same {
+        return refuse(Invalid(string.from("A rename keeps the entry in its locale.")))
+    }
+    let old_plain = tr_canonical(item, i18n, rule, root, allowed.path)?
+    let new_plain = tr_canonical(item, i18n, rule, root, target)?
+    for locale in i18n.locales {
+        if locale.code == code {
+            continue
+        }
+        let from = tr_ok(localized(item, i18n, rule, root, old_plain, locale.code))?
+        let Some(node) = st(store.fetch(tx, t.deps.mirror.tree, (string.from(branch), string.from(
+            from))))? else {
+            continue
+        }
+        if !is_file(node.kind) {
+            continue
+        }
+        let to = tr_ok(localized(item, i18n, rule, root, new_plain, locale.code))?
+        list.push(mut out, RenameStep(path: take from, new_path: take to))
+    }
+    Ok(take out)
+}
