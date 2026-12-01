@@ -214,6 +214,8 @@ may call GitHub outside the transaction).
 
 Note (F4, SPA pages): the pages call `admin_allowlist(search, page)` (upstream's allowlist search box), `repos.search(account, query)` with the account's `RepoAccount` record (installation id and collaborator-only flag), and `repos.from_template(account, name, template_owner, template_name)` (the dashboard's "use a template", granted, answers `owner, name, default_branch`); `account.delete` refuses a stale session with `PermissionDenied("reauthentication-required")`. Types in `web/src/place/directory-api.ts`.
 
+Note (11027, iface): `iface.image_max_of(max_frame)` is the one frame bound both kernels page under, and `AuthError.OAuthCallback(CallbackFailure)` carries the §3.10 E5 codes `invalid_code`, `unable_to_get_user_info`, `email_not_found` and `internal_server_error`.
+
 #### Raw HTTP routes
 
 Raw routes exist where a cookie is set or cleared, where a third party calls, or where
