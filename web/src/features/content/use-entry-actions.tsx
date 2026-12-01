@@ -51,13 +51,9 @@ export function useEntryActions() {
   async function confirmRename(coordinates: FileCoordinates, newPath: string) {
     const reply = await renamePlan.run(
       {
-        key: {
-          branch: coordinates.branch,
-          entry_id: {
-            tag: 'Entry',
-            values: [coordinates.name, coordinates.path],
-          },
-        },
+        branch: coordinates.branch,
+        collection: coordinates.name,
+        path: coordinates.path,
         new_path: newPath,
       },
       { failureMessage: _t({ message: 'Could not prepare the rename.' }) },

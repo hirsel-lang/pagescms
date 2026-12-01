@@ -473,12 +473,14 @@ pub fn authorize(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms: u64, con
 pub type InviteState: codec + send = Invited | Joined(iface.Uid)
 
 /// One row of the `collaborators` view. `name` is the user's own name once this repository has
-/// admitted them, else the name the invitation gave. `image` is that user's avatar.
+/// admitted them, else the name the invitation gave. `image` is that user's avatar and `role`
+/// what the membership allows (§3.7 Roles).
 pub type Member: codec + send {
     email: iface.Email,
     name: Option[String],
     image: Option[String],
     state: InviteState,
+    role: iface.Role,
     created_ms: u64
 }
 
@@ -498,7 +500,7 @@ pub fn collaborators_list(tx: store.Tx, t: AccessTables, uid: iface.Uid, now_ms:
     let mut rows = store.range(tx, t.collaborators, Unbounded, Unbounded) ?=> unavailable
     while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> unavailable {
         let mut member = Member(email: take key, name: clone(row.name), image: None,
-            state: Invited, created_ms: row.created_ms)
+            state: Invited, role: clone(row.role), created_ms: row.created_ms)
         if let Some(owner) = view row.uid {
             member.state = Joined(clone(owner))
             if let Some(a) = store.fetch(tx, t.admissions, clone(owner)) ?=> unavailable {

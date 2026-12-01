@@ -6,22 +6,28 @@
 // and the view value the kernels do not build yet (`actions`) follows §2.5's "Returns" column.
 import type {
   ActionContext,
+  ActionInputValue,
   ActionRunRow,
-  ActionValue,
   ActivityRow,
   CacheScope,
   ConfigError,
   DraftState,
+  Email,
   EntryId,
+  EntryOps,
   EntryRow,
+  MediaOps,
   Navigation,
   NodeKind,
   OpId,
+  Order,
   Patch,
   RepoId,
+  Role,
   Sha,
   Source,
   SyncState,
+  Uid,
 } from './iface'
 import type { Option } from './wire'
 
@@ -73,8 +79,6 @@ export interface Overview {
   visits: OverviewItem[]
 }
 
-export type Order = { tag: 'Asc' } | { tag: 'Desc' }
-
 /** Text held as `file_parts` / `draft_parts` rows of at most `PART_MAX` bytes, in order. */
 export type Parts = Uint8Array[]
 
@@ -85,9 +89,9 @@ export interface Permissions {
   /** Push access of the caller's own GitHub account (`source = User`). */
   push: boolean
   /** What their role allows on entries the configuration lets anyone change. */
-  entry: { create: boolean; update: boolean; rename: boolean; delete: boolean }
-  /** The same for media; `write` without `replace` uploads new files only. */
-  media: { write: boolean; replace: boolean; rename: boolean; delete: boolean }
+  entry: EntryOps
+  /** The same for media. */
+  media: MediaOps
   /** The configured actions this caller may run. */
   runnable: string[]
 }
@@ -188,11 +192,9 @@ export interface ConfigurationView {
   errors: ConfigError[]
 }
 
-/** A run with the name of who triggered it, resolved from `users` in the view's transaction. */
 export interface ActionRunItem {
   run_key: string
   row: ActionRunRow
-  actor: { name: string; email: Option<string> }
 }
 
 export interface ReferenceOption {
@@ -211,9 +213,19 @@ export interface Translation {
   sha: Sha
 }
 
-export interface Collaborator {
-  email: string
+/** Whether a member has an account yet: `Invited` until a verified user is bound to the row. */
+export type InviteState = { tag: 'Invited' } | { tag: 'Joined'; value: Uid }
+
+/**
+ * One row of the `collaborators` view, in email order. `name` is the user's own name once the
+ * repository admitted them, else the invitation's; `image` is that user's avatar.
+ */
+export interface Member {
+  email: Email
   name: Option<string>
+  image: Option<string>
+  state: InviteState
+  role: Role
   created_ms: bigint
 }
 
@@ -249,7 +261,7 @@ export interface RepoViews {
       folder: string
       search: string
       sort: string
-      dir: { tag: 'Asc' } | { tag: 'Desc' }
+      dir: Order
     } & Paging
     value: MediaPage
   }
@@ -257,12 +269,25 @@ export interface RepoViews {
     args: { branch: string; collection: string; search: string; page: number }
     value: ReferencePage
   }
+  /**
+   * The entries of `collection` whose `field` (a listed field, `name` or `path`) is one of
+   * `values`, at most 25, by path: the options a reference field's stored values name.
+   */
+  references_lookup: {
+    args: {
+      branch: string
+      collection: string
+      field: string
+      values: string[]
+    }
+    value: ReferencePage
+  }
   translations: {
     args: { branch: string; entry_id: EntryId }
     value: Translation[]
   }
   overview: { args: { branch: string }; value: Overview }
-  collaborators: { args: undefined; value: Collaborator[] }
+  collaborators: { args: undefined; value: Member[] }
   configuration: {
     args: { branch: string }
     value: ConfigurationView & WithDraft
@@ -357,7 +382,12 @@ export interface RepoCalls {
   }
   /** The files a rename moves together (the entry and its translations), the entry first. */
   'entry.rename_plan': {
-    args: { key: DraftKey; new_path: string }
+    args: {
+      branch: string
+      collection: string
+      path: string
+      new_path: string
+    }
     reply: { path: string; new_path: string }[]
   }
   'folder.create': {
@@ -386,7 +416,7 @@ export interface RepoCalls {
       branch: string
       action: string
       context: ActionContext
-      inputs: { name: string; value: ActionValue }[]
+      inputs: ActionInputValue[]
     }
     reply: { run_key: string; op: OpId }
   }

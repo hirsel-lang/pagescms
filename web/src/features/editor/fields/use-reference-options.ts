@@ -1,6 +1,7 @@
 // The options of a reference field (docs/DESIGN.md §5.3): pages of the Repo's `references` view
-// of the referenced collection, searched by the view, with each row's value and label filled
-// from the field's templates in the browser as upstream's server did.
+// of the referenced collection, searched by the view, and the entries the field's stored values
+// name from its `references_lookup` view, with each row's value and label filled from the
+// field's templates in the browser as upstream's server did.
 import { useEffect, useMemo, useState } from 'react'
 import { refusalMessage, useRepoView } from '#/place'
 import type { Frozen, ReferenceOption } from '#/place'
@@ -72,6 +73,20 @@ function option(
     : undefined
 }
 
+/** How many stored values one `references_lookup` resolves. */
+const LOOKUP_MAX = 25
+
+/**
+ * What the value template stores of an entry, as `references_lookup` names it: `name`, `path`
+ * or a listed field. `None` when the template is not one token, so a value names no one field.
+ */
+export function storedField(template: string, primary: string | undefined) {
+  const token = /^\{([^{}]+)\}$/.exec(template.trim())?.[1]
+  if (!token || token === 'locale') return undefined
+  if (token === 'primary') return primary
+  return token.replace(/^fields\./, '')
+}
+
 export function useReferenceOptions(
   input: ReferenceQueryInput & { selectedValues: string[] },
 ) {
@@ -98,6 +113,26 @@ export function useReferenceOptions(
     search: query,
     page,
   })
+  const field = storedField(input.valueTemplate, primary)
+  const values = field
+    ? [...new Set(input.selectedValues)].sort().slice(0, LOOKUP_MAX)
+    : []
+  const selected = useRepoView('references_lookup', {
+    branch: input.branch,
+    collection: input.collection,
+    field: field ?? 'path',
+    values,
+  })
+  const selectedOptions = useMemo(
+    () =>
+      selected.status === 'ready'
+        ? selected.value.items.flatMap((item) => {
+            const found = option(input, primary, item)
+            return found ? [found] : []
+          })
+        : [],
+    [selected],
+  )
   const items = view.status === 'ready' ? view.value : undefined
   useEffect(() => {
     if (!items) return
@@ -115,8 +150,9 @@ export function useReferenceOptions(
     const values = new Map<string, ComboboxOption>()
     for (const options of loaded.pages)
       for (const item of options ?? []) values.set(item.value, item)
+    for (const item of selectedOptions) values.set(item.value, item)
     return [...values.values()]
-  }, [loaded])
+  }, [loaded, selectedOptions])
   const count = loaded.pages.reduce((total, p) => total + (p?.length ?? 0), 0)
   const more =
     items !== undefined &&
@@ -130,7 +166,9 @@ export function useReferenceOptions(
     error:
       view.status === 'refused'
         ? new Error(refusalMessage(view.refusal))
-        : null,
+        : selected.status === 'refused'
+          ? new Error(refusalMessage(selected.refusal))
+          : null,
     retry: () => {},
     onSearch: setSearch,
     onLoadMore: more ? () => setPage(page + 1) : undefined,

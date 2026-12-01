@@ -6,6 +6,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
 import { CollaboratorInviteInput } from '#/components/collaborator-invite-input'
 import { CollaboratorIdentity } from '#/components/collaborator-identity'
+import { CollaboratorStatus } from '#/features/collaborators/collaborator-status'
 import {
   collaboratorInviteFieldError,
   parseCollaboratorEmails,
@@ -43,7 +44,14 @@ import {
   TableRow,
 } from '#/components/ui/table'
 import { notifyError, toast } from '#/lib/notifications'
-import { some, useDirectoryCall, useRepoView } from '#/place'
+import {
+  some,
+  useDirectoryCall,
+  useRepoView,
+  type Frozen,
+  type InviteState,
+  type Role,
+} from '#/place'
 import { settled } from '#/features/account/directory-session'
 import { useRepository } from '#/features/repository/repository-context'
 import { CollaboratorsSkeleton } from './collaborators-skeleton'
@@ -65,19 +73,32 @@ export function CollaboratorsPage() {
     setRemoved([])
   }, [listed])
   const collaborators = useMemo(() => {
-    const rows = (listed ?? []).map((person) => ({
-      email: person.email,
+    const rows: {
+      email: string
+      name: string | null
+      image: string | null
+      state: Frozen<InviteState>
+      role?: Frozen<Role>
+    }[] = (listed ?? []).map((person) => ({
+      email: person.email.lower,
       name: some(person.name) ?? null,
+      image: some(person.image) ?? null,
+      state: person.state,
+      role: person.role,
     }))
     for (const email of added)
       if (!rows.some((person) => person.email === email))
-        rows.push({ email, name: null })
+        rows.push({ email, name: null, image: null, state: { tag: 'Invited' } })
     return rows.filter((person) => !removed.includes(person.email))
   }, [listed, added, removed])
   const [search, setSearch] = useState('')
   const query = search.trim().toLowerCase()
   const visibleCollaborators = collaborators.filter((collaborator) =>
-    [collaborator.name, collaborator.email]
+    [
+      collaborator.name,
+      collaborator.email,
+      collaborator.state.tag === 'Joined' ? 'Active' : 'Invitation pending',
+    ]
       .join(' ')
       .toLowerCase()
       .includes(query),
@@ -200,6 +221,9 @@ export function CollaboratorsPage() {
             <TableHead>
               <UiTrans>Collaborator</UiTrans>
             </TableHead>
+            <TableHead>
+              <UiTrans>Status</UiTrans>
+            </TableHead>
             <TableHead className="w-px" />
           </TableRow>
         </TableHeader>
@@ -209,6 +233,12 @@ export function CollaboratorsPage() {
               <TableRow key={collaborator.email}>
                 <TableCell>
                   <CollaboratorIdentity {...collaborator} />
+                </TableCell>
+                <TableCell>
+                  <CollaboratorStatus
+                    state={collaborator.state}
+                    role={collaborator.role}
+                  />
                 </TableCell>
                 <TableCell className="py-0 text-right">
                   <Button
@@ -227,7 +257,7 @@ export function CollaboratorsPage() {
             <TableRow className="hover:bg-transparent">
               <TableCell
                 className="text-center text-muted-foreground"
-                colSpan={2}
+                colSpan={3}
               >
                 {query
                   ? _t({ message: 'No matching collaborators.' })
@@ -237,7 +267,7 @@ export function CollaboratorsPage() {
           ) : null}
           {readError ? (
             <TableErrorRow
-              colSpan={2}
+              colSpan={3}
               message={_t({
                 message:
                   'Could not refresh collaborators. The displayed results may be out of date.',

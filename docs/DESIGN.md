@@ -310,9 +310,10 @@ read is in the view's read set, so deleting either row re-runs the view and ends
 | `file` | `(branch, name, locale?)` | Same shape for a single-file content item, in `locale` when it keeps one file per locale (`None` is its default) |
 | `media.list` | `(branch, name, folder, page, size)` | One page of `tree` rows under a media root |
 | `references` | `(branch, collection, search, page)` | Option rows for reference fields |
+| `references_lookup` | `(branch, collection, field, values ≤ 25)` | The entries whose `field` (a listed field, `name` or `path`) is one of `values`: the options a reference field's stored values name |
 | `translations` | `(branch, entry_id)` | Sibling entries by locale |
 | `overview` | `branch` | The caller's drafts and recent visits |
-| `collaborators` | — | Members (managers only) |
+| `collaborators` | — | Members (managers only): email, name, avatar, `Invited`/`Joined` and role |
 | `configuration` | `branch` | Raw YAML parts, `sha`, parse errors, draft |
 | `cache_status` | `branch` | `dir_meta` rows |
 | `activity` | `(branch, before, size)` | One page |
@@ -325,7 +326,7 @@ read is in the view's read set, so deleting either row re-runs the view and ends
 | `draft.put(key, expected_rev, patch)`, `draft.discard(key)` | Draft writes (§5.5). `patch` is `Whole(bytes)` or `Part{n, of, bytes}` |
 | `entry.save(key, rev, message?)`, `entry.resolve(key, rev, merged)` | Enqueue a commit from a draft; resolve a conflict |
 | `entry.create`, `entry.delete`, `entry.rename`, `entry.move`, `folder.create` | Structural content operations; each enqueues one outbox op. Rename with reference rewrites is one multi-file commit op |
-| `entry.rename_plan(key, new_path)` | Compute call: which files a rename rewrites |
+| `entry.rename_plan(branch, collection, path, new_path)` | Compute call: which files a rename rewrites (the entry, then its translations) |
 | `media.folder`, `media.rename`, `media.move`, `media.delete` | Media operations that carry no bytes |
 | `config.save(branch, rev)` | Commit `.pages.yml` from its draft |
 | `action.run(...)`, `action.cancel(run)` | Workflow dispatch and cancel |

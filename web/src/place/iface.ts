@@ -71,6 +71,16 @@ export type AuthErrorCode =
   | 'REAUTHENTICATION_REQUIRED'
   | 'CREDENTIALS_EXPIRED'
 
+/**
+ * The `error` query value of the redirect that ends an OAuth callback which did not reach the
+ * sign-in decision (`AuthError.OAuthCallback(CallbackFailure)`, §3.10 E5).
+ */
+export type CallbackFailure =
+  | 'invalid_code'
+  | 'unable_to_get_user_info'
+  | 'email_not_found'
+  | 'internal_server_error'
+
 export type Provider = { tag: 'GitHub' } | { tag: 'Google' }
 
 export interface Methods {
@@ -95,6 +105,29 @@ export interface AuthState {
   methods: Methods
   locale: string
   local_data_receipt: Option<string>
+}
+
+/** The content operations a collaborator's role allows. */
+export interface EntryOps {
+  create: boolean
+  update: boolean
+  rename: boolean
+  delete: boolean
+}
+
+/** The media operations a role allows; `write` without `replace` uploads new files only. */
+export interface MediaOps {
+  write: boolean
+  replace: boolean
+  rename: boolean
+  delete: boolean
+}
+
+/** What a membership allows its collaborator (§3.7 Roles): operations and action names. */
+export interface Role {
+  entry: EntryOps
+  media: MediaOps
+  actions: string[]
 }
 
 export type Source = { tag: 'User' } | { tag: 'Installation' }
@@ -218,11 +251,22 @@ export type ContextKind =
   | { tag: 'File' }
   | { tag: 'Media' }
 
+export interface ActionInputValue {
+  name: string
+  value: ActionValue
+}
+
 export interface ActionContext {
   kind: ContextKind
   name: Option<string>
   path: Option<string>
-  data: { name: string; value: ActionValue }[]
+  data: ActionInputValue[]
+}
+
+/** Who started a run, as they were named then: the row outlives the admission. */
+export interface RunActor {
+  name: string
+  email: Option<string>
 }
 
 /** `action_runs[run_key]`. */
@@ -236,6 +280,9 @@ export interface ActionRunRow {
   conclusion: Option<string>
   html_url: Option<string>
   triggered_by: Uid
+  actor: RunActor
+  /** The values of the action's fields as the caller filled them in. */
+  inputs: ActionInputValue[]
   failure: Option<string>
   created_ms: bigint
   updated_ms: bigint
@@ -246,6 +293,8 @@ export interface ConfigError {
   path: string
   message: string
 }
+
+export type Order = { tag: 'Asc' } | { tag: 'Desc' }
 
 export type NavKind =
   { tag: 'Group' } | { tag: 'Collection' } | { tag: 'File' } | { tag: 'Media' }

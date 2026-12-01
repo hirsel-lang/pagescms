@@ -130,24 +130,18 @@ fn move(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: MoveArg
 }
 
 pub type RenamePlanArgs: codec + send {
-    key: DraftKey,
-    new_path: String
-}
-
-pub type Moved: codec + send {
+    branch: String,
+    collection: String,
     path: String,
     new_path: String
 }
 
-/// The files a rename moves together: the entry alone (the kernel finds no translations yet).
+/// The files a rename moves together: the entry, then its translations.
 fn rename_plan(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RenamePlanArgs) ->
-    Result[List[Moved], iface.Refusal] {
-    let _ = repo.who_of(tx, t, caller)?
-    let mut out: List[Moved] = list.new()
-    if let Some(p) = repo.entry_path(tx, t, a.key.branch, a.key.entry_id)? {
-        list.push(mut out, Moved(path: take p, new_path: string.from(a.new_path)))
-    }
-    Ok(take out)
+    Result[List[repo_kernel.RenameStep], iface.Refusal] {
+    let now = repo.now_of(tx, t)?
+    Ok(repo_kernel.rename_plan(tx, t.k, now, repo.uid_of(caller), a.branch, a.collection, a.path,
+        a.new_path) ?=> repo.fault)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),

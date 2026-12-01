@@ -195,23 +195,50 @@ pub type ReferencePage: codec + send {
     total: u64
 }
 
+fn reference_page(take found: repo_kernel.CollectionPage) -> ReferencePage {
+    let mut items: List[ReferenceOption] = list.new()
+    for item in found.items {
+        if let Entry(path, row) = item {
+            list.push(mut items, ReferenceOption(path: string.from(path), row: clone(row)))
+        }
+    }
+    ReferencePage(items: take items, total: found.total)
+}
+
 fn references_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ReferencesArgs) ->
     Result[ReferencePage, iface.Refusal] {
     let _ = who_of(tx, t, caller)?
     let page = repo_kernel.references_page(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
         a.search, a.page) ?=> fault
-    let mut items: List[ReferenceOption] = list.new()
-    for item in page.items {
-        if let Entry(path, row) = item {
-            list.push(mut items, ReferenceOption(path: string.from(path), row: clone(row)))
-        }
-    }
-    Ok(ReferencePage(items: take items, total: page.total))
+    Ok(reference_page(take page))
 }
 
 fn references(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ReferencesArgs) ->
     Result[runner.Answer[Result[ReferencePage, iface.Refusal]], Capacity] {
     answer(references_value(tx, t, caller, a))
+}
+
+/// `field` is what the reference field stores of the entry it points to: a listed field,
+/// `name` or `path`. At most 25 `values`.
+pub type ReferenceLookupArgs: codec + send {
+    branch: String,
+    collection: String,
+    field: String,
+    values: List[String]
+}
+
+fn references_lookup_value(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+    a: ReferenceLookupArgs) -> Result[ReferencePage, iface.Refusal] {
+    let _ = who_of(tx, t, caller)?
+    let page = repo_kernel.references_lookup(tx, t.k.deps.mirror, IMAGE_MAX, a.branch, a.collection,
+        a.field, clone(a.values)) ?=> fault
+    Ok(reference_page(take page))
+}
+
+fn references_lookup(tx: store.Tx, t: main.Tables, caller: runner.Caller,
+    take a: ReferenceLookupArgs) -> Result[runner.Answer[Result[ReferencePage, iface.Refusal]],
+    Capacity] {
+    answer(references_lookup_value(tx, t, caller, a))
 }
 
 // ---- entry, file, configuration -----------------------------------------------------------
@@ -282,27 +309,12 @@ fn overview(tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: ShellAr
     })
 }
 
-pub type Collaborator: codec + send {
-    email: String,
-    name: Option[String],
-    created_ms: u64
-}
-
-fn collaborators_value(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[List[
-    Collaborator], iface.Refusal] {
-    let now = now_of(tx, t)?
-    let rows = repo_kernel.collaborators_list(tx, t.k.deps.access, uid_of(caller), now)?
-    let mut out: List[Collaborator] = list.new()
-    for m in rows {
-        list.push(mut out, Collaborator(email: string.from(m.email.lower), name: clone(m.name),
-            created_ms: m.created_ms))
-    }
-    Ok(take out)
-}
-
 fn collaborators(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
-    runner.Answer[Result[List[Collaborator], iface.Refusal]], Capacity] {
-    answer(collaborators_value(tx, t, caller))
+    runner.Answer[Result[List[repo_kernel.Member], iface.Refusal]], Capacity] {
+    answer(match now_of(tx, t) {
+        Ok(now) => repo_kernel.collaborators_list(tx, t.k.deps.access, uid_of(caller), now),
+        Error(take why) => Error(take why),
+    })
 }
 
 pub type CacheArgs: codec + send {
@@ -400,15 +412,9 @@ pub type ActionsArgs: codec + send {
     context: iface.ActionContext
 }
 
-pub type Actor: codec + send {
-    name: String,
-    email: Option[String]
-}
-
 pub type ActionRunItem: codec + send {
     run_key: String,
-    row: iface.ActionRunRow,
-    actor: Actor
+    row: iface.ActionRunRow
 }
 
 fn same_context(a: iface.ActionContext, b: iface.ActionContext) -> bool {
@@ -416,14 +422,6 @@ fn same_context(a: iface.ActionContext, b: iface.ActionContext) -> bool {
         return true
     }
     a.name == b.name && a.path == b.path
-}
-
-fn actor_of(tx: store.Tx, t: main.Tables, uid: iface.Uid) -> Result[Actor, iface.Refusal] {
-    let held = store.fetch(tx, t.k.deps.access.admissions, clone(uid)) ?=> sf
-    Ok(match view held {
-        Some(a) => Actor(name: string.from(a.name), email: Some(string.from(a.email.lower))),
-        None => Actor(name: string.from(uid.ulid), email: None),
-    })
 }
 
 /// The runs of `context` on the branch, newest first; `latest` keeps one per action name.
@@ -434,8 +432,7 @@ fn runs_value(tx: store.Tx, t: main.Tables, caller: runner.Caller, a: ActionsArg
     let mut rows = store.range(tx, t.k.action_runs, Unbounded, Unbounded) ?=> sf
     while let Some((take key, take row)) = store.next_in(tx, mut rows) ?=> sf {
         if row.ref_name == a.branch && same_context(a.context, row.context) {
-            let actor = actor_of(tx, t, row.triggered_by)?
-            list.push(mut found, ActionRunItem(run_key: take key, row: take row, actor: take actor))
+            list.push(mut found, ActionRunItem(run_key: take key, row: take row))
         }
     }
     list.sort_stable(mut found, newest_first)
@@ -553,6 +550,8 @@ pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[()
     runner.query_as(mut r, code.describe(collection), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(file), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(references), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(references_lookup), slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(translations), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(overview), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(collaborators), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?

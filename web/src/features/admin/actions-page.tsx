@@ -73,6 +73,7 @@ import {
   some,
   useRepoView,
   type ActionContext,
+  type ActionInputValue,
   type ActionRunItem,
   type Frozen,
   type RunStatus,
@@ -118,11 +119,11 @@ function actionRun(
     htmlUrl: some(row.html_url) ?? null,
     createdAt: new Date(Number(row.created_ms)).toISOString(),
     triggeredBy: {
-      name: item.actor.name,
-      email: some(item.actor.email) ?? null,
+      name: row.actor.name,
+      email: some(row.actor.email) ?? null,
     },
-    // A run again repeats the action in its context; inputs are not kept on the run.
-    canRerun: finished && action !== undefined && !action.fields?.length,
+    // A run again repeats the action in its context with the inputs it was given.
+    canRerun: finished && action !== undefined,
     canCancel: !finished && action?.cancelable !== false,
   }
 }
@@ -285,7 +286,7 @@ function ActionsPageContent({
             branch,
             action: run.row.action_name,
             context: run.row.context as ActionContext,
-            inputs: [],
+            inputs: run.row.inputs as ActionInputValue[],
           },
           {
             failureMessage: _t({ message: 'Could not manage action run.' }),
