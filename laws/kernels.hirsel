@@ -3,32 +3,79 @@
 // transaction. An input no kernel serves yet answers `Unlanded`, which every cross law
 // reports as its failure.
 //
-// `kernel/directory` has no entry points (K1, K2). `kernel/repo` maps the mirror entries
-// (`Ingest`, `MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4); its access half
-// (`admit`, `revoke`, `caller`: K3) is not mapped yet, and it lacks genesis, the queue's
-// `claim`, `complete` and `release` and the browser calls (K5). A lane that lands an
+// `kernel/directory` serves `Hook`, `Tick`, the re-arm of `Start` and the answers under its own
+// tickets (K2: `repos.hirsel`); sign-in, sessions, `admin.revoke_user` and the start settings
+// are K1's, and `Open` and `Token` wait on its sessions to name the Caller. `kernel/repo` maps
+// the mirror entries (`Ingest`, `MirrorApply`, `MirrorSeal`, `BranchesPut`, `ConfigPut`: K4);
+// its access half (`admit`, `revoke`, `caller`: K3) is not mapped yet, and it lacks genesis, the
+// queue's `claim`, `complete` and `release` and the browser calls (K5). A lane that lands an
 // entry replaces the matching arm here, adds its tables to `DirTables` or `RepoTables`, and
 // declares them in `dir_declare` or `repo_declare`.
 pub type DirTables: shareable + send {
-    declared: bool
+    repos: directory_kernel.RepoTables
 }
 
-pub fn dir_declare(mut _d: store.Declare) -> Result[DirTables, store.Error] {
-    Ok(DirTables(declared: true))
+pub fn dir_declare(mut d: store.Declare) -> Result[DirTables, store.Error] {
+    // `email_rate` is K1's table (§2.4); K2 counts invite mail in it.
+    let rate_decl = store.declare_table(mut d, "email_rate", (std.codec.key_of() : std.codec.Key[(
+        Bytes, u64)]), (std.codec.of() : std.codec.Codec[u32]))?
+    let rate = store.finish(mut d, take rate_decl)?
+    Ok(DirTables(repos: directory_kernel.repos_schema(mut d, rate)?))
 }
 
-pub fn dir_step(mut _tx: store.Tx, _t: DirTables, _now_ms: u64, input: DirIn) -> Result[DirOut,
+fn dir_fault(take why: directory_kernel.Fault) -> PortError {
+    match take why {
+        Store(take e) => Store(take e),
+        Refused(take r) => Refused(take r),
+    }
+}
+
+fn dir_quiet(take effects: List[iface.DirectoryEffect]) -> DirOut {
+    DirOut(effects: take effects, notes: list.new())
+}
+
+pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Result[DirOut,
     PortError] {
-    Error(Unlanded(match input {
-        Start(_) => "kernel/directory has no start entry",
-        SignIn(_) => "kernel/directory has no sign-in entry",
-        Open(_, _, _, _) => "kernel/directory has no repos.open entry",
-        Token(_, _, _) => "kernel/directory has no token entry",
-        RevokeUser(_, _, _) => "kernel/directory has no admin.revoke_user entry",
-        Hook(_) => "kernel/directory has no webhook entry",
-        Answer(_, _) => "kernel/directory has no answer entry",
-        Tick => "kernel/directory has no wake entry",
-    }))
+    match input {
+        // K2 keeps no start settings: a start re-arms every due row. K1's half is unlanded.
+        Start(_) => match directory_kernel.tick(mut tx, t.repos, now_ms, ()) {
+            Ok(take effects) => Ok(dir_quiet(take effects)),
+            Error(take why) => Error(dir_fault(take why)),
+        },
+        Tick => match directory_kernel.tick(mut tx, t.repos, now_ms, ()) {
+            Ok(take effects) => Ok(dir_quiet(take effects)),
+            Error(take why) => Error(dir_fault(take why)),
+        },
+        // The port carries no fresh id for the purge a delivery may start; the delivery id is
+        // unique, so the op id is derived from it.
+        Hook(event) => match directory_kernel.accept(mut tx, t.repos, now_ms,
+            directory_kernel.Accept(event: clone(event), op: iface.DirOp(
+            ulid: "hook-\(event.delivery)"))) {
+            Ok(take effects) => Ok(dir_quiet(take effects)),
+            Error(take why) => Error(dir_fault(take why)),
+        },
+        Answer(ticket, said) => {
+            if !directory_kernel.owns(ticket) {
+                return Error(Unlanded("kernel/directory has no answer entry for this ticket"))
+            }
+            match directory_kernel.answer(mut tx, t.repos, now_ms, directory_kernel.Answered(
+                ticket: clone(ticket), answer: clone(said))) {
+                Ok(take turn) => {
+                    let directory_kernel.Turn(effects: take effects, refusal: _, job: take job) =
+                        take turn
+                    if let Some(_) = job {
+                        return Error(Unlanded("the port has no executor for a claimed job"))
+                    }
+                    Ok(dir_quiet(take effects))
+                },
+                Error(take why) => Error(dir_fault(take why)),
+            }
+        },
+        SignIn(_) => Error(Unlanded("kernel/directory has no sign-in entry")),
+        Open(_, _, _, _) => Error(Unlanded("kernel/directory has no session to open for")),
+        Token(_, _, _) => Error(Unlanded("kernel/directory has no session to mint for")),
+        RevokeUser(_, _, _) => Error(Unlanded("kernel/directory has no admin.revoke_user entry")),
+    }
 }
 
 pub type RepoTables: shareable + send {
