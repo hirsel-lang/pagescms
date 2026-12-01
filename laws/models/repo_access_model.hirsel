@@ -187,7 +187,7 @@ fn m_extension(segs: List[String]) -> String {
     if tail == "" {
         return string.new()
     }
-    string.to_lower(string.slice(tail, 1, string.byte_len(tail)))
+    lowercase(string.slice(tail, 1, string.byte_len(tail)))
 }
 
 fn m_owns(item: iface.ContentItem, root: List[String], path: List[String]) -> bool {
@@ -514,7 +514,7 @@ fn m_media_file(root: iface.MediaRoot, raw: String) -> Option[String] {
             let mut listed = false
             let mut i = 0u64
             while i < list.len(allowed) {
-                if string.to_lower(allowed[i]) == ext {
+                if lowercase(allowed[i]) == ext {
                     listed = true
                 }
                 i += 1

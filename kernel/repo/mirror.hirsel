@@ -453,8 +453,8 @@ pub fn sort_key(v: Option[iface.Value]) -> Bytes {
 
 fn encoded_len(cells: List[iface.FieldCell]) -> u64 {
     let mut out: Bytes = list.new()
-    match std.codec.encode((std.codec.of() : std.codec.Codec[List[iface.FieldCell]]), cells, mut
-        out) {
+    match std.codec.encode((std.codec.of() : std.codec.Codec[List[iface.FieldCell]]), mut
+        out, cells) {
         Ok(_) => list.len(out),
         Error(_) => iface.ENTRY_FIELDS_MAX + 1,
     }

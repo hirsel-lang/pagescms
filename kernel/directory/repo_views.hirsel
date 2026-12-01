@@ -171,12 +171,12 @@ pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> 
         if !short(s.account.login, LOGIN_MAX) {
             continue
         }
-        list.push(mut keys, (std.string.to_lower(s.account.login), list.len(all)))
+        list.push(mut keys, (lowercase(s.account.login), list.len(all)))
         list.push(mut all, RepoAccount(login: clone(s.account.login), kind: s.account.kind,
             selection: s.selection, installation_id: s.id, collaborator_only: false))
     }
     for pair in member_repos(tx, t, viewer.uid, viewer.email)? {
-        let lower = std.string.to_lower(pair.1.owner)
+        let lower = lowercase(pair.1.owner)
         let mut known = false
         for k in keys {
             if k.0 == lower {
@@ -250,7 +250,7 @@ pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, 
     if size == 0 || page == 0 {
         return Error(Refused(Invalid("The page is out of range.")))
     }
-    let needle = std.string.to_lower(std.string.trim(filter))
+    let needle = lowercase(std.string.trim(filter))
     let mut keys: List[(u64, u64)] = list.new()
     {
         let mut rows = store.range(tx, t.repos, Unbounded, Unbounded) ?=> Store
@@ -262,7 +262,7 @@ pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, 
             if gone || !short(row.owner, LOGIN_MAX) || !short(row.name, REPO_NAME_MAX) {
                 continue
             }
-            let full = std.string.to_lower("\(row.owner)/\(row.name)")
+            let full = lowercase("\(row.owner)/\(row.name)")
             if string.byte_len(needle) == 0 || std.string.contains(full, needle) {
                 list.push(mut keys, (U64_MAX - row.last_opened_ms, k.id))
             }
@@ -335,9 +335,9 @@ pub type SearchVia: codec + send = Shared | Listing(u64) | Query(iface.Account)
 /// The installation `account` names among those GitHub showed: the same id and, without
 /// regard to case, the same login.
 fn seen_as(account: RepoAccount, seen: List[SeenInstallation]) -> Option[SeenInstallation] {
-    let lower = std.string.to_lower(account.login)
+    let lower = lowercase(account.login)
     for s in seen {
-        if s.id == account.installation_id && std.string.to_lower(s.account.login) == lower {
+        if s.id == account.installation_id && lowercase(s.account.login) == lower {
             let hit: SeenInstallation = clone(s)
             return Some(take hit)
         }
@@ -390,7 +390,7 @@ pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Res
             f.default_branch, BRANCH_NAME_MAX) {
             continue
         }
-        let full = std.string.to_lower("\(f.owner)/\(f.name)")
+        let full = lowercase("\(f.owner)/\(f.name)")
         let mut twice = false
         for n in names {
             if n == full {
@@ -406,17 +406,17 @@ pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Res
             private_repo: f.private_repo, default_branch: Some(clone(f.default_branch)),
             updated_ms: Some(f.updated_ms)))
     }
-    let needle = std.string.to_lower(std.string.trim(input.query))
-    let owner = std.string.to_lower(input.account.login)
+    let needle = lowercase(std.string.trim(input.query))
+    let owner = lowercase(input.account.login)
     for pair in member_repos(tx, t, input.uid, input.email)? {
-        if std.string.to_lower(pair.1.owner) != owner {
+        if lowercase(pair.1.owner) != owner {
             continue
         }
-        if string.byte_len(needle) > 0 && !std.string.contains(std.string.to_lower(pair.1.name),
+        if string.byte_len(needle) > 0 && !std.string.contains(lowercase(pair.1.name),
             needle) {
             continue
         }
-        let full = std.string.to_lower("\(pair.1.owner)/\(pair.1.name)")
+        let full = lowercase("\(pair.1.owner)/\(pair.1.name)")
         let mut twice = false
         for n in names {
             if n == full {

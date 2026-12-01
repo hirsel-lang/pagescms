@@ -13,6 +13,10 @@
 /// A session lasts 7 days from creation (§3.3; renewal is deviation P9).
 pub const SESSION_MS: u64 = 604800000
 
+/// The `lifetime_ms` every `auth.create` takes: no renewal keeps a session past 90 days from
+/// its creation (DESIGN.md §3.3).
+pub const SESSION_LIFETIME_MS: u64 = 7776000000
+
 /// Unlink and account deletion need a session younger than this (§3.2, §3.6).
 pub const FRESH_MS: u64 = 86400000
 
@@ -202,7 +206,7 @@ pub type IdentityFault = Store(store.Error) | Auth(iface.AuthError) | Refused(if
 // ---- Email and the allowlist (§3.3, §3.5) ---------------------------------------------------
 /// The trimmed, lowercased address, or `None` when it is not one.
 pub fn email_of(raw: String) -> Option[iface.Email] {
-    let lower = string.to_lower(string.trim(raw))
+    let lower = lowercase(string.trim(raw))
     let n = string.byte_len(lower)
     if n < 3 || n > 320 || string.contains(lower, " ") {
         return None
@@ -225,11 +229,11 @@ fn domain_of(email: iface.Email) -> String {
     }
 }
 
-fn compile(pattern: String) -> Option[std.regex.Regex] {
+fn compile(pattern: String) -> Option[regex.Regex] {
     let mut whole = string.from("(?i)^(?:")
     string.push(mut whole, pattern)
     string.push(mut whole, ")$")
-    match std.regex.new(whole) {
+    match regex.new(whole) {
         Ok(take re) => Some(take re),
         Error(_) => None,
     }
@@ -239,8 +243,8 @@ fn pattern_matches(pattern: String, text: String) -> bool {
     let Some(re) = compile(pattern) else {
         return false
     }
-    let mut cache = std.regex.cache(re, 1048576)
-    std.regex.is_match(re, mut cache, text, 0)
+    let mut cache = regex.cache(re, 1048576)
+    regex.is_match(re, mut cache, text, 0)
 }
 
 /// Upstream's `isEmailAllowed`: with no rule everyone may sign in; otherwise one rule must
@@ -1042,7 +1046,7 @@ pub type AllowAdd: codec + send {
 }
 
 /// Upstream's `allowlistRuleSchema`: the stored value, or `None` for an invalid rule. A
-/// pattern must compile in `std.regex`, which has no look-around or back-reference (P3).
+/// pattern must compile in `hirsel.ai/regex`, which has no look-around or back-reference (P3).
 pub fn allow_value(kind: AllowKind, raw: String) -> Option[String] {
     let trimmed: String = clone(string.trim(raw))
     let n = string.byte_len(trimmed)
@@ -1055,7 +1059,7 @@ pub fn allow_value(kind: AllowKind, raw: String) -> Option[String] {
             None => None,
         },
         Domain => {
-            let lower = string.to_lower(trimmed)
+            let lower = lowercase(trimmed)
             let bare: String = match string.strip_prefix(lower, "@") {
                 Some(rest) => clone(rest),
                 None => clone(lower),
@@ -1169,11 +1173,11 @@ fn pages_of(total: u64) -> u64 {
 pub fn admin_allowlist(tx: store.Tx, t: IdentityTables, by: iface.Uid, filter: String, page: u64) ->
     Result[AllowPage, IdentityFault] {
     require_admin(tx, t, by)?
-    let needle = string.to_lower(string.trim(filter))
+    let needle = lowercase(string.trim(filter))
     let mut all: List[AllowView] = list.new()
     let mut rows = store.range(tx, t.allow_rules, Unbounded, Unbounded) ?=> Store
     while let Some((k, rule)) = store.next_in(tx, mut rows) ?=> Store {
-        if string.byte_len(needle) == 0 || string.contains(string.to_lower(k.1), needle) {
+        if string.byte_len(needle) == 0 || string.contains(lowercase(k.1), needle) {
             list.push(mut all, AllowView(id: clone(rule.id), kind: k.0, value: clone(k.1),
                 created_ms: rule.created_ms))
         }
@@ -1227,7 +1231,7 @@ pub type AdminUsersAsk: codec + send {
 pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, input: AdminUsersAsk) -> Result[
     AdminUsers, IdentityFault] {
     require_admin(tx, t, input.by)?
-    let needle = string.to_lower(input.search)
+    let needle = lowercase(input.search)
     let mut total = 0u64
     let mut hits: List[(iface.Uid, iface.UserRow)] = list.new()
     {
@@ -1235,10 +1239,10 @@ pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, input: AdminUse
         while let Some((uid, user)) = store.next_in(tx, mut rows) ?=> Store {
             total = total + 1
             let login = match user.github_login {
-                Some(l) => string.to_lower(l),
+                Some(l) => lowercase(l),
                 None => string.new(),
             }
-            if string.byte_len(needle) == 0 || string.contains(string.to_lower(user.name),
+            if string.byte_len(needle) == 0 || string.contains(lowercase(user.name),
                 needle) || string.contains(user.email.lower, needle) || string.contains(login,
                 needle) {
                 list.push(mut hits, (clone(uid), clone(user)))
@@ -1369,8 +1373,8 @@ pub type IdentityTicket: codec + send = Forget(iface.DirOp, iface.RepoId) | Exch
 pub fn ticket_of(body: IdentityTicket) -> iface.Ticket {
     let mut raw: Bytes = list.new()
     list.push(mut raw, 73u8)
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[IdentityTicket]), body,
-        mut raw))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[IdentityTicket]), mut raw,
+        body))
     iface.Ticket(raw: take raw)
 }
 
@@ -1468,7 +1472,7 @@ pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Del
     }
     let mut user = user_edit(tx, t, input.uid)?
     let email: iface.Email = clone(user.email)
-    if string.to_lower(string.trim(input.email)) != email.lower {
+    if lowercase(string.trim(input.email)) != email.lower {
         return Error(Refused(Invalid("Enter your account email to confirm deletion.")))
     }
     if now_ms - meta.created_ms >= FRESH_MS {
@@ -1881,4 +1885,12 @@ pub fn identity_sweep(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: (
         let _ = store.delete(mut tx, t.http_rate, (clone(k.0), clone(k.1), k.2)) ?=> Store
     }
     Ok(list.new())
+}
+
+
+/// `s` in Unicode lowercase (std writes case maps into a sink).
+fn lowercase(s: String) -> String {
+    let mut out = string.new()
+    std.string.push_lower(mut out, s)
+    out
 }

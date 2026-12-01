@@ -88,3 +88,11 @@ pub type RepoOut: send {
 
 /// `Unlanded` names an entry point no kernel has yet: the laws that need it are red.
 pub type PortError: send = Refused(iface.Refusal) | Store(store.Error) | Unlanded(String)
+
+
+/// `s` in Unicode lowercase (std writes case maps into a sink).
+fn lowercase(s: String) -> String {
+    let mut out = string.new()
+    std.string.push_lower(mut out, s)
+    out
+}

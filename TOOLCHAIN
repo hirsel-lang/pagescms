@@ -1,7 +1,9 @@
-Shared Hirsel toolchain bundle for HIRSEL-PIN on the lane host (Buck2 //:hirsel-toolchain, Kiln RE):
-  /workspace/code/pagescms-toolchain/5479a2c2/
+Shared Hirsel toolchain bundle for HIRSEL-PIN on the lane host (Buck2 on Kiln RE, assembled):
+  /workspace/code/pagescms-toolchain/73faa538/
+Built as `buck2 build //:hirsel-toolchain-base //:toolchain-packages`: base.tar unpacked, then every
+packages/*.hpkg copied into core-packages/. `//:hirsel-toolchain` itself was red at the pin
+(platform_main over the 2G compiler cap); the base bundle has no libexec helpers, and neither
+`hirsel test` nor `hirsel dev` needs them.
 /workspace/code/pagescms-toolchain/CURRENT holds the path of its `hirsel` binary:
   export HIRSEL=$(cat /workspace/code/pagescms-toolchain/CURRENT)
-The pin is the parent of 1998a5e5: no later origin/main commit builds the toolchain on 2026-12-01
-(core/programs/platform/platform-classes.hirsel calls std.base32.encode, removed by c9696445).
 A pin bump rebuilds the bundle into a new <sha8>/ directory and rewrites CURRENT.

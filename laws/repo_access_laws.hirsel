@@ -661,7 +661,7 @@ fn ra_role_agrees(mut db: store.Db, t: Tables, who: String, config: iface.Config
         Write, "images", "static/b.png")) && p.media.replace == m_can(role, Media(Replace, "images",
         "static/a.png")) && p.media.rename == m_can(role, MediaMove("images", "static/a.png",
         "static/c.png")) && p.media.delete == m_can(role, Media(Delete, "images", "static/a.png"))
-        && string.join(p.runnable, " ") == runnable
+        && ra_join(p.runnable, " ") == runnable
     if !same {
         ra_role_fail("the shell's permissions differ from the decisions", at, 0)
     }
@@ -697,4 +697,10 @@ fn role_is_the_capability_set() -> Result[(), store.Error] waits {
         i += 1
     }
     Ok(())
+}
+
+fn ra_join(parts: List[String], sep: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, parts, sep)
+    out
 }

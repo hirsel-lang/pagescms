@@ -162,7 +162,9 @@ pub fn parent_and_leaf(path: String) -> Result[(String, String), iface.Refusal] 
         list.push(mut parent, string.from(segs[i]))
         i += 1
     }
-    Ok((string.join(parent, "/"), string.from(segs[n - 1])))
+    let mut parent_path = string.new()
+    string.join(mut parent_path, parent, "/")
+    Ok((parent_path, string.from(segs[n - 1])))
 }
 
 // ---- collection, media, references --------------------------------------------------------

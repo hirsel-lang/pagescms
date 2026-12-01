@@ -63,7 +63,8 @@ fn shape_of(path: String, ver: u64) -> Shape {
 
 fn title_of(ver: u64) -> Option[String] {
     if ver >= FAT {
-        let mut long = std.string.repeat("F", 150)
+        let mut long = string.new()
+        string.push_repeat(mut long, "F", 150)
         string.push_u64(mut long, ver % 3)
         return Some(take long)
     }
@@ -130,7 +131,9 @@ fn doc_value(ver: u64, name: String) -> Option[iface.Value] {
         return Some(Text(k_of(ver)))
     }
     if name == "body" && ver >= FAT {
-        return Some(Text(std.string.repeat("b", 3000)))
+        let mut bs = string.new()
+        string.push_repeat(mut bs, "b", 3000)
+        return Some(Text(take bs))
     }
     None
 }
@@ -160,12 +163,12 @@ fn json_of(ver: u64, pad: u64) -> String {
     }
     if ver >= FAT {
         string.push(mut out, "\"body\":\"")
-        string.push(mut out, std.string.repeat("b", 3000))
+        string.push_repeat(mut out, "b", 3000)
         string.push(mut out, "\",")
     }
     if pad > 0 {
         string.push(mut out, "\"pad\":\"")
-        string.push(mut out, std.string.repeat("x", pad))
+        string.push_repeat(mut out, "x", pad)
         string.push(mut out, "\",")
     }
     string.push(mut out, "\"meta\":{\"k\":\"")
@@ -217,7 +220,7 @@ fn sha_text(prefix: String, n: u64) -> String {
     let mut digits = string.new()
     string.push_u64(mut digits, n)
     let mut out = string.from(prefix)
-    string.push(mut out, std.string.repeat("0", 39 - string.byte_len(digits)))
+    string.push_repeat(mut out, "0", 39 - string.byte_len(digits))
     string.push(mut out, digits)
     take out
 }
@@ -612,7 +615,7 @@ fn put_s(mut out: Bytes, s: String) {
 }
 
 fn put_v[V: codec](mut out: Bytes, v: V) -> Result[(), repo_kernel.Fault] {
-    match std.codec.encode((std.codec.of() : std.codec.Codec[V]), v, mut out) {
+    match std.codec.encode((std.codec.of() : std.codec.Codec[V]), mut out, v) {
         Ok(_) => Ok(()),
         Error(_) => Error(Refused(Capacity)),
     }
@@ -884,8 +887,8 @@ fn same_reply(a: iface.RepoReply, b: iface.RepoReply) -> bool {
     let mut x: Bytes = list.new()
     let mut y: Bytes = list.new()
     let codec = (std.codec.of() : std.codec.Codec[iface.RepoReply])
-    let _ = std.codec.encode(codec, a, mut x)
-    let _ = std.codec.encode(codec, b, mut y)
+    let _ = std.codec.encode(codec, mut x, a)
+    let _ = std.codec.encode(codec, mut y, b)
     list.compare_bytes(x, y) == Equal
 }
 
@@ -1612,7 +1615,7 @@ fn page_lines(page: repo_kernel.CollectionPage) -> List[String] {
 
 fn encoded_len[V: codec](v: V) -> u64 {
     let mut out: Bytes = list.new()
-    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[V]), v, mut out)
+    let _ = std.codec.encode((std.codec.of() : std.codec.Codec[V]), mut out, v)
     list.len(out)
 }
 
@@ -1729,7 +1732,7 @@ fn page_is_stable(c: Clock, r: Random) -> Result[(), String] waits {
     list.push(mut w.gh[1], GhFile(path: ".pages.yml", ver: 900))
     for i in 0u64 .. 140 {
         let mut path = string.from("posts/")
-        string.push(mut path, std.string.repeat("p", 1000))
+        string.push_repeat(mut path, "p", 1000)
         string.push_u64(mut path, (i * 13) % 140)
         string.push(mut path, ".json")
         list.push(mut w.gh[1], GhFile(path: take path, ver: FAT + i))

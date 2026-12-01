@@ -192,7 +192,7 @@ pub fn path_segments(path: String) -> Result[List[String], iface.Refusal] {
 /// A repository path in canonical form (no leading, trailing or doubled `/`).
 pub fn canon_path(path: String) -> Result[String, iface.Refusal] {
     let segs = path_segments(path)?
-    Ok(string.join(segs, "/"))
+    Ok(slash_join(segs))
 }
 
 fn join_two(parent: String, child: String) -> String {
@@ -248,7 +248,7 @@ pub fn extension(path: String) -> String {
     let Some(dot) = last_dot(name) else {
         return string.new()
     }
-    string.to_lower(string.slice(name, dot + 1, string.byte_len(name)))
+    lowercase(string.slice(name, dot + 1, string.byte_len(name)))
 }
 
 // ---- Content ---------------------------------------------------------------------------------
@@ -377,7 +377,7 @@ fn localized(item: iface.ContentItem, i18n: iface.ContentI18n, rule: iface.I18nP
                 list.push(mut out, string.from(segs[i]))
                 i += 1
             }
-            Ok(string.join(out, "/"))
+            Ok(slash_join(out))
         },
     }
 }
@@ -450,7 +450,7 @@ fn strip_locale(rule: iface.I18nPath, root: String, physical: String, code: Stri
             if list.len(out) == 0 {
                 return Ok(None)
             }
-            Ok(Some(string.join(out, "/")))
+            Ok(Some(slash_join(out)))
         },
     }
 }
@@ -672,7 +672,7 @@ fn decide_folder(item: iface.ContentItem, parent: String, folder: String) -> Res
     if list.len(segs) == 0 || has_gitkeep(segs) {
         return Error(invalid("Folder name is invalid"))
     }
-    let made = collection_folder(item, join_two(base, string.join(segs, "/")))?
+    let made = collection_folder(item, join_two(base, slash_join(segs)))?
     Ok(Allowed(path: take made, dest: None))
 }
 
@@ -708,7 +708,7 @@ fn extension_allowed(root: iface.MediaRoot, path: String) -> bool {
 pub fn extension_in(allowed: List[String], path: String) -> bool {
     let ext = extension(path)
     for a in allowed {
-        if string.to_lower(a) == ext {
+        if lowercase(a) == ext {
             return true
         }
     }
@@ -756,7 +756,7 @@ fn decide_media_folder(root: iface.MediaRoot, parent: String, folder: String) ->
     if list.len(segs) == 0 || has_gitkeep(segs) {
         return Error(invalid("Media folder name is invalid"))
     }
-    let made = media_path(root, join_two(base, string.join(segs, "/")))?
+    let made = media_path(root, join_two(base, slash_join(segs)))?
     Ok(Allowed(path: take made, dest: None))
 }
 
@@ -807,4 +807,19 @@ pub fn decide(config: Option[iface.Config], can: Can, ask: Ask) -> Result[Allowe
         },
         _ => Ok(Allowed(path: string.new(), dest: None)),
     }
+}
+
+
+/// `s` in Unicode lowercase (std writes case maps into a sink).
+fn lowercase(s: String) -> String {
+    let mut out = string.new()
+    std.string.push_lower(mut out, s)
+    out
+}
+
+/// Path segments joined with `/`.
+fn slash_join(segs: List[String]) -> String {
+    let mut out = string.new()
+    string.join(mut out, segs, "/")
+    out
 }

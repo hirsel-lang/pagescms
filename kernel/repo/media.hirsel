@@ -220,7 +220,9 @@ pub fn commit_author(settings: iface.Commit, local: iface.Commit, who: Who) -> i
 /// dropped, lowercased, every run of anything but `a-z0-9` one `-`, no `-` at either end, and
 /// `file` when nothing is left.
 fn md_safe_stem(stem: String) -> String {
-    let spread = string.to_lower(string.normalize(stem, NFKD))
+    let mut spread = string.new()
+    string.push_normalized(mut spread, stem, NFKD)
+    string.make_ascii_lower(mut spread)
     let raw = string.as_bytes(spread)
     let n = list.len(raw)
     let mut out = string.new()
@@ -282,11 +284,13 @@ pub fn upload_name(name: String, rule: iface.Rename, upload_key: Option[String])
                     list.push(mut head, octet)
                 }
             }
-            std.hex.encode(head)
+            let mut text = string.new()
+            std.hex.encode(mut text, head)
+            text
         },
         _ => md_safe_stem(string.slice(name, 0, cut)),
     }
-    string.push(mut out, string.to_lower(string.slice(name, cut, string.byte_len(name))))
+    string.push(mut out, lowercase(string.slice(name, cut, string.byte_len(name))))
     Ok(take out)
 }
 

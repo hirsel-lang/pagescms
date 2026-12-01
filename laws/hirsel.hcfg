@@ -1,6 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/pagescms/laws",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
     charge: ChargeV1,
     sources: [("sim.hirsel", "laws"), ("port.hirsel", "laws"), ("kernels.hirsel", "laws"), ("executor.hirsel", "laws"), ("models/github.hirsel", "laws")],
     dependencies: [

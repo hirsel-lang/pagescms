@@ -3,7 +3,9 @@
 /// The `kid` of a Directory key that arrives without one (the seed's `genesis_key`): the key
 /// itself in lowercase hex.
 pub fn key_id(key: Bytes) -> String {
-    std.hex.encode(key)
+    let mut text = string.new()
+    std.hex.encode(mut text, key)
+    text
 }
 
 /// Every process start, with the seed the host grants. On an empty store this is genesis:
@@ -86,8 +88,8 @@ pub fn rotate_keys(mut tx: store.Tx, t: DraftTables, keyset: iface.KeySet, signa
         return refuse(Unavailable(string.from("The repository has not started.")))
     }
     let mut message: Bytes = list.new()
-    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[iface.KeySet]), keyset,
-        mut message) {
+    if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[iface.KeySet]), mut message,
+        keyset) {
         return refuse(Invalid(string.from("The key set cannot be encoded.")))
     }
     if !id_signed(held, message, signature) {

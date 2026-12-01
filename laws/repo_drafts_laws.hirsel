@@ -1674,10 +1674,11 @@ const RF_GENESIS_PUBLIC: String =
     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 
 fn rf_unhex(s: String) -> Bytes {
-    match std.hex.decode(string.as_bytes(s)) {
-        Some(take b) => take b,
-        None => list.new(),
+    let mut out: Bytes = list.new()
+    if !std.hex.decode(mut out, string.as_bytes(s)) {
+        return list.new()
     }
+    take out
 }
 
 /// The key set a rotation names: the Directory's issuer and one new key.
@@ -1691,7 +1692,7 @@ fn rf_next_keys(version: u64) -> iface.KeySet {
 fn rf_sign_keys(r: Random, version: u64) -> Bytes {
     let mut message: Bytes = list.new()
     if let Error(_) = std.codec.encode((std.codec.of() : std.codec.Codec[iface.KeySet]),
-        rf_next_keys(version), mut message) {
+        mut message, rf_next_keys(version)) {
         return list.new()
     }
     let mut sig: Bytes = list.with_capacity(64)
@@ -2325,10 +2326,10 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Faul
     let member = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(1), rd_branch())?
     let manager = repo_kernel.shell(tx, t.k, image, RF_T + 50, rd_uid_of(0), rd_branch())?
     let uploads_only = !member.permissions.manage && member.permissions.media.write &&
-        !member.permissions.media.replace && !member.permissions.entry.update && string.join(
+        !member.permissions.media.replace && !member.permissions.entry.update && rd_join(
         member.permissions.runnable, " ") == "rebuild"
     let everything = manager.permissions.manage && manager.permissions.media.replace &&
-        manager.permissions.entry.update && string.join(manager.permissions.runnable, " ")
+        manager.permissions.entry.update && rd_join(manager.permissions.runnable, " ")
         == "deploy rebuild"
     if !uploads_only || !everything {
         return Ok("the shell does not report the capability set of the caller's own role")
@@ -2757,4 +2758,10 @@ fn action_inputs_take_defaults_and_refuse_bad_values() -> Result[(), String] {
         return Error(string.from("a select value outside its options was dispatched"))
     }
     Ok(())
+}
+
+fn rd_join(parts: List[String], sep: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, parts, sep)
+    out
 }

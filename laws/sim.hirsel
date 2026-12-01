@@ -80,14 +80,14 @@ fn drawn_text(mut g: Rng, alphabet: String, count: u64) -> String {
 
 fn encoded_seed(seed: iface.Seed) -> Bytes {
     let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Seed]), seed, mut raw))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Seed]), mut raw, seed))
     take raw
 }
 
 fn encoded_item(item: iface.DirectoryItem) -> Bytes {
     let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.DirectoryItem]), item,
-        mut raw))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.DirectoryItem]), mut raw,
+        item))
     take raw
 }
 

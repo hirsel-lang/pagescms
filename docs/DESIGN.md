@@ -95,7 +95,7 @@ Each decision names the /wholehog end-state, what was chosen, and how reversible
 | **D8** | **Eager, bounded mirror.** On first open and on each push the Directory executor syncs the tree and the text of files under the roots `.pages.yml` names. Upstream's lazy per-directory cache database is deleted. | The lazy cache was the answer to request/response. A live view needs the rows. | Reversible. |
 | **D9** | **`.pages.yml` policy is parsed into a typed `Config` once per `(branch, sha)`.** Kernels take `Config`, never YAML. | Only one small package depends on `hirsel.ai/yaml`, so the registry publish backlog (§6.1) gates one lane instead of the kernel. | Reversible. |
 | **D10** | **The deployment plugin system is deleted** (`pagescms.config.ts`, `/api/plugins/*`, external media providers and their upload tickets, the Cloudflare email plugin). Resend is built in; SMTP is a package gap (§7.1 G3). | Plugins are composed at build time from TypeScript server modules that no longer exist. | Reversible only by designing a Hirsel plugin seam. Outward-facing for self-hosters who use an external media provider: listed for Sam in §7.2. |
-| **D11** | **Sign-in allowlist `pattern` rules use the `std.regex` dialect** (Rust `regex-syntax`: no look-around, no back-references [V `core/std/regex.hirsel:1-13`]). A rule that does not compile is refused when the admin adds it. | Linear-time matching makes upstream's `safe-regex2` check unnecessary. | A deviation for patterns that used look-around (§3.9). |
+| **D11** | **Sign-in allowlist `pattern` rules use the `hirsel.ai/regex` dialect** (`github:hirsel-lang/regex` at `96bc5273`, Rust `regex-syntax`: no look-around, no back-references). A rule that does not compile is refused when the admin adds it. | Linear-time matching makes upstream's `safe-regex2` check unnecessary. | A deviation for patterns that used look-around (§3.9). |
 | **D12** | **Repository deletion wipes the Repo's own rows** (`purge` entry) and leaves the catalog entry `Keep`. | `retire: Delete` is refused today pending Sam's F1 ruling [S]. Purging rows meets upstream's privacy behaviour without it. | Reversible; when F1 lands, `places.remove` replaces the tombstone. |
 
 ### 2.3 Topology
@@ -797,7 +797,7 @@ it could move into `auth` later.
 |---|---|---|
 | P1 | Worst-case revocation of an open repository tab is 300 s (upstream 60 s); the normal case is under a second | Bounded, tunable |
 | P2 | Account deletion is a resumable operation across Places, not one transaction | Same end state |
-| P3 | Allowlist `pattern` uses the `std.regex` dialect; look-around and back-references are refused when the rule is added | Narrower syntax, no ReDoS |
+| P3 | Allowlist `pattern` uses the `hirsel.ai/regex` dialect; look-around and back-references are refused when the rule is added | Narrower syntax, no ReDoS |
 | P4 | A text file above 512 KiB is read-only in the CMS | Narrower |
 | P5 | CSRF check requires `Origin` and `Sec-Fetch-Site` on mutations | Stricter |
 | P6 | PKCS#1 keys are converted once at provisioning | Operator step |
@@ -1408,7 +1408,7 @@ Wave 1.
 | U8 | The wiring of `auth.revoke_and_notify` / `auth.invalidate` / `auth.monitor` across two Places. The functions exist [V]; the design also pushes `Repo.revoke`, which does not depend on them | Lane S1 |
 | ~~U9~~ | **Closed [V] by W0-d, 2026-12-01: no.** Neither upstream nor Better Auth refreshes GitHub user tokens in upstream's setup. Tokens are overwritten at each GitHub sign-in, and an expired token gives "GitHub credentials have expired. Reconnect GitHub." The port matches and drops the unread refresh columns (§3.4 Tokens) | §3.10 G1–G3 |
 | U10 | `src/routes/github.$owner.$repo.$branch.$page.tsx` was not read | F2 |
-| U11 | **Settled by W0-a.** `HIRSEL-PIN` is `5479a2c2` (parent of `1998a5e5`), 33 commits *before* `28422f41`: no later `origin/main` commit builds the toolchain on 2026-12-01 (`platform-classes.hirsel:142` calls `std.base32.encode`, removed by `c9696445`). Drift of the cited files between the pin and `28422f41`: `std/assets.hirsel` and `runner-operate-http.hirsel` identical; `runner.hirsel` lines 117–139 identical, later hunks only (at the pin `std.hex.encode` returns a `String`, the out-parameter form comes later; `runner.main` still exists at the pin and is deleted later); `auth` differs only in its laws (same `std.hex.decode` change). Between `28422f41` and `9d5e002a` none of these files changed. Code against the pin uses the pin's `std.hex` signatures and omits `min_hirsel` (unknown field at the pin) | Re-check at the next pin bump |
+| U11 | **Re-checked at the pin bump to `73faa538` (2026-12-01).** `HIRSEL-PIN` is `73faa538`, built as `//:hirsel-toolchain-base` plus `//:toolchain-packages` (see `TOOLCHAIN`); it contains `28422f41`, `9d5e002a`, `765bc495` and Runtime 9012 slice 2 `49f5c208`. Drift that code against the pin follows: `min_hirsel` is required (`"0.4.4"`); `std.hex.encode`, `std.string.join` and `std.codec.encode` write into a `mut out` argument; `runner.main` and `PlaceConfig.on_migrate` are gone and `PlaceConfig.http` is new; `std.regex` is no longer in `std`, so `kernel/directory` binds `github:hirsel-lang/regex` at `96bc5273`; `auth.create` takes `lifetime_ms`. `std/assets.hirsel` and `runner-operate-http.hirsel` still exist at the pin | Re-check at the next pin bump |
 | U12 | `@hirsel/react` published to npm | F1 |
 | U13 | Upstream files not read in full: `github/webhook.ts` (1,013 lines), `access/policy.ts`, `cache/*`, `actions/actions.ts`, `content/entry-editor.ts`. The kernels' behaviour for these comes from the upstream documentation and tests during K3–K5 | The lane that ports each |
 
@@ -1423,21 +1423,27 @@ command shape and what it printed. Gaps are named H*n* (Hirsel upstream, with th
 orchestrator) or P*n* (pagescms, user space).
 
 **S1 (U2): one Place cannot serve wire and raw HTTP routes on the pin.**
-- Evidence: `hirsel new s1 --place`, `hirsel dev . -- --origin '{origin}'`, then `curl`
-  against the printed address. `GET /` 200 `text/html`, `GET /app.js` 200,
+- Evidence at `5479a2c2`: `hirsel new s1 --place`, `hirsel dev . -- --origin '{origin}'`,
+  then `curl` against the printed address. `GET /` 200 `text/html`, `GET /app.js` 200,
   `GET /hirsel/status` 200, WebSocket upgrade on `/hirsel` answered; `GET /api/x` and
-  `POST /api/x` 404. In source, the wire listener's route table is `/hirsel`,
-  `/hirsel/status` and the `WireConfig.site` files; `runner.PlaceConfig` has no route
-  field, and `HttpPlaceConfig` has routes but no wire.
+  `POST /api/x` 404. `runner.PlaceConfig` had no route field.
+- Re-run at `73faa538` (2026-12-01): the same Place with `PlaceConfig.http =
+  Some(PlaceHttp)` and a raw `GET`/`POST /api/x` route never starts under `hirsel dev`:
+  `Capacity(requested: 425161590, available: 425031007) at runner.hirsel:541` (the
+  serving task's reserve), a constant shortfall of about 130 KB whatever `server_bytes`,
+  `state_bytes`, the socket caps, `max_sessions` or `root_limit` are. With `http: None`
+  the same Place serves wire and site files as before. The runner law
+  `one_origin_serves_app_route_and_wire`, which passes, starts its Place through
+  `runner.fixture` rather than the `hirsel dev` launch path.
 - What works today: wire plus static files from one Place, through
   `session.site = Some(std.wsock.Site(dir, find, sdk))`. `std.assets` is an HTTP router
   handler, so it waits on the same change.
-- **H1 (Runtime, lane 9012 front-place-route, slice 2):** `PlaceConfig.http` with a raw
-  route table per Place. Slice 1 (`/place/<key>/hirsel*` in the launcher Front) is in the
-  pin; slice 2 is in progress and not landed. Until it lands, a Place that needs raw
+- **H1 (Runtime, lane 9012):** `PlaceConfig.http` is in the pin but a Place that uses it
+  fails at start under `hirsel dev` (above). Until that is fixed, a Place that needs raw
   routes (OAuth callbacks, the webhook, media bytes) is a second, HTTP-only Place.
 
 **S2 (U3): rows pass; one view image is capped at 220,904 B.**
+- Re-run at `73faa538` (2026-12-01): every view row of the table below is unchanged.
 - Evidence: `hirsel test . --test-timeout 300 --rerun --json` on a fixture Place with
   `runner.wire_defaults` and `store.default_settings()`, a `Table[u64, Bytes]`, and a raw
   `runner.wire_client` reader for the `Ended` outcomes.
@@ -1447,7 +1453,7 @@ orchestrator) or P*n* (pagescms, user space).
 | Write one 64 KiB row, view it | `Returned(Ok)`, view `Complete` |
 | View of one row, 220,000 B / 230,000 B | pass / `Refused(Budget(requested 230030, available 220904))` |
 | View of 3 × 64 KiB / 4 × 64 KiB / 8 × 64 KiB (512 KiB) | pass / refused / `Refused(Budget(requested 524528, available 220904))` |
-| Call argument of 64 KiB / 128 KiB / 262,000 B | pass; 262,090 B and above closes the connection |
+| Call argument of 64 KiB / 128 KiB / 262,000 B | pass / pass / pass at `5479a2c2`, `Failed(OutOfBytes(requested 393216, available 327768))` at `73faa538`; 262,090 B and above closes the connection |
 | 10,000-row scan (256 B rows) in a `transact` entry | pass; least step bound 769,061 (about 77 per row) against `DEFAULT_STEPS` 2^30 |
 | The same scan in a query with byte bound 1 MiB | `Failed(OutOfBytes(requested 917504, available 327168))` |
 | Query registered with byte bound 8 MiB | `Refused(Budget(requested …, available 1670752))` |
@@ -1517,12 +1523,11 @@ orchestrator) or P*n* (pagescms, user space).
   64 KiB with a fixed `Content-Length`, over verified TLS with a protected bearer header.
   The loopback sink answered 201, counted 28,311,552 bytes, and its SHA-256 equals the
   value computed independently of the program.
-- The pin has the connection-level API only: `std.http_client.https` (or `open_tls`),
-  `start` with `body: Fixed(n)`, `write`, `finish_request`, `head`, `read`. The pooled
-  `std.http_client.upload` / `upload_write` / `upload_finish` arrive with `765bc495`,
-  after the pin.
-- **P4 (pagescms):** media upload uses the connection-level calls until the pin moves.
-- **H2 (Hirsel main):** `origin/main` does not build a toolchain from `9d5e002a` to
-  `921ecc94` (`buck2 build //:hirsel-toolchain`: `platform-classes.hirsel:142`, `LANG-7 name
-  std.base32.encode was not found`), so the pin cannot move to `765bc495` or anything
-  later (U11).
+- At `5479a2c2` only the connection-level API existed: `std.http_client.https` (or
+  `open_tls`), `start` with `body: Fixed(n)`, `write`, `finish_request`, `head`, `read`.
+  The pooled `std.http_client.upload` / `upload_write` / `upload_finish` (`765bc495`) are
+  in the `73faa538` pin.
+- **P4 (pagescms):** media upload may use the pooled `upload` calls.
+- **H2 (Hirsel main), closed by the `73faa538` pin:** `//:hirsel-toolchain` itself is
+  still red there (platform_main over the compiler cap), so the bundle is the base
+  toolchain plus packages (`TOOLCHAIN`).

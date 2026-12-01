@@ -11,7 +11,7 @@ edges = ["hirsel.ai/pagescms/iface@1", "std@1"]
 id = "hirsel.ai/pagescms/directory_kernel@1"
 version = "1.0.0"
 source = "member:kernel/directory"
-edges = ["hirsel.ai/pagescms/github@1", "hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
+edges = ["hirsel.ai/pagescms/github@1", "hirsel.ai/pagescms/iface@1", "hirsel.ai/regex@1", "std@1", "store@1"]
 
 [[package]]
 id = "hirsel.ai/pagescms/github@1"
@@ -42,6 +42,13 @@ id = "hirsel.ai/pagescms/repo_kernel@1"
 version = "1.0.0"
 source = "member:kernel/repo"
 edges = ["hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/regex@1"
+version = "1.0.0"
+root = "sha256:7b4aaace9c127f04fe3d71320a649b62090a180663f4fc81cbb472b5e9967dd5"
+source = "git:https://github.com/hirsel-lang/regex#96bc5273135fd58b674a4ae5d3aba0a47f15b668"
+edges = ["std@1"]
 
 [[package]]
 id = "std@1"

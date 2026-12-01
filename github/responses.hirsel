@@ -156,7 +156,11 @@ fn base64_bytes(text: String) -> Option[Bytes] {
             list.push(mut packed, b)
         }
     }
-    std.base64.decode(packed)
+    let mut out: Bytes = list.new()
+    if !std.base64.decode(mut out, packed) {
+        return None
+    }
+    Some(take out)
 }
 
 // ---- The signed-in user -----------------------------------------------------------------------

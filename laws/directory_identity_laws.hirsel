@@ -358,7 +358,7 @@ type K1Sent = Mailed(Bytes) | Silent | Limited | Broken
 /// Asks for a sign-in code. `Mailed` carries the code of the mail.
 fn k1_send(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, typed: String,
     fresh: Bytes) -> K1Sent waits {
-    let ask = directory_kernel.OtpSend(email: clone(typed), rate_key: k1_bytes(string.to_lower(
+    let ask = directory_kernel.OtpSend(email: clone(typed), rate_key: k1_bytes(lowercase(
         typed)), fresh_sealed: clone(fresh), locale: "en", ticket: iface.Ticket(raw: k1_bytes(
         "mail")))
     match k1_run(mut db, t, now_ms, Send(take ask)) {

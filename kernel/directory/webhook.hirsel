@@ -137,8 +137,8 @@ fn distinct(take paths: List[String]) -> List[String] {
 
 fn encoded_len(event: iface.Event) -> u64 {
     let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Event]), event,
-        mut raw))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[iface.Event]), mut raw,
+        event))
     list.len(raw)
 }
 

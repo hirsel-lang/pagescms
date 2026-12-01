@@ -58,7 +58,7 @@ fn granted_ticket(req: u64, asked: u8) -> iface.Ticket {
     let mut raw: Bytes = list.new()
     list.push(mut raw, TICKET_GRANTED)
     list.push(mut raw, asked)
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[u64]), req, mut raw))
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[u64]), mut raw, req))
     iface.Ticket(raw: take raw)
 }
 

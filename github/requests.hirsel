@@ -289,7 +289,7 @@ pub fn put_file(cred: iface.Cred, target: Target, path: String, branch: String, 
     data: Bytes, base: Option[iface.Sha], author: iface.Author) -> iface.GitHubRequest {
     let mut body = string.from("{")
     member(mut body, "message", message)
-    member(mut body, "content", std.base64.encode_string(data))
+    member(mut body, "content", base64_text(data))
     member(mut body, "branch", branch)
     if let Some(sha) = base {
         member(mut body, "sha", sha.hex)
@@ -320,7 +320,7 @@ pub fn create_blob(cred: iface.Cred, target: Target, data: Bytes) -> iface.GitHu
     let mut path = root(target)
     string.push(mut path, "/git/blobs")
     let mut body = string.from("{")
-    member(mut body, "content", std.base64.encode_string(data))
+    member(mut body, "content", base64_text(data))
     member(mut body, "encoding", "base64")
     string.push(mut body, "}")
     let mut req = request(Post, take path, cred)
@@ -467,4 +467,11 @@ pub fn oauth_token(client_id: String, code: String, verifier: String, redirect_u
     iface.GitHubRequest(host: Web, method: Post, path: string.from("/login/oauth/access_token"),
         query: list.new(), accept: Some(string.from("application/json")), if_none_match: None,
         body: take body, cred: Anonymous)
+}
+
+/// `data` in padded standard base64, the form the contents and blobs APIs take.
+fn base64_text(data: Bytes) -> String {
+    let mut out = string.new()
+    std.base64.encode(mut out, data)
+    out
 }

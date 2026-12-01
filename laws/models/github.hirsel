@@ -500,7 +500,14 @@ fn gh_same(a: Bytes, b: Bytes) -> bool {
 }
 
 fn gh_hex(b: Bytes) -> String {
-    std.hex.encode(std.sha1.hash(b))
+    let digest = std.sha1.hash(b)
+    let mut raw: Bytes = list.with_capacity(20u64)
+    for i in 0u64 .. 20u64 {
+        list.push(mut raw, digest[i])
+    }
+    let mut text = string.new()
+    std.hex.encode(mut text, raw)
+    text
 }
 
 fn gh_blob_sha(data: Bytes) -> String {
@@ -1030,7 +1037,8 @@ fn gh_date(ms: u64) -> String {
 
 /// Base64 in 60-character lines, as the contents and blob endpoints print it.
 fn gh_base64(data: Bytes) -> String {
-    let flat = std.base64.encode_string(data)
+    let mut flat = string.new()
+    std.base64.encode(mut flat, data)
     let mut out = string.new()
     let n = string.byte_len(flat)
     let mut at: u64 = 0
@@ -1461,14 +1469,14 @@ fn gh_search(m: GitHub, req: iface.GitHubRequest, who: GhWho) -> iface.GitHubRes
         } else if let Some(name) = std.string.strip_prefix(word, "org:") {
             owner = string.from(name)
         } else if !std.string.contains(word, ":") && string.byte_len(keyword) == 0 {
-            keyword = std.string.to_lower(word)
+            keyword = lowercase(word)
         }
     }
     let (lo, hi) = gh_page(req)
     let mut seen: u64 = 0
     let mut items = string.from("[")
     for repo in m.repos {
-        if !gh_reads(m, who, repo) || !std.string.contains(std.string.to_lower(repo.name),
+        if !gh_reads(m, who, repo) || !std.string.contains(lowercase(repo.name),
             keyword) {
             continue
         }
@@ -1802,7 +1810,7 @@ fn gh_contents(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho,
         }
         given = gh_text_at(doc, "/sha")
         if let Some(text) = gh_text_at(doc, "/content") {
-            data = std.base64.decode(string.as_bytes(std.string.replace(text, "\n", "")))
+            data = gh_unbase64(text)
         }
         if let Some(text) = gh_text_at(doc, "/committer/name") {
             author = take text
@@ -2018,7 +2026,7 @@ fn gh_git(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho, ri: 
             }
             data = match gh_text_at(doc, "/encoding") {
                 Some(encoding) => if encoding == "base64" {
-                    std.base64.decode(string.as_bytes(std.string.replace(text, "\n", "")))
+                    gh_unbase64(text)
                 } else {
                     Some(string.into_bytes(take text))
                 },
@@ -2358,4 +2366,15 @@ fn gh_generate(mut m: GitHub, now_ms: u64, req: iface.GitHubRequest, who: GhWho,
     let mut out = string.new()
     gh_repo_json(mut out, m, who, m.repos[created])
     gh_resp(201, take out)
+}
+
+/// The bytes of base64 text the API wraps at 60 characters; None when it is not base64.
+fn gh_unbase64(text: String) -> Option[Bytes] {
+    let mut flat = string.new()
+    std.string.push_replaced(mut flat, text, "\n", "")
+    let mut out: Bytes = list.new()
+    if !std.base64.decode(mut out, string.as_bytes(flat)) {
+        return None
+    }
+    Some(take out)
 }
