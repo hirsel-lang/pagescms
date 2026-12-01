@@ -2015,7 +2015,81 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, signed: (Bytes, Bytes)) -> Result
         Error(Refused(PermissionDenied(_))) => {},
         _ => return Ok("a key the Repo rotated away still signed the next key set"),
     }
-    Ok(string.new())
+    rf_media_move(mut tx, t)
+}
+
+/// A committed media move: the mirror holds the image as a node with no text, and the node
+/// moves to the new path with its blob. As in Git's tree, the folder it lands in is listed and
+/// the folder it emptied is not.
+fn rf_media_move(mut tx: store.Tx, t: RdSimTables) -> Result[String, repo_kernel.Fault] {
+    let mut items: List[iface.MirrorItem] = list.new()
+    list.push(mut items, rf_node("static/uploads/old/a.png", 60, 4096))
+    rf_patch(mut tx, t, RF_T, 60, None, take items)?
+    let mut files: List[repo_kernel.NewFile] = list.new()
+    list.push(mut files, repo_kernel.NewFile(path: "static/uploads/new/b.png", base: Some(rd_sha_n(
+        60)), change: MoveFrom("static/uploads/old/a.png")))
+    let op = repo_kernel.submit(mut tx, t.k, RF_T, repo_kernel.NewOp(uid: rd_uid_of(0),
+        kind: MediaMove, branch: rd_branch(), message: string.from("Move"), files: take files))?
+    let mut tries: u64 = 0
+    while tries < 8 {
+        tries += 1
+        let got = repo_kernel.claim(mut tx, t.k, RF_T, RD_LEASE_MS)?
+        let work: iface.Work = match got.reply {
+            Work(w) => clone(w),
+            Idle => return Ok("a submitted media move was not handed out"),
+        }
+        let lease: iface.Lease = clone(work.lease)
+        let id: iface.OpId = match work.item {
+            GitHubOp(o) => clone(o),
+            _ => iface.OpId(n: 0),
+        }
+        if id.n == 0 {
+            repo_kernel.complete(mut tx, t.k, RF_T, take lease, Done, repo_kernel.json_fields)?
+            continue
+        }
+        if id.n != op.reply.n {
+            return Ok("a claim handed out another op than the media move")
+        }
+        let mut landed: List[iface.FileSha] = list.new()
+        list.push(mut landed, iface.FileSha(path: "static/uploads/new/b.png", sha: rd_sha_n(60)))
+        repo_kernel.complete(mut tx, t.k, RF_T, take lease, Op(Committed(iface.Committed(
+            commit_sha: rd_sha_n(61), files: take landed))), repo_kernel.json_fields)?
+        let moved = rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), string.from(
+            "static/uploads/new/b.png"))))?
+        let left = rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), string.from(
+            "static/uploads/old/a.png"))))?
+        let landed_dir = rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), string.from(
+            "static/uploads/new"))))?
+        let emptied_dir = rd_sto(store.fetch(tx, t.k.deps.mirror.tree, (rd_branch(), string.from(
+            "static/uploads/old"))))?
+        let verdict: String = match (moved, left) {
+            (Some(row), None) => if rf_sha_is(Some(clone(row.sha)), 60) && row.size == 4096 {
+                string.new()
+            } else {
+                string.from("a moved image's node lost its blob or size")
+            },
+            _ => string.from(
+                "a committed media move did not carry the image's node to its new path"),
+        }
+        if string.byte_len(verdict) > 0 {
+            return Ok(verdict)
+        }
+        let listed = match landed_dir {
+            Some(row) => match row.kind {
+                Dir => true,
+                _ => false
+            },
+            None => false,
+        }
+        if !listed {
+            return Ok("a committed file's new folder is missing from the mirror")
+        }
+        return match emptied_dir {
+            Some(_) => Ok("a folder a move emptied stays in the mirror"),
+            None => Ok(string.new()),
+        }
+    }
+    Ok("a submitted media move was never handed out")
 }
 
 fn rf_inputs() -> List[iface.ActionInputValue] {
@@ -2644,8 +2718,9 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
     }
 }
 
-/// Bug: an upload keeps the browser's file name where the root renames, or ignores the
-/// uploading field's own rename policy; two retries of it
+/// Bug: a committed media move or rename refuses (the image has no mirrored text) or leaves
+/// its node behind, or leaves its new folder unlisted or its emptied folder listed; an upload keeps the browser's file name where the root renames, or ignores
+/// the uploading field's own rename policy; two retries of it
 /// name two paths; a media commit carries the wrong template, an unfilled token or the app as
 /// author where the root says the user; a grant is given for an extension the root forbids or
 /// to a user who was never admitted; a Repo takes a second seed, old facts, or a key set that

@@ -550,7 +550,8 @@ fn ob_mirror_put(mut tx: store.Tx, t: DraftTables, branch: String, path: String,
         path, File), parts: n)
     let held: iface.TreeRow = clone(row)
     st(store.put(mut tx, t.deps.mirror.tree, take k, take held))?
-    derive(mut tx, t.deps.mirror, cfg, branch, path, row, extract)
+    derive(mut tx, t.deps.mirror, cfg, branch, path, row, extract)?
+    place_dirs(mut tx, t.deps.mirror, cfg, branch, path, extract)
 }
 
 fn ob_mirror_remove(mut tx: store.Tx, t: DraftTables, branch: String, path: String) -> Result[(),
@@ -1277,12 +1278,21 @@ fn ob_committed(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.
                 path_removed(mut tx, t, row.branch, f.path)?
             },
             MoveFrom(old) => {
-                if let Some((held, text)) = ob_mirror_text(tx, t, row.branch, old)? {
+                if let Some(held) = st(store.fetch(tx, t.deps.mirror.tree, (string.from(row.branch),
+                    string.from(old))))? {
                     let sha: iface.Sha = match ob_sha_for(ended, f.path) {
                         Some(take s) => take s,
-                        None => clone(held),
+                        None => clone(held.sha),
                     }
-                    ob_mirror_put(mut tx, t, row.branch, f.path, sha, text, extract)?
+                    if held.size > 0 && held.parts == 0 {
+                        // The mirror holds no text of this file (media): its node moves.
+                        let cfg = load_config(tx, t.deps.mirror, row.branch)?
+                        patch_node(mut tx, t.deps.mirror, cfg, row.branch, iface.TreeNode(
+                            path: string.from(f.path), sha: take sha, size: held.size, kind: File),
+                            extract)?
+                    } else if let Some((_, text)) = ob_mirror_text(tx, t, row.branch, old)? {
+                        ob_mirror_put(mut tx, t, row.branch, f.path, sha, text, extract)?
+                    }
                 }
                 ob_mirror_remove(mut tx, t, row.branch, old)?
                 path_moved(mut tx, t, row.branch, old, f.path)?

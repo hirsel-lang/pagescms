@@ -617,7 +617,45 @@ pub fn remove_path(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config],
         let _ = st(store.delete(mut tx, t.tree, key))?
     }
     let _ = st(store.delete(mut tx, t.commit_times, key))?
-    drop_entries(mut tx, t, cfg, branch, path)
+    drop_entries(mut tx, t, cfg, branch, path)?
+    // Git keeps no empty folder: the folder this was the last row of goes too.
+    let dir = parent_of(path)
+    if string.byte_len(dir) == 0 {
+        return Ok(())
+    }
+    let held = {
+        let mut rows = store.lookup_prefix(tx, t.by_parent, (string.from(branch), string.from(dir)),
+            (std.codec.key_of() : std.codec.Key[(String, String)])) ?=> |e| Store(take e)
+        match st(store.next_indexed(mut rows))? {
+            Some(_) => true,
+            None => false,
+        }
+    }
+    if held {
+        return Ok(())
+    }
+    remove_path(mut tx, t, cfg, branch, dir)
+}
+
+/// Gives every folder above `path` its `Dir` row, as Git's tree has one for each folder that
+/// holds anything: a row patched in may be the first of its folder. A new row names no tree
+/// blob; the next sync of the branch gives it Git's.
+fn place_dirs(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], branch: String,
+    path: String, extract: fn(iface.ContentItem, List[String], Bytes) -> Result[List[
+    iface.FieldCell], String]) -> Result[(), Fault] {
+    let mut dir = parent_of(path)
+    while string.byte_len(dir) > 0 {
+        let key = (string.from(branch), string.from(dir))
+        if let Some(_) = st(store.fetch(tx, t.tree, key))? {
+            return Ok(())
+        }
+        let row = iface.TreeRow(sha: iface.Sha(hex: string.new()), size: 0, kind: Dir,
+            area: area_of(cfg, dir, Dir), parts: 0)
+        derive(mut tx, t, cfg, branch, dir, row, extract)?
+        st(store.put(mut tx, t.tree, key, take row))?
+        dir = parent_of(dir)
+    }
+    Ok(())
 }
 
 /// Records that a push whose head commit was made at `commit_ms` named `path` as added or
@@ -910,7 +948,8 @@ fn patch_node(mut tx: store.Tx, t: MirrorTables, cfg: Option[iface.Config], bran
     let row = iface.TreeRow(sha: sha_of(node.sha), size: node.size, kind: clone(node.kind),
         area: take area, parts: parts)
     derive(mut tx, t, cfg, branch, node.path, row, extract)?
-    st(store.put(mut tx, t.tree, key, take row))
+    st(store.put(mut tx, t.tree, key, take row))?
+    place_dirs(mut tx, t, cfg, branch, node.path, extract)
 }
 
 /// Writes one part of a live file's text. The row counts its parts once all of them are there.
