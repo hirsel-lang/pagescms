@@ -1,0 +1,9 @@
+pkg_v1.Package(
+    name: "hirsel.ai/pagescms/iface",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [("iface.hirsel", "iface")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+)

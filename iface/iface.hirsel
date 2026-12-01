@@ -1,0 +1,3 @@
+// Wire types shared by the Directory and Repo Places, their kernels and the laws
+// (docs/DESIGN.md §2.4, §2.5, §2.7). Lane W0-b writes them; every type here crosses a
+// Place boundary, so every one is `codec`.
