@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import { refusalMessage, useDirectoryCall, useDirectoryView } from '#/place'
 import type { AccountSettings, NewTranslations } from '#/place/directory-api'
 import type { Frozen } from '#/place'
@@ -28,9 +28,10 @@ export function editingFrom(
 /**
  * The signed-in user's editing preferences: the live `account_settings` view and
  * `account.preferences`, shown at once and rolled back if the Directory refuses.
- * Directory-scoped: inside a repository page it renders under `<InDirectory>`.
+ * It reads a Directory view, so it runs once directly under the Directory
+ * (`AccountProviders`); everything else reads it with `useAccountPreferences`.
  */
-export function useAccountPreferences() {
+export function useLiveAccountPreferences() {
   const view = useDirectoryView('account_settings', undefined)
   const call = useDirectoryCall('account.preferences')
   const [ready, setReady] = useState(false)
@@ -76,4 +77,19 @@ export function useAccountPreferences() {
       }
     },
   }
+}
+
+export type AccountPreferences = ReturnType<typeof useLiveAccountPreferences>
+
+export const AccountPreferencesContext =
+  createContext<AccountPreferences | null>(null)
+
+/** The signed-in user's editing preferences, on any page, a repository's included. */
+export function useAccountPreferences(): AccountPreferences {
+  const preferences = useContext(AccountPreferencesContext)
+  if (!preferences)
+    throw new Error(
+      'useAccountPreferences needs <AccountProviders> above it',
+    )
+  return preferences
 }

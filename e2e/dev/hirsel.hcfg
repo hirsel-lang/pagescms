@@ -1,0 +1,17 @@
+// The M0 browser gate's Places (docs/DESIGN.md §2.9 "Dev before the harness provider", §6.3).
+// Test-only: nothing here ships. `repo` is a thin dev Repo over `kernel/repo`; `directory` is the
+// smallest Directory the SPA needs to reach a repository route (`me`, `repos.open`). The harness
+// (`e2e/harness`) mints their tokens, plays the Directory side of the Repo's queue against the
+// fake GitHub, and generates the SDK into `web/src/place/sdk/`.
+pkg_v1.Workspace(
+    members: ["repo", "directory", "iface", "kernel/repo"],
+    // The browser's origin is the Vite server that proxies `/hirsel` and `/place/<key>/hirsel`.
+    // `--jwks` names the JWKS file the harness writes into each member's `.e2e/` before dev starts.
+    dev: Some([
+        ("repo", DevPlace(sdk: Some([Ts("sdk/repo")]), arguments: Some([Literal("--origin"),
+            Literal("http://127.0.0.1:5391"), Literal("--jwks"), Literal("jwks.json")]))),
+        ("directory", DevPlace(sdk: Some([Ts("sdk/directory")]), arguments: Some([
+            Literal("--origin"), Literal("http://127.0.0.1:5391"), Literal("--jwks"),
+            Literal("jwks.json")]))),
+    ]),
+)

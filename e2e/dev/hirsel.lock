@@ -1,0 +1,46 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/pagescms/e2e_directory@1"
+version = "1.0.0"
+source = "member:directory"
+edges = ["hirsel.ai/pagescms/iface@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/e2e_repo@1"
+version = "1.0.0"
+source = "member:repo"
+edges = ["hirsel.ai/pagescms/iface@1", "hirsel.ai/pagescms/repo_kernel@1", "jwtbind@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/iface@1"
+version = "1.0.0"
+source = "member:iface"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/pagescms/repo_kernel@1"
+version = "1.0.0"
+source = "member:kernel/repo"
+edges = ["hirsel.ai/pagescms/iface@1", "std@1", "store@1"]
+
+[[package]]
+id = "jwtbind@1"
+source = "toolchain"
+edges = ["runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "runner@1"
+source = "toolchain"
+edges = ["std@1", "store@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []
+
+[[package]]
+id = "store@1"
+source = "toolchain"
+edges = ["std@1"]

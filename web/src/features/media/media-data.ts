@@ -70,7 +70,7 @@ function allowed(entry: MediaEntry, extensions: string[]) {
 /** The page `page` of `folder` (the root when empty) of the media root `name`. */
 export function useMediaDirectory(name: string, folder: string, page: number) {
   const { branch, configuration } = useRepository()
-  const view = useRepoView('media', {
+  const view = useRepoView('media.list', {
     branch,
     name,
     folder,

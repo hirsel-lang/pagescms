@@ -300,9 +300,9 @@ read is in the view's read set, so deleting either row re-runs the view and ends
 |---|---|---|
 | `shell` | `branch` | Repo identity, branches, config status and typed navigation (collections, files, media roots), caller's permissions, sync status |
 | `collection` | `(branch, name, folder, search, sort, dir, page, size ≤ 100)` | One page of `entries` rows plus `total` (§5.3) |
-| `entry` | `(branch, entry_id)` | Mirror text (parts), `sha`, the caller's draft header and parts, pending op state |
+| `entry.read` | `(branch, entry_id)` | Mirror text (parts), `sha`, the caller's draft header and parts, pending op state |
 | `file` | `(branch, name)` | Same shape for a single-file content item |
-| `media` | `(branch, name, folder, page, size)` | One page of `tree` rows under a media root |
+| `media.list` | `(branch, name, folder, page, size)` | One page of `tree` rows under a media root |
 | `references` | `(branch, collection, search, page)` | Option rows for reference fields |
 | `translations` | `(branch, entry_id)` | Sibling entries by locale |
 | `overview` | `branch` | The caller's drafts and recent visits |

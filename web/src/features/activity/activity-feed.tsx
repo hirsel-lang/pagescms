@@ -50,7 +50,7 @@ export function ActivityFeed({
     useRepoView('activity', {
       branch: coordinates.branch,
       before: { tag: 'None' },
-      size: BigInt(count + 1),
+      size: count + 1,
     }),
   )
   const events = (view.value ?? []).map(feedItem)

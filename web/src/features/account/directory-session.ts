@@ -4,7 +4,7 @@
 // revoked session shows without a poll. Both carry the same `AuthState`: the route body is the
 // upstream JSON spelling, the view the Hirsel one.
 import type { Settled } from '@hirsel/react'
-import { use, useEffect } from 'react'
+import { createContext, use, useContext, useEffect } from 'react'
 import { refusalMessage, useDirectoryView } from '#/place'
 import type { AuthState, Frozen, Refusal } from '#/place'
 import { readSession, refreshSession } from '#/place/session'
@@ -42,11 +42,11 @@ export function authenticationFrom(
 }
 
 /**
- * The live session of a signed-in page (under the Directory). Until the `me` view's first
- * image it is the session the route guard read. When the Directory ends the session (signed
- * out elsewhere, revoked by an admin) the tab goes to sign-in.
+ * The live session, read once under the Directory by `AccountProviders`. Until the `me` view's
+ * first image it is the session the route guard read. When the Directory ends the session
+ * (signed out elsewhere, revoked by an admin) the tab goes to sign-in.
  */
-export function useAuthentication(): AuthenticationState {
+export function useLiveAuthentication(): AuthenticationState {
   const me = useDirectoryView('me', undefined)
   const initial = use(readSession())
   const live = me.status === 'ready' ? authenticationFrom(me.value) : undefined
@@ -60,6 +60,21 @@ export function useAuthentication(): AuthenticationState {
     )
   }, [ended])
   return live ?? initial
+}
+
+export const AuthenticationContext = createContext<AuthenticationState | null>(
+  null,
+)
+
+/**
+ * The signed-in session of any page, repository pages included: `me` is a Directory view, and a
+ * repository page's nearest Place is its Repo, so the root reads it once for every page below.
+ */
+export function useAuthentication(): AuthenticationState {
+  const auth = useContext(AuthenticationContext)
+  if (!auth)
+    throw new Error('useAuthentication needs <AccountProviders> above it')
+  return auth
 }
 
 /** A refused or unsettled Directory call, with the sentence the SPA shows for it. */

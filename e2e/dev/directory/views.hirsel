@@ -1,0 +1,128 @@
+// The Directory views a repository page reads, and `history`.
+fn subject_of(caller: runner.Caller) -> String {
+    match string.from_utf8(clone(caller.subject)) {
+        Ok(text) => text,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn user_of(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[Option[
+    iface.AuthUser], iface.Refusal] {
+    match store.fetch(tx, t.users, subject_of(caller)) {
+        Ok(found) => Ok(found),
+        Error(_) => Error(Unavailable(string.from("The directory store is unavailable"))),
+    }
+}
+
+fn answer[R](take value: Result[R, iface.Refusal]) -> Result[runner.Answer[Result[R,
+    iface.Refusal]], Capacity] {
+    Ok(runner.Answer(value: take value, covers: runner.covers()))
+}
+
+fn me_value(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[iface.AuthState,
+    iface.Refusal] {
+    let user = user_of(tx, t, caller)?
+    Ok(iface.AuthState(user: take user, is_admin: true, profile_completed: true,
+        methods: iface.Methods(github: true, google: false, email: true), locale: string.from("en"),
+        local_data_receipt: None))
+}
+
+fn me(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[runner.Answer[
+    Result[iface.AuthState, iface.Refusal]], Capacity] {
+    answer(me_value(tx, t, caller))
+}
+
+pub type RepoAccount: codec + send {
+    login: String,
+    kind: iface.AccountKind,
+    selection: iface.Selection,
+    installation_id: u64,
+    collaborator_only: bool
+}
+
+pub type Dashboard: codec + send {
+    accounts: List[RepoAccount],
+    github_connected: bool,
+    app_install_available: bool
+}
+
+fn accounts() -> List[RepoAccount] {
+    let mut out: List[RepoAccount] = list.new()
+    list.push(mut out, RepoAccount(login: string.from("pagescms"), kind: Organization,
+        selection: All, installation_id: 1u64, collaborator_only: false))
+    take out
+}
+
+fn dashboard(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
+    runner.Answer[Result[Dashboard, iface.Refusal]], Capacity] {
+    if let Error(take why) = user_of(tx, t, caller) {
+        return answer(Error(take why))
+    }
+    answer(Ok(Dashboard(accounts: accounts(), github_connected: true,
+        app_install_available: false)))
+}
+
+pub type SharedProject: codec + send {
+    repo_id: iface.RepoId,
+    owner: String,
+    name: String
+}
+
+pub type AccountSettings: codec + send {
+    preferences: iface.Preferences,
+    language: Option[String],
+    github_connected: bool,
+    github_available: bool,
+    app_install_available: bool,
+    github_manage_url: Option[String],
+    accounts: List[RepoAccount],
+    shared: List[SharedProject]
+}
+
+fn account_settings(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
+    runner.Answer[Result[AccountSettings, iface.Refusal]], Capacity] {
+    if let Error(take why) = user_of(tx, t, caller) {
+        return answer(Error(take why))
+    }
+    answer(Ok(AccountSettings(preferences: iface.Preferences(new_translations: Ask), language: None,
+        github_connected: true, github_available: true, app_install_available: false,
+        github_manage_url: None, accounts: accounts(), shared: list.new())))
+}
+
+pub type HistoryArgs: codec + send {
+    repo_id: iface.RepoId,
+    branch: String,
+    path: String,
+    page: u32
+}
+
+pub type HistoryCommit: codec + send {
+    sha: String,
+    url: String,
+    author_name: String,
+    author_login: Option[String],
+    authored_ms: Option[u64]
+}
+
+/// The file history GitHub would list; the dev Directory knows none.
+fn history(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: HistoryArgs) -> Result[
+    List[HistoryCommit], iface.Refusal] {
+    let _ = user_of(tx, t, caller)?
+    Ok(list.new())
+}
+
+/// A view runs inside its wire session's task, which keeps about 1.6 MB free under the
+/// runner's session ceiling; an allowance above that refuses every subscription (`Budget`).
+const VIEW_BYTES: u64 = 1048576u64
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.query_as(mut r, code.describe(me), runner.slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(dashboard), runner.slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.query_as(mut r, code.describe(account_settings), runner.slots(), VIEW_BYTES,
+        runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(history), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    directory.repos.register(mut r)?
+    directory.harness.register(mut r)
+}

@@ -1,0 +1,19 @@
+// `config.save`: commits the caller's draft of `.pages.yml`.
+pub type SaveArgs: codec + send {
+    branch: String,
+    rev: u64
+}
+
+fn save(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: SaveArgs) -> Result[
+    iface.OpId, iface.Refusal] {
+    let now = repo.now_of(tx, t)?
+    let r = repo_kernel.DraftRef(uid: repo.uid_of(caller), branch: string.from(a.branch),
+        entry: Config, path: None)
+    let got = repo_kernel.entry_save(mut tx, t.k, now, r, a.rev, string.new())
+    repo.op_out(mut tx, t, now, take got)
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(save), repo.CALL_BYTES, runner.DEFAULT_STEPS)
+}

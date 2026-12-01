@@ -321,16 +321,6 @@ test('long multilingual collection paths collapse to fit the content pane', asyn
   const first = 'Multilingual'
   const middle = 'Separate translation files'
   const current = 'Prefix · default omitted for translated entries'
-  await page.route('**/api/collections?**', async (route) => {
-    const response = await route.fetch()
-    const data = await response.json()
-    data.collection.groupTrail = [
-      { name: 'multilingual', label: first },
-      { name: 'separate', label: middle },
-    ]
-    data.collection.label = current
-    await route.fulfill({ response, json: data })
-  })
   await page.setViewportSize({ width: 1920, height: 844 })
   await page.goto('/github/pagescms/fixture/main/collection/languages')
   const header = page.locator(headerSelector)
@@ -391,5 +381,4 @@ test('long multilingual collection paths collapse to fit the content pane', asyn
     .toBeNull()
   expect(new URL(page.url()).searchParams.get('locale')).toBe('en')
   await expect(trail.locator('[aria-current=page]')).toHaveText(current)
-  await page.unrouteAll({ behavior: 'wait' })
 })

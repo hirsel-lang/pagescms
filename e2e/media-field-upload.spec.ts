@@ -1,4 +1,6 @@
 import type { Route } from '@playwright/test'
+import { configuration, initialFiles } from './fake-github/seed.ts'
+import { push } from './harness/seam.ts'
 import { expect, test } from './test'
 
 test('a completed file upload preserves newer selections and other edited fields', async ({
@@ -59,19 +61,20 @@ test('a completed file upload preserves newer selections and other edited fields
 
 test('skipping every upload preserves existing repeated selections in a unique field', async ({
   page,
+  request,
 }) => {
-  await page.route('**/api/files?**', async (route) => {
-    const response = await route.fetch()
-    const data = await response.json()
-    const field = data.fields.find(
-      (item: { name: string }) => item.name === 'files',
-    )
-    field.options.unique = true
-    data.content.files = [
-      'public/images/parity-a.txt',
-      'public/images/parity-a.txt',
-    ]
-    await route.fulfill({ response, json: data })
+  // Field parity's `files` made unique, with a selection repeated before it was.
+  const parity = configuration.slice(configuration.indexOf('  - name: field-parity'))
+  const files = parity.slice(0, parity.indexOf('  - name: selection-controls'))
+  const unique = files.replace(
+    'multiple: true\n          rename: safe',
+    'multiple: true\n          unique: true\n          rename: safe',
+  )
+  const content = JSON.parse(initialFiles.get('content/field-parity.json')!)
+  content.files = ['public/images/parity-a.txt', 'public/images/parity-a.txt']
+  await push(request, {
+    '.pages.yml': configuration.replace(files, unique),
+    'content/field-parity.json': JSON.stringify(content, null, 2),
   })
   await page.goto('/github/pagescms/fixture/main/file/field-parity')
   const original = page.getByRole('button', {

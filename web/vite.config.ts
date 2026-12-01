@@ -13,6 +13,9 @@ import { configuredIcons } from './src/package/configured-icons'
 const directoryOrigin =
   process.env.PAGESCMS_DIRECTORY_ORIGIN ?? 'http://127.0.0.1:8080'
 const repoOrigin = process.env.PAGESCMS_REPO_ORIGIN ?? 'http://127.0.0.1:8081'
+// The browser e2e harness answers `/api` itself (session and tokens) and leaves `/hirsel` to
+// the dev Directory Place (e2e/harness).
+const apiOrigin = process.env.PAGESCMS_API_ORIGIN ?? directoryOrigin
 
 export default defineConfig(() => ({
   build: { manifest: true },
@@ -20,7 +23,7 @@ export default defineConfig(() => ({
     forwardConsole: false,
     proxy: {
       '/hirsel': { target: directoryOrigin, ws: true },
-      '/api': { target: directoryOrigin },
+      '/api': { target: apiOrigin },
       '/place': {
         target: repoOrigin,
         ws: true,

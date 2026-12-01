@@ -1,0 +1,34 @@
+{
+  "extends": "../web/tsconfig.json",
+  "include": [
+    "harness/*.ts",
+    "fake-github/*.ts",
+    "test.ts",
+    "editors.ts",
+    "global-setup.ts",
+    "playwright.config.ts",
+    "repository.spec.ts",
+    "repository-mobile-header.spec.ts",
+    "missing-collection.spec.ts",
+    "collection-language.spec.ts",
+    "responsive-tables.spec.ts",
+    "field-regressions.spec.ts",
+    "editor-warm-navigation.spec.ts",
+    "local-drafts.spec.ts",
+    "draft-merge.spec.ts",
+    "draft-badge.spec.ts",
+    "media.spec.ts",
+    "media-field-upload.spec.ts",
+    "activity.spec.ts",
+    "action-dialogs.spec.ts",
+    "optimistic-actions.spec.ts",
+    "optimistic-configuration.spec.ts",
+    "optimistic-content.spec.ts",
+    "optimistic-media.spec.ts"
+  ],
+  "exclude": ["node_modules", "dev"],
+  "compilerOptions": {
+    "types": ["node"],
+    "paths": { "#/*": ["../web/src/*"] }
+  }
+}

@@ -142,10 +142,17 @@ export async function loadSdk(program: Program): Promise<Sdk> {
       if (typeof client.state === 'string') hooks.onState(client.state)
       return client
     },
-    bind: (client) => ({
-      ...entries.bind(client),
-      signals: signals.signals(client),
-    }),
+    // A stub path starts at its module path, and each Place keeps its entries under the
+    // module named for the program (`repo.entry.save`, `directory.repos.open`), so the
+    // adapter roots both trees there and callers name entries as `entry.save`.
+    bind: (client) => {
+      const bound = entries.bind(client)
+      return {
+        call: bound.call[program] as BoundApi['call'],
+        subscribeDecoded: bound.subscribeDecoded[program] as BoundApi['subscribeDecoded'],
+        signals: signals.signals(client),
+      }
+    },
   }
 }
 

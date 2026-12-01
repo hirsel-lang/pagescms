@@ -117,7 +117,7 @@ export function CollectionEntryCreator({
         : undefined,
     [coordinates.name, creationId],
   )
-  const stored = useRepoView('entry', {
+  const stored = useRepoView('entry.read', {
     branch: coordinates.branch,
     entry_id: entryId ?? { tag: 'New', values: [coordinates.name, ''] },
   })

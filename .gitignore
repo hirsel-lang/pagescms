@@ -12,3 +12,10 @@ test-results/
 .env
 .env.*
 web/src/place/sdk/
+.hirsel-dev/
+# The M0 browser gate's dev workspace (e2e/harness/stack.ts) copies these in and generates the rest.
+e2e/node_modules
+e2e/dev/iface/
+e2e/dev/kernel/
+e2e/dev/sdk/
+e2e/dev/*/.e2e/

@@ -20,7 +20,7 @@ export function useEntryReader() {
       const view =
         schema.type === 'file'
           ? await read('file', { branch, name })
-          : await read('entry', {
+          : await read('entry.read', {
               branch,
               entry_id: { tag: 'Entry', values: [name, path] },
             })

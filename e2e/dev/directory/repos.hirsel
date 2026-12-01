@@ -1,0 +1,28 @@
+// `repos.open`: every fixture repository is the one dev Repo, whose place key is `fixture`.
+pub type OpenArgs: codec + send {
+    owner: String,
+    name: String
+}
+
+pub type RepoOpened: codec + send {
+    repo_id: iface.RepoId,
+    place_key: iface.PlaceKey,
+    source: iface.Source
+}
+
+fn open(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: OpenArgs) -> Result[
+    RepoOpened, iface.Refusal] {
+    let Some(_) = directory.user_of(tx, t, caller)? else {
+        return Error(Unauthenticated)
+    }
+    if a.owner != "pagescms" || a.name != "fixture" {
+        return Error(NotFound(string.from("Repository not found")))
+    }
+    Ok(RepoOpened(repo_id: iface.RepoId(id: 1u64), place_key: iface.PlaceKey(text: string.from(
+        "fixture")), source: User))
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)
+}

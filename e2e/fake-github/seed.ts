@@ -353,18 +353,6 @@ content:
         fields:
           - {name: text, type: string, localized: true}
     i18n: {scheme: fields}
-  - name: languages
-    label: Language files
-    type: collection
-    path: content/languages
-    filename: '{primary}.json'
-    fields:
-      - {name: title, label: Title, type: string, required: true}
-      - {name: image, label: Image, type: image}
-      - {name: body, label: Body, type: rich-text}
-    i18n:
-      scheme: files
-      path: {type: filename, position: suffix, default: omit}
   - name: dictionary
     label: Translation dictionary
     type: file
@@ -406,16 +394,38 @@ content:
       default: de
       locales: [de, en]
       path: {type: folder, position: parent}
-  - name: folder-languages
-    extension: json
-    label: Folder languages
-    type: collection
-    path: content/folder-languages
-    fields:
-      - {name: title, label: Title, type: string}
-    i18n:
-      scheme: files
-      path: {type: folder, position: custom, after: content, default: omit}
+  # Both multilingual collections share a two-group trail and a long label: the header
+  # collapses such paths (repository-mobile-header.spec.ts).
+  - name: multilingual
+    label: Multilingual
+    type: group
+    items:
+      - name: separate
+        label: Separate translation files
+        type: group
+        items:
+          - name: languages
+            label: 'Prefix · default omitted for translated entries'
+            type: collection
+            path: content/languages
+            filename: '{primary}.json'
+            fields:
+              - {name: title, label: Title, type: string, required: true}
+              - {name: image, label: Image, type: image}
+              - {name: body, label: Body, type: rich-text}
+            i18n:
+              scheme: files
+              path: {type: filename, position: suffix, default: omit}
+          - name: folder-languages
+            extension: json
+            label: 'Prefix · default omitted for translated entries'
+            type: collection
+            path: content/folder-languages
+            fields:
+              - {name: title, label: Title, type: string}
+            i18n:
+              scheme: files
+              path: {type: folder, position: custom, after: content, default: omit}
 
 `
 

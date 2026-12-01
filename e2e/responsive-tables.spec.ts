@@ -1,5 +1,20 @@
-import type { Page } from '@playwright/test'
+import type { APIRequestContext, Page } from '@playwright/test'
+
+import { configuration } from './fake-github/seed.ts'
+import { push, pushUnseen } from './harness/seam.ts'
 import { expect, test } from './test'
+
+/** Front matter the Repo cannot parse. */
+const BROKEN_MARKDOWN = '---\ntitle: [unclosed\n---\nBody\n'
+
+/** Shows `folder-languages` as a tree, with `files` pushed alongside. */
+async function treeLayout(request: APIRequestContext, files: Record<string, string> = {}) {
+  const at = '            path: content/folder-languages\n'
+  await push(request, {
+    '.pages.yml': configuration.replace(at, `${at}            view: {layout: tree}\n`),
+    ...files,
+  })
+}
 
 test('small row buttons keep their line height outside the table', async ({
   page,
@@ -70,13 +85,9 @@ test('keeps matching entry links mounted as the collection filter changes', asyn
 
 test('keeps fetched children available when filtering an expanded collection', async ({
   page,
+  request,
 }) => {
-  await page.route('**/api/collections?**', async (route) => {
-    const response = await route.fetch()
-    const data = await response.json()
-    data.collection.view = { ...data.collection.view, layout: 'tree' }
-    await route.fulfill({ response, json: data })
-  })
+  await treeLayout(request)
   await page.goto(
     '/github/pagescms/fixture/main/collection/folder-languages?locale=en',
   )
@@ -87,7 +98,6 @@ test('keeps fetched children available when filtering an expanded collection', a
   await expect(child).toBeVisible()
   await page.getByRole('button', { name: 'Collapse guides' }).click()
   await expect(child).toHaveCount(0)
-  await page.unrouteAll({ behavior: 'wait' })
 })
 
 test('retries a failed collection tree expansion from the table', async ({
@@ -136,20 +146,10 @@ for (const paths of [
 ]) {
   test(`a collection alert identifies ${paths.length} affected files and refreshes`, async ({
     page,
+    request,
   }, testInfo) => {
     await page.setViewportSize({ width: 390, height: 844 })
-    let refreshed = false
-    await page.route('**/api/collections?**', async (route) => {
-      const response = await route.fetch()
-      const data = await response.json()
-      if (
-        new URL(route.request().url()).searchParams.get('forceRefresh') ===
-        'true'
-      )
-        refreshed = true
-      data.parseErrorPaths = refreshed ? [] : paths
-      await route.fulfill({ response, json: data })
-    })
+    await push(request, Object.fromEntries(paths.map((path) => [path, BROKEN_MARKDOWN])))
     await page.goto('/github/pagescms/fixture/main/collection/posts')
     const alert = page
       .getByRole('alert')
@@ -197,26 +197,16 @@ for (const paths of [
         alert.getByRole('button', { name: 'See all files' }),
       ).toHaveCount(0)
     }
+    // Fixed outside the CMS without a webhook: only the refresh's sync clears the alert.
+    await pushUnseen(request, Object.fromEntries(paths.map((path) => [path, null])))
     await alert.getByRole('button', { name: 'Refresh' }).click()
     await expect(alert).toHaveCount(0)
-    expect(refreshed).toBe(true)
   })
 }
 
-test('refreshes errors in an expanded folder', async ({ page }) => {
-  const refreshedPaths: string[] = []
-  await page.route('**/api/collections?**', async (route) => {
-    const url = new URL(route.request().url())
-    const response = await route.fetch()
-    const data = await response.json()
-    data.collection.view = { ...data.collection.view, layout: 'tree' }
-    const path = url.searchParams.get('path') ?? ''
-    if (url.searchParams.get('forceRefresh') === 'true')
-      refreshedPaths.push(path)
-    if (path.endsWith('/guides') && !refreshedPaths.includes(path))
-      data.parseErrorPaths = [`${path}/broken.md`]
-    await route.fulfill({ response, json: data })
-  })
+test('refreshes errors in an expanded folder', async ({ page, request }) => {
+  const broken = 'content/folder-languages/guides/broken.json'
+  await treeLayout(request, { [broken]: '{' })
   await page.goto(
     '/github/pagescms/fixture/main/collection/folder-languages?locale=en',
   )
@@ -224,11 +214,10 @@ test('refreshes errors in an expanded folder', async ({ page }) => {
   const alert = page
     .getByRole('alert')
     .filter({ hasText: 'Some files may not load properly' })
-  await expect(alert).toContainText('broken.md')
+  await expect(alert).toContainText('broken.json')
+  await pushUnseen(request, { [broken]: null })
   await alert.getByRole('button', { name: 'Refresh' }).click()
   await expect(alert).toHaveCount(0)
-  expect(refreshedPaths).toContain('')
-  expect(refreshedPaths.some((path) => path.endsWith('/guides'))).toBe(true)
   await expect(
     page.getByRole('link', { name: 'About', exact: true }),
   ).toBeVisible()

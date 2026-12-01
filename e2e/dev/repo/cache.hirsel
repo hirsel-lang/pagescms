@@ -1,0 +1,20 @@
+// `cache.refresh`: queues a sync of the branch.
+pub type RefreshArgs: codec + send {
+    branch: String,
+    scope: iface.CacheScope
+}
+
+fn refresh(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: RefreshArgs) -> Result[
+    (), iface.Refusal] {
+    let _ = repo.who_of(tx, t, caller)?
+    let now = repo.now_of(tx, t)?
+    repo_kernel.enqueue(mut tx, t.k, now, Sync(string.from(a.branch), Refresh(
+        a.scope))) ?=> repo.fault
+    Ok(())
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(refresh), repo.CALL_BYTES,
+        runner.DEFAULT_STEPS)
+}

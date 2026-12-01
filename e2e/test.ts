@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
-import { createClient } from "@libsql/client";
 import { test as base, expect } from "@playwright/test";
 
-// Each test receives its own seeded database, cache, forge state and metrics.
-// Isolation also applies to retries; cleanup is owned by test-e2e.sh's temp dir.
+// Each test has its own scope: the `x-pagescms-e2e-scope` header the fake GitHub keeps
+// separate state by. The dev Repo is one store for the whole run (e2e/harness), so tests run
+// in one worker, and each starts from the fixture's files with no drafts, visits, action runs
+// or activity (`/api/e2e/reset`).
 export const test = base.extend<{
   isolation: { scope: string };
   /** The GitHub token the fake GitHub sees for the signed-in user (it picks the fixture's accounts by token). */
@@ -12,29 +12,12 @@ export const test = base.extend<{
 }>({
   githubToken: [undefined, { option: true }],
   isolation: [
-    // Playwright requires destructuring for its fixture dependency parser.
-    // eslint-disable-next-line no-empty-pattern
-    async ({}, use) => {
-      const seed = process.env.E2E_DATABASE_URL;
-      const metrics = process.env.PAGESCMS_E2E_GITHUB_METRICS_PATH;
-      if (!seed?.startsWith("file:") || !metrics)
-        throw new Error("Isolated E2E seed is required");
-      const scope = randomUUID();
-      const filename = join(dirname(seed.slice(5)), `${scope}.db`);
-      const client = createClient({ url: seed });
-      try {
-        await client.execute({ sql: "VACUUM INTO ?", args: [filename] });
-      } finally {
-        client.close();
-      }
-      process.env.E2E_DATABASE_URL = `file:${filename}`;
-      process.env.PAGESCMS_E2E_GITHUB_METRICS_PATH = `${metrics}.${scope}`;
-      try {
-        await use({ scope });
-      } finally {
-        process.env.E2E_DATABASE_URL = seed;
-        process.env.PAGESCMS_E2E_GITHUB_METRICS_PATH = metrics;
-      }
+    async ({ playwright, baseURL }, use) => {
+      const api = await playwright.request.newContext({ baseURL });
+      const reset = await api.post("/api/e2e/reset");
+      if (!reset.ok()) throw new Error(`e2e reset: ${reset.status()} ${await reset.text()}`);
+      await api.dispose();
+      await use({ scope: randomUUID() });
     },
     { auto: true },
   ],

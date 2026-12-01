@@ -27,7 +27,7 @@ export function useEditedEntry(name: string, path: string | undefined) {
   const view =
     path === undefined
       ? useRepoView('file', { branch, name })
-      : useRepoView('entry', { branch, entry_id: entryId })
+      : useRepoView('entry.read', { branch, entry_id: entryId })
   const value = view.status === 'ready' ? view.value : undefined
   const sha = value ? (some(value.sha)?.hex ?? null) : undefined
   const entry = useMemo(

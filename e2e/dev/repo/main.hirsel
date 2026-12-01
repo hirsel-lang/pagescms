@@ -1,0 +1,135 @@
+// The dev Repo Place of the M0 browser gate (docs/DESIGN.md §2.9 "Dev before the harness
+// provider"). Test-only: it binds `kernel/repo` to a wire the way `places/repo` (M1) will, with
+// three stand-ins the harness owns: its tokens are minted by `e2e/harness` (subject = uid, or
+// `directory` for the Directory-only entries), and the time a kernel reads is the `clock` cell
+// the harness ticks (no transaction reads a clock at the pin).
+const PLACE_BYTES: u64 = 67108864u64
+
+/// The `Caller.issuer` of a harness token.
+const ISSUER: u8 = 3u8
+
+/// The token subject of the Directory-only entries.
+pub const DIRECTORY: String = "directory"
+
+pub type Tables: shareable + send {
+    k: repo_kernel.DraftTables,
+    clock: store.Cell[u64]
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let k = repo_kernel.declare_repo(mut d)?
+    let clock = store.declare_cell(mut d, "dev_clock", (std.codec.of() : std.codec.Codec[u64]))?
+    Ok(Tables(k: take k, clock: take clock))
+}
+
+fn register(mut entries: runner.Registry[jwtbind.Grant, Tables]) -> Result[(),
+    runner.RegisterError] {
+    repo.register(mut entries)
+}
+
+fn mint(seed: jwtbind.Grant, _tables: Tables, _input: ()) -> Result[jwtbind.Grant, Capacity] {
+    Ok(jwtbind.share(seed))
+}
+
+fn bind(grant: jwtbind.Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    let checked = jwtbind.bind(grant, credential)?
+    if checked.caller.issuer != ISSUER {
+        return Error(Rejected)
+    }
+    Ok(take checked)
+}
+
+fn grants(verifier: jwtbind.Verifier) -> runner.Grants[jwtbind.Grant, Tables, jwtbind.Grant] {
+    let for_bind = runner.Mint(seed: jwtbind.grant(verifier), mint: mint, mint_bytes: 65536u64,
+        mint_steps: runner.DEFAULT_STEPS)
+    runner.Grants(attempt: None, call: None, claim: None, bind: Some(take for_bind))
+}
+
+pub fn replay() -> runner.ReplayEntry[jwtbind.Grant, Tables] {
+    runner.replay_entry(code.describe(register), code.describe(schema), PLACE_BYTES)
+}
+
+/// The value after `name` in the arguments, or `None`.
+fn argument(a: Args, name: String) -> Option[String] {
+    let mut i = 0u64
+    while i + 1 < args.len(a) {
+        let Some(key) = args.get(a, i) else {
+            return None
+        }
+        if key == name {
+            let Some(value) = args.get(a, i + 1) else {
+                return None
+            }
+            return Some(string.from(value))
+        }
+        i += 1
+    }
+    None
+}
+
+fn websocket_origin(a: Args) -> Result[std.http_origin.OriginPolicy, Exit] {
+    let invalid = Exit(status: 2u8)
+    let Some(origin) = argument(a, "--origin") else {
+        return Error(invalid)
+    }
+    let mut origins: List[String] = list.new()
+    list.push(mut origins, take origin)
+    Ok(std.http_origin.origin_policy(take origins, false) ?=> |_error| invalid)
+}
+
+fn verifier_of(keys_dir: Dir, a: Args, net: Net, clock: Clock, random: Random, tasks: Tasks) ->
+    Result[jwtbind.Verifier, Exit] waits {
+    let invalid = Exit(status: 2u8)
+    // `--jwks` names a JWKS file in the read-only `.e2e` grant; the e2e harness writes it with a
+    // fresh signing key before `hirsel dev` starts.
+    let Some(path) = argument(a, "--jwks") else {
+        return Error(invalid)
+    }
+    let keys = std.file.read_string_bounded(keys_dir, take path, 65536u64) ?=> |_e| invalid
+    let mut issuer = jwtbind.issuer_defaults("https://pagescms-e2e.invalid", "repo", ISSUER,
+        std.jwt.allow(EdDsa))
+    issuer.max_life_s = 3600u64
+    Ok(jwtbind.verifier(take issuer, Static(take keys), net, System, clock, random,
+        tasks) ?=> |_e| invalid)
+}
+
+pub fn main(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
+    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
+        code.describe(serve))? else {
+        return Ok(())
+    }
+    runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
+        runner.Ended, runner.MainError] waits {
+        let config = configuration(directory, keys, net, clock, random, tasks, args)?
+        Ok(runner.operate_report(take config, take stop, result.unwrap(runner.status_root()), None,
+            errors) ?=> Start)
+    })
+}
+
+fn serve(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
+    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
+        runner.Ended, runner.MainError] waits {
+        let config = configuration(directory, keys, net, clock, random, tasks, args)?
+        Ok(runner.serve_installed(args, take config, take stop, result.unwrap(runner.status_root()),
+            errors) ?=> Start)
+    })
+}
+
+fn configuration(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
+    args: Args) -> Result[runner.PlaceConfig[jwtbind.Grant, Tables, jwtbind.Grant],
+    runner.MainError] waits {
+    let selected = runner.launch_selection(args) ?=> Usage
+    let origin = websocket_origin(args) ?=> Usage
+    let verifier = verifier_of(keys, args, net, clock, random, tasks) ?=> Usage
+    let session = runner.wire_defaults(65536u64, take origin)
+    Ok(runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory),
+        sizes: store.default_settings(), selection: take selected, place: code.describe(register),
+        n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(schema),
+        session: take session, max_sessions: 32u64, proxies: list.new(), publisher_bytes: Some(
+        8388608u64), listen: Tcp(Addr(ip: V4(127, 0, 0, 1), port: 0u16)), net: net, tasks: tasks,
+        clock: clock, random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: Some(runner.wire(code.describe(bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)),
+        grants: Some(grants(verifier)), triggers: None, idle: None))
+}

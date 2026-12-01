@@ -224,12 +224,12 @@ export interface RepoViews {
     } & Paging
     value: CollectionPage
   }
-  entry: {
+  'entry.read': {
     args: { branch: string; entry_id: EntryId }
     value: EntryView & WithDraft
   }
   file: { args: { branch: string; name: string }; value: EntryView & WithDraft }
-  media: {
+  'media.list': {
     args: { branch: string; name: string; folder: string } & Paging
     value: MediaPage
   }
@@ -255,7 +255,7 @@ export interface RepoViews {
     args: {
       branch: string
       before: Option<[at_ms: bigint, id: bigint]>
-      size: bigint
+      size: number
     }
     value: ActivityItem[]
   }

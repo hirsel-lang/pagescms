@@ -1,0 +1,32 @@
+pkg_v1.Package(
+    name: "hirsel.ai/pagescms/e2e_directory",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+        ("views.hirsel", "directory"),
+        ("repos.hirsel", "directory.repos"),
+        ("harness.hirsel", "directory.harness"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("jwtbind", Toolchain(package: "jwtbind", major: 1, authority: [])),
+        ("iface", Path(package: "hirsel.ai/pagescms/iface", major: 1, path: "../iface", authority: [])),
+    ],
+    build: Some(Build(root_limit: Some(1610612736))),
+    program: Some(Program(
+        exports: Some([("replay", Export(role: Replay, function: "replay"))]),
+        grants: Some([
+            Dir("."),
+            ReadOnlyDir(".e2e"),
+            Clock,
+            Random,
+            Tasks,
+            Process,
+            Stderr,
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ]),
+    )),
+)

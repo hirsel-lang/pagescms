@@ -1,0 +1,71 @@
+// The harness's seams into the dev Repo (token subject `directory`). `harness.activity` and
+// `harness.forget` write the activity feed the way push webhooks would: the kernel records only
+// the CMS's own commits and membership changes, so the activity specs seed and drop the other
+// events here. `harness.reset` gives every test the store the run started with, apart from the
+// mirror, which the harness restores through the fake GitHub.
+pub type Seed: codec + send {
+    branch: String,
+    at_ms: u64,
+    row: iface.ActivityRow
+}
+
+fn directory_only(caller: runner.Caller) -> Result[(), iface.Refusal] {
+    if caller.subject != string.as_bytes(main.DIRECTORY) {
+        return Error(PermissionDenied(string.from("Directory only")))
+    }
+    Ok(())
+}
+
+fn activity(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take s: Seed) -> Result[(),
+    iface.Refusal] {
+    directory_only(caller)?
+    let Seed(branch: take branch, at_ms: at_ms, row: take row) = take s
+    repo_kernel.activity_add(mut tx, t.k.deps.access, take branch, at_ms,
+        take row) ?=> repo.unavailable_store
+    Ok(())
+}
+
+pub type Forget: codec + send {
+    branch: String,
+    path: String
+}
+
+/// Drops the branch's events on `path`, or all of them for `""`.
+fn forget(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take f: Forget) -> Result[(),
+    iface.Refusal] {
+    directory_only(caller)?
+    let mut keys: List[repo_kernel.ActivityKey] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.k.deps.access.activity, string.from(f.branch),
+            std.codec.key_string()) ?=> repo.unavailable_store
+        while let Some((key, take row)) = store.next_in(tx, mut rows) ?=> repo.unavailable_store {
+            if f.path == "" || row.path == f.path {
+                list.push(mut keys, take key)
+            }
+        }
+    }
+    for key in keys {
+        let _ = store.delete(mut tx, t.k.deps.access.activity, key) ?=> repo.unavailable_store
+    }
+    Ok(())
+}
+
+/// Drops every user's drafts and visits, the action runs and the activity feed.
+fn reset(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take _unit: ()) -> Result[(),
+    iface.Refusal] {
+    directory_only(caller)?
+    let mut left = 1000000u64
+    left = repo_kernel.drain(mut tx, t.k.draft_parts, left) ?=> repo.fault
+    left = repo_kernel.drain(mut tx, t.k.drafts, left) ?=> repo.fault
+    left = repo_kernel.drain(mut tx, t.k.visits, left) ?=> repo.fault
+    left = repo_kernel.drain(mut tx, t.k.action_runs, left) ?=> repo.fault
+    let _ = repo_kernel.drain(mut tx, t.k.deps.access.activity, left) ?=> repo.fault
+    Ok(())
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(activity), 1048576u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(forget), 1048576u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(reset), 4194304u64, runner.DEFAULT_STEPS)
+}

@@ -6,8 +6,8 @@
 // UUID after the last `:` of the bearer token (`<token>:<scope>`), else the
 // `x-pagescms-e2e-scope` header, else `default`. Parts of a token select canned
 // accounts: `empty-accounts-token`, `empty-repositories-token`,
-// `multi-account-projects-token`, `searchable-repositories-token`,
-// `slow-installations-token`.
+// `many-installations-token` (11 accounts), `multi-account-projects-token`,
+// `searchable-repositories-token`, `slow-installations-token`.
 //
 // Like the fixture it replaces, a repository has one set of files shared by all of its
 // branches, and all four fixture repositories share it.
@@ -54,6 +54,14 @@ interface World {
   createdBranches: Set<string>
   configuredBranches: Set<string>
   serial: number
+  /** Each workflow dispatch, in order, as `GET /__fake/dispatches` lists them. */
+  dispatches: Dispatch[]
+}
+
+export interface Dispatch {
+  workflow: string
+  ref: string
+  inputs: Record<string, unknown>
 }
 
 const fixtureRepositories = [
@@ -103,6 +111,7 @@ function newWorld(): World {
     createdBranches: new Set(),
     configuredBranches: new Set(),
     serial: 0,
+    dispatches: [],
   }
 }
 
@@ -330,6 +339,8 @@ export async function startFakeGitHub(
 
     record(scope, method, url)
     const world = worldFor(scope)
+    if (url.pathname === '/__fake/dispatches' && method === 'GET')
+      return json(world.dispatches)
 
     // ---- github.com ----------------------------------------------------------------------
     if (url.pathname === '/login/oauth/access_token' && method === 'POST') {
@@ -365,6 +376,13 @@ export async function startFakeGitHub(
         return json({ total_count: 0, installations: [] })
       if (authorization.includes('slow-installations-token'))
         await new Promise((resolve) => setTimeout(resolve, 3000))
+      if (authorization.includes('many-installations-token'))
+        return json({
+          total_count: 11,
+          installations: Array.from({ length: 11 }, (_, index) =>
+            installation(index + 1, index ? `account-${index + 1}` : 'pagescms', 'selected'),
+          ),
+        })
       if (authorization.includes('multi-account-projects-token'))
         return json({
           total_count: 2,
@@ -729,8 +747,11 @@ export async function startFakeGitHub(
       )
       if (workflow) {
         if (decodeURIComponent(workflow[1]) !== 'deploy.yml') return notFound()
-        if (workflow[2] === 'dispatches' && method === 'POST')
+        if (workflow[2] === 'dispatches' && method === 'POST') {
+          const { ref, inputs } = body()
+          world.dispatches.push({ workflow: decodeURIComponent(workflow[1]), ref, inputs: inputs ?? {} })
           return { status: 204 }
+        }
         if (workflow[2] === 'runs' && method === 'GET')
           return json({ total_count: 0, workflow_runs: [] })
       }

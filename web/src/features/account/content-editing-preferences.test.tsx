@@ -3,6 +3,11 @@ import { TestI18n } from '#/i18n/test-provider'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
+import {
+  AccountPreferencesContext,
+  useLiveAccountPreferences,
+} from './use-account-preferences'
 import { ContentEditingPreferences } from './content-editing-preferences'
 import { toast } from '#/lib/notifications'
 import type { Root } from 'react-dom/client'
@@ -33,6 +38,14 @@ vi.mock('#/place', async (importOriginal) => ({
     },
   }),
 }))
+// The preferences half of `AccountProviders`, without the session it also reads.
+function Preferences({ children }: { children: ReactNode }) {
+  return (
+    <AccountPreferencesContext value={useLiveAccountPreferences()}>
+      {children}
+    </AccountPreferencesContext>
+  )
+}
 let root: Root
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -62,7 +75,9 @@ async function render() {
   await act(async () =>
     root.render(
       <TestI18n>
-        <ContentEditingPreferences />
+        <Preferences>
+          <ContentEditingPreferences />
+        </Preferences>
       </TestI18n>,
     ),
   )

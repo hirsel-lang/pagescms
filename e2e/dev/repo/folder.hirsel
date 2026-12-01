@@ -1,0 +1,19 @@
+// `folder.create`: a folder is its `.gitkeep`.
+pub type CreateArgs: codec + send {
+    branch: String,
+    collection: String,
+    path: String
+}
+
+fn create(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: CreateArgs) -> Result[
+    iface.OpId, iface.Refusal] {
+    let files = repo.one(repo_kernel.NewFile(path: repo.joined(a.path, "/.gitkeep", ""), base: None,
+        change: Write(string.into_bytes(string.new()))))
+    repo.commit(mut tx, t, caller, FolderCreate, a.branch, repo.joined("Create folder ", a.path,
+        " (via Pages CMS)"), take files)
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(create), repo.CALL_BYTES, runner.DEFAULT_STEPS)
+}

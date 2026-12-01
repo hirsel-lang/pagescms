@@ -1,0 +1,151 @@
+// The Directory-only entries of the dev Repo (docs/DESIGN.md §2.5 "Directory-only entries"),
+// called by the harness with a `directory` token, plus `tick`, which sets the `clock` cell.
+fn is_directory(caller: runner.Caller) -> bool {
+    caller.subject == string.as_bytes(main.DIRECTORY)
+}
+
+fn pair(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[(iface.RepoReply, List[
+    iface.RepoEffect]), store.Error]) -> Result[iface.RepoReply, iface.Refusal] {
+    let (take reply, take out) = r ?=> repo.unavailable_store
+    repo.effects(mut tx, t, now, take out)?
+    Ok(take reply)
+}
+
+fn kernel_out(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[repo_kernel.Out[
+    iface.RepoReply], repo_kernel.Fault]) -> Result[iface.RepoReply, iface.Refusal] {
+    let repo_kernel.Out(reply: take reply, effects: take out) = r ?=> repo.fault
+    repo.effects(mut tx, t, now, take out)?
+    Ok(take reply)
+}
+
+fn dispatch(mut tx: store.Tx, t: main.Tables, now: u64, c: iface.RepoCall) -> Result[
+    iface.RepoReply, iface.Refusal] {
+    match c {
+        Identify(facts) => {
+            let got = repo_kernel.identify(mut tx, t.k, clone(facts))
+            kernel_out(mut tx, t, now, take got)
+        },
+        Admit(a) => {
+            let got = repo_kernel.admit(mut tx, t.k.deps.access, a)
+            pair(mut tx, t, now, take got)
+        },
+        Revoke(uid, version) => Ok(repo_kernel.revoke(mut tx, t.k.deps.access, uid,
+            version) ?=> repo.unavailable_store),
+        CollabPut(op, items) => {
+            let got = repo_kernel.collab_put(mut tx, t.k.deps.access, op, items, now)
+            pair(mut tx, t, now, take got)
+        },
+        CollabRemove(op, email) => {
+            let got = repo_kernel.collab_remove(mut tx, t.k.deps.access, op, email, now)
+            pair(mut tx, t, now, take got)
+        },
+        Forget(uid, email) => {
+            let (take reply, take out) = repo_kernel.forget_user(mut tx, t.k, uid,
+                email) ?=> repo.fault
+            repo.effects(mut tx, t, now, take out)?
+            Ok(take reply)
+        },
+        Ingest(delivery, event) => {
+            let got = repo_kernel.ingest_event(mut tx, t.k, now, delivery, event)
+            kernel_out(mut tx, t, now, take got)
+        },
+        MirrorApply(batch) => {
+            let got = repo_kernel.mirror_apply(mut tx, t.k.deps.mirror, clone(batch),
+                repo_kernel.json_fields)
+            kernel_out(mut tx, t, now, take got)
+        },
+        MirrorSeal(branch, target) => {
+            let got = repo_kernel.mirror_seal(mut tx, t.k.deps.mirror, now, branch, clone(target),
+                repo_kernel.json_fields)
+            kernel_out(mut tx, t, now, take got)
+        },
+        BranchesPut(heads, version) => {
+            let got = repo_kernel.branches_put(mut tx, t.k.deps.mirror, clone(heads), version)
+            kernel_out(mut tx, t, now, take got)
+        },
+        ConfigPut(put) => {
+            let got = repo_kernel.config_put(mut tx, t.k.deps.mirror, now, clone(put),
+                repo_kernel.json_fields)
+            kernel_out(mut tx, t, now, take got)
+        },
+        Claim(within_ms) => {
+            let repo_kernel.Out(reply: take got, effects: take out) = repo_kernel.claim(mut tx, t.k,
+                now, within_ms) ?=> repo.fault
+            repo.effects(mut tx, t, now, take out)?
+            Ok(Claimed(take got))
+        },
+        Complete(lease, result) => {
+            repo_kernel.complete(mut tx, t.k, now, lease, result,
+                repo_kernel.json_fields) ?=> repo.fault
+            Ok(Done)
+        },
+        Release(lease, not_before_ms) => {
+            let out = repo_kernel.release(mut tx, t.k, now, lease, not_before_ms) ?=> repo.fault
+            repo.effects(mut tx, t, now, take out)?
+            Ok(Done)
+        },
+        OutboxOp(op) => Ok(Op(repo_kernel.outbox_op(tx, t.k, op) ?=> repo.fault)),
+        OutboxFiles(op, from) => Ok(Files(repo_kernel.outbox_files(tx, t.k, op,
+            from) ?=> repo.fault)),
+        OutboxPart(op, file_no, n) => Ok(Part(repo_kernel.outbox_part(tx, t.k, op, file_no,
+            n) ?=> repo.fault)),
+        Purge(_) => {
+            let out = repo_kernel.purge(mut tx, t.k, now, repo_kernel.PURGE_ROWS) ?=> repo.fault
+            repo.effects(mut tx, t, now, take out)?
+            Ok(Done)
+        },
+        AuthorizeMedia(ask) => Ok(Media(repo_kernel.authorize_media(tx, t.k, now, clone(
+            ask)) ?=> repo.fault)),
+        CacheReset(scope) => {
+            let got = repo_kernel.cache_reset(mut tx, t.k, scope)
+            kernel_out(mut tx, t, now, take got)
+        },
+        Keys(keyset, signature) => Ok(repo_kernel.rotate_keys(mut tx, t.k, clone(keyset), clone(
+            signature)) ?=> repo.fault),
+        CollabRevoke(op, which) => {
+            let got = repo_kernel.collab_revoke(mut tx, t.k.deps.access, op, which, now)
+            pair(mut tx, t, now, take got)
+        },
+    }
+}
+
+fn call(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take c: iface.RepoCall) -> Result[
+    iface.RepoReply, iface.Refusal] {
+    if !is_directory(caller) {
+        return Error(PermissionDenied(string.from("Directory only")))
+    }
+    let now = repo.now_of(tx, t)?
+    let reply = dispatch(mut tx, t, now, c)?
+    Ok(take reply)
+}
+
+/// Sets the time kernels read, and runs the queue's lease expiry (`wake`) at that time. The
+/// first tick also writes the `identity` cell from the seed `repo_id`.
+pub type Tick: codec + send {
+    now_ms: u64,
+    repo_id: iface.RepoId
+}
+
+fn tick(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Tick) -> Result[(),
+    iface.Refusal] {
+    if !is_directory(caller) {
+        return Error(PermissionDenied(string.from("Directory only")))
+    }
+    store.cell_set(mut tx, t.clock, a.now_ms) ?=> repo.unavailable_store
+    let held = store.cell_fetch(tx, t.k.deps.identity) ?=> repo.unavailable_store
+    if let None = held {
+        store.cell_set(mut tx, t.k.deps.identity, iface.RepoIdentity(repo_id: clone(a.repo_id),
+            facts: None, state: Live)) ?=> repo.unavailable_store
+    }
+    let out = repo_kernel.wake(mut tx, t.k, a.now_ms, repo_kernel.PURGE_ROWS) ?=> repo.fault
+    if list.len(out) > 0 {
+        repo.effects(mut tx, t, a.now_ms, take out)?
+    }
+    Ok(())
+}
+
+pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    runner.transact_unrecovered(mut r, code.describe(call), 4194304u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(tick), 1048576u64, runner.DEFAULT_STEPS)
+}

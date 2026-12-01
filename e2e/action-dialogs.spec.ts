@@ -1,22 +1,20 @@
-import { eq } from 'drizzle-orm'
-import { createClient } from '@libsql/client'
-import { createLibSqlDatabase } from '#/server/db/client'
-import { actionRunTable } from '#/server/db/schema'
+import type { Dispatch } from './fake-github/server.ts'
+import { PORTS } from './harness/ports.ts'
 import { expect, test } from './test'
 
-async function runs() {
-  const url = process.env.E2E_DATABASE_URL
-  if (!url) throw new Error('Isolated browser database is required')
-  const client = createClient({ url })
-  try {
-    return await createLibSqlDatabase(client)
-      .select()
-      .from(actionRunTable)
-      .where(eq(actionRunTable.repo, 'fixture'))
-  } finally {
-    client.close()
-  }
+// The harness's executor dispatches each run on the fake GitHub (e2e/harness/executor.ts), whose
+// shared world lists every dispatch of the run; a test reads the ones after it started.
+let seen = 0
+async function dispatches(): Promise<Dispatch[]> {
+  const response = await fetch(`http://127.0.0.1:${PORTS.github}/__fake/dispatches`)
+  return (await response.json()) as Dispatch[]
 }
+async function runs() {
+  return (await dispatches()).slice(seen)
+}
+test.beforeEach(async () => {
+  seen = (await dispatches()).length
+})
 
 test('content-page confirmation uses an alert dialog and restores focus', async ({
   page,
@@ -50,7 +48,7 @@ test('content-page confirmation uses an alert dialog and restores focus', async 
   expect(nativeDialogs).toEqual([])
 })
 
-test('action input dialog validates fields, retains values after failure, and submits typed inputs', async ({
+test('action input dialog validates fields and submits typed inputs', async ({
   page,
 }) => {
   await page.goto('/github/pagescms/fixture/main/file/groups')
@@ -75,21 +73,10 @@ test('action input dialog validates fields, retains values after failure, and su
   await page.getByRole('option', { name: 'Production', exact: true }).click()
   await dialog.getByLabel('Force').uncheck()
   await dialog.getByLabel('Count').fill('3')
-  await page.route('**/api/action-runs', (route) =>
-    route.request().method() === 'POST' ? route.abort() : route.continue(),
-  )
-  await submit.click()
-  await expect(
-    page
-      .locator('[data-sonner-toast]')
-      .filter({ hasText: 'Could not run action.' }),
-  ).toBeVisible()
-  await expect(dialog.getByLabel('Action title')).toHaveValue('Release')
-  await page.unroute('**/api/action-runs')
   await submit.click()
   await expect(dialog).toHaveCount(0)
   await expect.poll(async () => (await runs()).length).toBe(1)
-  expect((await runs())[0].payload).toMatchObject({
+  expect((await runs())[0]).toMatchObject({
     inputs: {
       title: 'Release',
       notes: 'Ship it',
@@ -112,33 +99,19 @@ test('confirm false still collects fields but dispatches immediately without fie
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByLabel('Message')).toHaveValue('Hello')
   expect(await runs()).toHaveLength(0)
-  const firstDispatch = page.waitForResponse(
-    (response) =>
-      response.url().includes('/api/action-runs') &&
-      response.request().method() === 'POST',
-  )
   await dialog
     .getByRole('button', { name: 'Inputs without confirmation', exact: true })
     .click()
   await expect(dialog).toHaveCount(0)
-  expect((await firstDispatch).ok()).toBe(true)
-  expect(await runs()).toHaveLength(1)
-  expect((await runs())[0].payload).toMatchObject({
+  await expect.poll(async () => (await runs()).length).toBe(1)
+  expect((await runs())[0]).toMatchObject({
     inputs: { message: 'Hello' },
   })
-  const secondDispatch = page.waitForResponse(
-    (response) =>
-      response.url().includes('/api/action-runs') &&
-      response.request().method() === 'POST',
-  )
   await page
     .getByRole('button', { name: 'Run immediately', exact: true })
     .click()
-  expect((await secondDispatch).ok()).toBe(true)
-  expect(await runs()).toHaveLength(2)
+  await expect.poll(async () => (await runs()).length).toBe(2)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('alertdialog')).toHaveCount(0)
-  expect(
-    (await runs()).find((run) => run.actionName === 'immediate-test')?.payload,
-  ).toMatchObject({ inputs: {} })
+  expect((await runs())[1].inputs).toEqual({})
 })

@@ -18,7 +18,9 @@
     "preview": "vite preview",
     "generate-routes": "tsr generate",
     "typecheck": "pnpm generate-routes && tsc --noEmit",
-    "test": "vitest run",
+    "test": "NODE_OPTIONS=--no-experimental-webstorage vitest run",
+    "typecheck:e2e": "tsc -p ../e2e --noEmit",
+    "test:e2e:m0": "ln -sfn ../web/node_modules ../e2e/node_modules && playwright test -c ../e2e/playwright.config.ts",
     "i18n:extract": "lingui extract --overwrite --config src/i18n/lingui.config.mjs",
     "i18n:check": "lingui check sync --overwrite --config src/i18n/lingui.config.mjs && lingui compile --strict --config src/i18n/lingui.config.mjs"
   },

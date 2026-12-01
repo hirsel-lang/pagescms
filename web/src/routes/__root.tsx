@@ -14,6 +14,7 @@ import {
 } from '@tanstack/react-router'
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
 import { DirectoryProvider, type PagesPlace } from '#/place'
+import { AccountProviders } from '#/features/account/account-providers'
 import type { AuthenticationState } from '#/lib/authentication'
 import { Button } from '#/components/ui/button'
 import { StartupError } from '#/components/startup-error'
@@ -79,7 +80,9 @@ function RootComponent() {
   const { directory } = Route.useLoaderData()
   return directory ? (
     <DirectoryProvider place={directory}>
-      <Outlet />
+      <AccountProviders>
+        <Outlet />
+      </AccountProviders>
     </DirectoryProvider>
   ) : (
     <Outlet />
