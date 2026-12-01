@@ -450,6 +450,13 @@ msgstr "{0} 必须先成为节点条目才能包含子条目。"
 msgid "{0} selected"
 msgstr "已选择 {0} 项"
 
+#. placeholder {0}: action.label
+#. placeholder {0}: actionOptions.get(run.row.action_name) ?? run.row.action_name
+#: ../components/repository-action-buttons.tsx
+#: ../features/admin/actions-page.tsx
+msgid "{0} started."
+msgstr "{0} 已开始。"
+
 #. placeholder {0}: account.login
 #. placeholder {0}: commit.authorName
 #. placeholder {0}: project.owner
@@ -940,6 +947,7 @@ msgstr "所有分支…"
 msgid "All projects"
 msgstr "所有项目"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "All sessions revoked"
 msgstr "所有会话均已撤销"
@@ -1050,7 +1058,7 @@ msgstr "块必须具有 ''fields'' 属性或从组件继承一个属性。"
 msgid "Bold"
 msgstr "粗体"
 
-#: ../features/media/media-mutations.ts
+#: ../features/media/media-browser.tsx
 msgid "Both files were kept. Copy saved to {destination}."
 msgstr "已保留两个文件。副本已保存到 {destination}。"
 
@@ -1101,9 +1109,14 @@ msgstr "项目符号列表"
 msgid "Cache"
 msgstr "缓存"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "Cache cleared"
 msgstr "缓存已清除"
+
+#: ../features/admin/cache-page.tsx
+msgid "Cache cleared."
+msgstr "缓存已清除。"
 
 #: known-errors.ts
 msgid "Cache database is required"
@@ -1223,7 +1236,7 @@ msgstr "为此文件选择一个文件夹。"
 msgid "Choose a message for this content save."
 msgstr "为此内容保存选择一条消息。"
 
-#. placeholder {0}: data.collection.path
+#. placeholder {0}: collection.path
 #: ../features/collections/collection-page.tsx
 msgid "Choose a path under {0}."
 msgstr "选择{0}下的路径。"
@@ -1656,13 +1669,17 @@ msgstr "无法更改语言。请重试。"
 msgid "Could not check translations."
 msgstr "无法检查翻译。"
 
+#: ../features/content/use-entry-actions.tsx
+msgid "Could not complete the file operation."
+msgstr "无法完成文件操作。"
+
 #: ../features/content/content-mutations.ts
-msgid "Could not complete the file operation. Your local draft is retained."
-msgstr "无法完成文件操作。您的本地草稿已保留。"
+#~ msgid "Could not complete the file operation. Your local draft is retained."
+#~ msgstr "无法完成文件操作。您的本地草稿已保留。"
 
 #: ../features/media/media-mutations.ts
-msgid "Could not complete the media operation."
-msgstr "无法完成媒体操作。"
+#~ msgid "Could not complete the media operation."
+#~ msgstr "无法完成媒体操作。"
 
 #: known-errors.ts
 msgid "Could not complete the operation."
@@ -1684,9 +1701,21 @@ msgstr "无法创建仓库标识"
 msgid "Could not create the branch."
 msgstr "无法创建分支。"
 
+#: ../components/collection-entry-creator.tsx
+msgid "Could not create the entry."
+msgstr "无法创建条目。"
+
+#: ../features/media/media-mutations.ts
+msgid "Could not create the folder."
+msgstr "无法创建文件夹。"
+
 #: ../features/dashboard/repository-templates.tsx
 msgid "Could not create the repository."
 msgstr "无法创建仓库。"
+
+#: ../features/media/media-mutations.ts
+msgid "Could not delete the file."
+msgstr "无法删除文件。"
 
 #: ../features/account/delete-account.tsx
 msgid "Could not delete your account. Try again."
@@ -1718,19 +1747,27 @@ msgid "Could not leave the project."
 msgstr "无法退出项目。"
 
 #: ../features/settings/account-settings-contribution.tsx
-msgid "Could not load {label}"
-msgstr "无法加载{label}"
+#~ msgid "Could not load {label}"
+#~ msgstr "无法加载{label}"
 
 #: ../features/settings/user-settings-skeleton.tsx
 #: ../features/settings/user-settings.tsx
 msgid "Could not load account settings"
 msgstr "无法加载账户设置"
 
+#: ../features/admin/actions-page.tsx
+msgid "Could not load action runs."
+msgstr "无法加载操作运行记录。"
+
 #: ../components/repository-shell.tsx
 #: ../features/dashboard/branch-manager.tsx
 #: ../features/dashboard/create-branch-dialog.tsx
-msgid "Could not load branches."
-msgstr "无法加载分支。"
+#~ msgid "Could not load branches."
+#~ msgstr "无法加载分支。"
+
+#: ../features/admin/cache-page.tsx
+msgid "Could not load cache status."
+msgstr "无法加载缓存状态。"
 
 #: ../features/admin/cache-files.tsx
 msgid "Could not load cached files."
@@ -1744,7 +1781,7 @@ msgstr "无法加载变更对比"
 #~ msgid "Could not load entries"
 #~ msgstr "无法加载条目"
 
-#. placeholder {0}: failedEntry.name
+#. placeholder {0}: failedFolder.path
 #: ../features/collections/collection-table.tsx
 msgid "Could not load entries for {0}."
 msgstr "无法加载 {0} 的条目。"
@@ -1771,8 +1808,8 @@ msgid "Could not load media."
 msgstr "无法加载媒体。"
 
 #: ../features/activity/activity-feed.tsx
-msgid "Could not load more activity."
-msgstr "无法加载更多活动。"
+#~ msgid "Could not load more activity."
+#~ msgstr "无法加载更多活动。"
 
 #: ../features/dashboard/create-branch-dialog.tsx
 #~ msgid "Could not load or create branches."
@@ -1823,8 +1860,8 @@ msgstr "无法加载最新版本。您的草稿将被保留。"
 #~ msgstr "无法加载该语言。"
 
 #: ../features/collections/collection-page.tsx
-msgid "Could not load this language. Previous results are still shown."
-msgstr "无法加载此语言。仍显示之前的结果。"
+#~ msgid "Could not load this language. Previous results are still shown."
+#~ msgstr "无法加载此语言。仍显示之前的结果。"
 
 #: ../features/repository/overview-local-files.tsx
 msgid "Could not load your entries."
@@ -1833,6 +1870,10 @@ msgstr "无法加载您的条目。"
 #: ../features/admin/actions-page.tsx
 msgid "Could not manage action run."
 msgstr "无法管理操作运行。"
+
+#: ../features/media/media-mutations.ts
+msgid "Could not move the file."
+msgstr "无法移动文件。"
 
 #. placeholder {0}: parseErrorPaths.length
 #: ../features/collections/collection-page.tsx
@@ -1868,8 +1909,8 @@ msgstr "无法记录仓库标识"
 #~ msgstr "无法刷新操作。"
 
 #: ../features/admin/actions-page.tsx
-msgid "Could not refresh actions. The displayed results may be out of date."
-msgstr "无法刷新操作。显示的结果可能已过时。"
+#~ msgid "Could not refresh actions. The displayed results may be out of date."
+#~ msgstr "无法刷新操作。显示的结果可能已过时。"
 
 #: ../features/admin/cache-page.tsx
 msgid "Could not refresh cache status."
@@ -1900,16 +1941,16 @@ msgid "Could not refresh media. The displayed results may be out of date."
 msgstr "无法刷新媒体。显示的结果可能已过时。"
 
 #: ../features/admin/sign-in-allowlist.tsx
-msgid "Could not refresh sign-in rules. The displayed results may be out of date."
-msgstr "无法刷新登录规则。显示的结果可能已过期。"
+#~ msgid "Could not refresh sign-in rules. The displayed results may be out of date."
+#~ msgstr "无法刷新登录规则。显示的结果可能已过期。"
 
 #: ../features/admin/sign-in-allowlist.tsx
 #~ msgid "Could not refresh the allowlist. The displayed results may be out of date."
 #~ msgstr "无法刷新允许列表。显示的结果可能已过期。"
 
 #: ../features/editor/file-locale-menu.tsx
-msgid "Could not refresh translations. The displayed results may be out of date."
-msgstr "无法刷新翻译。显示的结果可能已过时。"
+#~ msgid "Could not refresh translations. The displayed results may be out of date."
+#~ msgstr "无法刷新翻译。显示的结果可能已过时。"
 
 #: ../features/drafts/draft-merge-dialog.tsx
 msgid "Could not reload changes"
@@ -1918,6 +1959,10 @@ msgstr "无法重新加载更改"
 #: ../features/admin/collaborators-page.tsx
 msgid "Could not remove collaborator."
 msgstr "无法删除协作者。"
+
+#: ../features/media/media-mutations.ts
+msgid "Could not rename the file."
+msgstr "无法重命名文件。"
 
 #: ../features/drafts/draft-save-button.tsx
 #~ msgid "Could not restore or save this draft."
@@ -1942,6 +1987,10 @@ msgstr "无法运行操作。"
 #: ../features/drafts/use-content-draft.tsx
 #~ msgid "Could not save"
 #~ msgstr "无法保存"
+
+#: ../components/content-entry-editor.tsx
+msgid "Could not save changes."
+msgstr "无法保存更改。"
 
 #: ../features/drafts/use-content-draft.tsx
 msgid "Could not save changes. Check the draft for details."
@@ -1991,6 +2040,10 @@ msgstr "无法退出登录。请重试。"
 msgid "Could not start this translation."
 msgstr "无法开始翻译。"
 
+#: ../components/collection-entry-creator.tsx
+msgid "Could not store the draft."
+msgstr "无法保存草稿。"
+
 #: known-errors.ts
 msgid "Could not update “{value0}”. Check Actions for its status."
 msgstr "无法更新“{value0}”。请在“操作”中查看其状态。"
@@ -2000,8 +2053,12 @@ msgid "Could not update action runs. Refresh Actions to try again."
 msgstr "无法更新操作运行记录。请刷新“操作”后重试。"
 
 #: ../features/admin/configuration-page.tsx
-msgid "Could not update configuration. Your local draft is retained."
-msgstr "无法更新配置。您的本地草稿将被保留。"
+msgid "Could not update configuration. Your draft is retained."
+msgstr "无法更新配置。您的草稿已保留。"
+
+#: ../features/admin/configuration-page.tsx
+#~ msgid "Could not update configuration. Your local draft is retained."
+#~ msgstr "无法更新配置。您的本地草稿将被保留。"
 
 #: ../features/admin/sign-in-allowlist.tsx
 msgid "Could not update sign-in rules."
@@ -2015,7 +2072,6 @@ msgstr "无法更新登录规则。"
 msgid "Could not update the cache."
 msgstr "无法更新缓存。"
 
-#: ../features/repository/overview-media-upload.tsx
 #: known-errors.ts
 msgid "Could not upload media."
 msgstr "无法上传媒体。"
@@ -2087,7 +2143,6 @@ msgstr "此集合已禁止创建条目"
 msgid "Creating this content is disabled"
 msgstr "已禁止创建此内容"
 
-#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Creating…"
@@ -2178,6 +2233,10 @@ msgstr "已禁止删除此内容"
 #: ../features/media/media-browser.tsx
 msgid "Deleting this file can break links to it in your content."
 msgstr "删除此文件可能会导致内容中指向它的链接失效。"
+
+#: ../features/media/media-browser.tsx
+msgid "Deleting…"
+msgstr "正在删除…"
 
 #: known-errors.ts
 msgid "Delimiters must be strings"
@@ -2311,7 +2370,7 @@ msgid "Edit {0}"
 msgstr "编辑{0}"
 
 #. placeholder {0}: params._splat ?? 'entry'
-#. placeholder {1}: loaderData?.label ?? params.name
+#. placeholder {1}: params.name
 #: ../routes/github.$owner.$repo.$branch.collection.$name_.entry.$.tsx
 msgid "Edit {0} | {1}"
 msgstr "编辑{0} | {1}"
@@ -2464,6 +2523,10 @@ msgstr "条目操作上下文无效"
 msgid "Entry actions"
 msgstr "条目操作"
 
+#: ../components/collection-entry-creator.tsx
+msgid "Entry created"
+msgstr "条目已创建"
+
 #: known-errors.ts
 msgid "Entry exceeds the 5 MB limit"
 msgstr "条目超过 5 MB 限制"
@@ -2579,17 +2642,17 @@ msgid "File actions cannot define a ''scope''."
 msgstr "文件操作不能定义 ''scope''。"
 
 #: ../features/content/content-mutations.ts
-msgid "File created"
-msgstr "文件已创建"
+#~ msgid "File created"
+#~ msgstr "文件已创建"
 
-#: ../features/content/content-mutations.ts
+#: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
 msgid "File deleted"
 msgstr "文件已删除"
 
 #: ../features/content/use-entry-actions.tsx
-msgid "File deleted. A newer local draft was retained for download."
-msgstr "文件已删除。已保留较新的本地草稿，可供下载。"
+#~ msgid "File deleted. A newer local draft was retained for download."
+#~ msgstr "文件已删除。已保留较新的本地草稿，可供下载。"
 
 #: ../features/media/media-mutations.ts
 msgid "File moved"
@@ -2599,16 +2662,16 @@ msgstr "文件已移动"
 msgid "File not found"
 msgstr "找不到文件"
 
-#: ../features/content/content-mutations.ts
+#: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
 msgid "File renamed"
 msgstr "文件已重命名"
 
 #: ../features/content/use-entry-actions.tsx
-msgid "File renamed. Some local drafts could not be moved and were retained for recovery."
-msgstr "文件已重命名。部分本地草稿无法移动，已保留以供恢复。"
+#~ msgid "File renamed. Some local drafts could not be moved and were retained for recovery."
+#~ msgstr "文件已重命名。部分本地草稿无法移动，已保留以供恢复。"
 
-#: ../features/content/content-mutations.ts
+#: ../features/drafts/use-content-draft.tsx
 msgid "File saved"
 msgstr "文件已保存"
 
@@ -3338,7 +3401,6 @@ msgstr "上传重命名策略无效"
 msgid "Invalid value"
 msgstr "无效值"
 
-#: ../features/collaborators/collaborator-status.tsx
 #: known-errors.ts
 msgid "Invitation expired"
 msgstr "邀请已过期"
@@ -3356,7 +3418,6 @@ msgstr "邀请已发送"
 msgid "Invitations expire after 24 hours."
 msgstr "邀请将在 24 小时后过期。"
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Invite collaborator"
@@ -3471,6 +3532,10 @@ msgstr "浅色"
 msgid "Light, dark, or system. Applies only to this browser."
 msgstr "浅色、深色或跟随系统。仅适用于此浏览器。"
 
+#: ../features/collaborators/collaborator-status.tsx
+msgid "Limited access"
+msgstr "受限访问"
+
 #: ../components/ui/editor/index.tsx
 msgid "Link"
 msgstr "链接"
@@ -3505,12 +3570,12 @@ msgstr "正在加载活动"
 
 #: ../components/repository-shell.tsx
 #: ../features/dashboard/branch-manager.tsx
-msgid "Loading branches"
-msgstr "正在加载分支"
+#~ msgid "Loading branches"
+#~ msgstr "正在加载分支"
 
 #: ../components/repository-shell.tsx
-msgid "Loading branches…"
-msgstr "正在加载分支…"
+#~ msgid "Loading branches…"
+#~ msgstr "正在加载分支…"
 
 #: ../features/admin/cache-skeleton.tsx
 msgid "Loading cache"
@@ -3819,8 +3884,8 @@ msgid "Move to…"
 msgstr "移动到…"
 
 #: ../features/media/media-mutations.ts
-msgid "Moving {filename}…"
-msgstr "正在移动 {filename}…"
+#~ msgid "Moving {filename}…"
+#~ msgstr "正在移动 {filename}…"
 
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
@@ -3854,8 +3919,8 @@ msgstr "中性"
 msgid "New entry"
 msgstr "新条目"
 
-#. placeholder {0}: loaderData?.label ?? params.name
-#. placeholder {1}: match.loaderDeps.parent ? ` / ${match.loaderDeps.parent}` : ''
+#. placeholder {0}: params.name
+#. placeholder {1}: match.search.parent ? ` / ${match.search.parent}` : ''
 #: ../routes/github.$owner.$repo.$branch.collection.$name_.new.tsx
 msgid "New entry | {0}{1}"
 msgstr "新条目 | {0}{1}"
@@ -4120,7 +4185,7 @@ msgstr "或者"
 msgid "Organization"
 msgstr "组织"
 
-#: ../features/media/media-mutations.ts
+#: ../features/media/media-browser.tsx
 msgid "Original file changed"
 msgstr "原始文件已更改"
 
@@ -4142,7 +4207,6 @@ msgid "core.fallback.bc3023b360"
 msgstr "找不到页面"
 
 #: ../features/repository/repository-route-state.tsx
-#: ../routes/github.$owner.$repo.$branch.$page.tsx
 #: ../routes/github.$owner.$repo.$branch.actions.tsx
 #: ../routes/github.$owner.$repo.$branch.cache.tsx
 #: ../routes/github.$owner.$repo.$branch.collaborators.tsx
@@ -4353,13 +4417,11 @@ msgstr "引用分页未推进"
 msgid "Reference request is too large"
 msgstr "引用请求过大"
 
-#: ../features/admin/actions-page.tsx
 #: ../features/admin/actions-skeleton.tsx
 #: ../features/collections/collection-page.tsx
 msgid "Refresh"
 msgstr "刷新"
 
-#: ../features/admin/actions-page.tsx
 #: ../features/admin/actions-skeleton.tsx
 msgid "Refresh action runs"
 msgstr "刷新操作运行"
@@ -4373,7 +4435,6 @@ msgid "Refreshing results"
 msgstr "正在刷新结果"
 
 #: ../features/drafts/use-draft-merge.tsx
-#: ../features/settings/account-settings-contribution.tsx
 msgid "Reload page"
 msgstr "重新加载页面"
 
@@ -4531,7 +4592,6 @@ msgstr "重命名翻译"
 msgid "Renaming this content is disabled"
 msgstr "已禁用重命名此内容"
 
-#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Renaming…"
@@ -4580,7 +4640,7 @@ msgstr "仓库"
 msgid "Repository"
 msgstr "仓库"
 
-#. placeholder {0}: repository.repo
+#. placeholder {0}: repository.name
 #: ../features/dashboard/repository-templates.tsx
 msgid "Repository “{0}” created"
 msgstr "仓库“{0}”已创建"
@@ -4760,16 +4820,16 @@ msgid "Save changes"
 msgstr "保存更改"
 
 #: ../features/collections/collection-table.tsx
-msgid "Saving…"
-msgstr "正在保存…"
+#~ msgid "Saving…"
+#~ msgstr "正在保存…"
 
 #: known-errors.ts
 msgid "Schema is not a collection"
 msgstr "架构不是集合"
 
 #: ../features/collections/collection-table.tsx
-msgid "Search"
-msgstr "搜索"
+#~ msgid "Search"
+#~ msgstr "搜索"
 
 #: ../features/admin/admin-loading.tsx
 msgid "Search {id}"
@@ -4811,13 +4871,11 @@ msgstr "搜索分支…"
 msgid "Search by name"
 msgstr "按名称搜索"
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Search collaborators"
 msgstr "搜索协作者"
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Search collaborators…"
@@ -5195,8 +5253,8 @@ msgid "The cached configuration is fetched again when needed after clearing."
 msgstr "清除缓存后，需要时将重新获取配置。"
 
 #: ../features/settings/user-settings.tsx
-msgid "The connected GitHub account was not found."
-msgstr "未找到连接的 GitHub 账户。"
+#~ msgid "The connected GitHub account was not found."
+#~ msgstr "未找到连接的 GitHub 账户。"
 
 #: known-errors.ts
 msgid "The content configuration changed. Reload before reviewing your draft."
@@ -5239,8 +5297,8 @@ msgid "The file is already in this folder"
 msgstr "该文件已在此文件夹中"
 
 #: ../features/content/content-mutations.ts
-msgid "The file operation completed, but local recovery data could not be updated."
-msgstr "文件操作已完成，但无法更新本地恢复数据。"
+#~ msgid "The file operation completed, but local recovery data could not be updated."
+#~ msgstr "文件操作已完成，但无法更新本地恢复数据。"
 
 #: known-errors.ts
 msgid "The file was deleted, but a newer local draft was retained for download."
@@ -5272,8 +5330,8 @@ msgid "core.error.invitation-revoked"
 msgstr "邀请已被撤销"
 
 #: ../features/media/media-mutations.ts
-msgid "The media operation completed, but its local view could not be updated."
-msgstr "媒体操作已完成，但无法更新其本地视图。"
+#~ msgid "The media operation completed, but its local view could not be updated."
+#~ msgstr "媒体操作已完成，但无法更新其本地视图。"
 
 #: ../routes/__root.tsx
 msgid "The open-source CMS for GitHub repositories."
@@ -5319,6 +5377,10 @@ msgstr "此地址的仓库已更改。请重新加载后再继续。"
 #: known-errors.ts
 msgid "The repository at this address changed. Reload before saving."
 msgstr "此地址的仓库已更改。请重新加载后再保存。"
+
+#: ../features/collections/collection-page.tsx
+msgid "The repository closed."
+msgstr "仓库已关闭。"
 
 #: known-errors.ts
 msgid "The repository configuration is invalid"
@@ -5711,6 +5773,7 @@ msgstr "使用集合创建流程创建新的翻译组"
 msgid "User menu"
 msgstr "用户菜单"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "User sessions revoked"
 msgstr "用户会话被撤销"

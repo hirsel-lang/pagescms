@@ -450,6 +450,13 @@ msgstr "{0} debe convertirse en una entrada de nodo antes de poder contener elem
 msgid "{0} selected"
 msgstr "{0} seleccionados"
 
+#. placeholder {0}: action.label
+#. placeholder {0}: actionOptions.get(run.row.action_name) ?? run.row.action_name
+#: ../components/repository-action-buttons.tsx
+#: ../features/admin/actions-page.tsx
+msgid "{0} started."
+msgstr "{0} iniciada."
+
 #. placeholder {0}: account.login
 #. placeholder {0}: commit.authorName
 #. placeholder {0}: project.owner
@@ -940,6 +947,7 @@ msgstr "Todas las ramas…"
 msgid "All projects"
 msgstr "Todos los proyectos"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "All sessions revoked"
 msgstr "Todas las sesiones revocadas"
@@ -1050,7 +1058,7 @@ msgstr "Los bloques deben tener un atributo ''fields'' o heredar uno de un compo
 msgid "Bold"
 msgstr "Negrita"
 
-#: ../features/media/media-mutations.ts
+#: ../features/media/media-browser.tsx
 msgid "Both files were kept. Copy saved to {destination}."
 msgstr "Se conservaron ambos archivos. Copia guardada en {destination}."
 
@@ -1101,9 +1109,14 @@ msgstr "Lista con viñetas"
 msgid "Cache"
 msgstr "Caché"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "Cache cleared"
 msgstr "Caché borrada"
+
+#: ../features/admin/cache-page.tsx
+msgid "Cache cleared."
+msgstr "Caché borrada."
 
 #: known-errors.ts
 msgid "Cache database is required"
@@ -1223,7 +1236,7 @@ msgstr "Elija una carpeta para este archivo."
 msgid "Choose a message for this content save."
 msgstr "Elija un mensaje para este guardado de contenido."
 
-#. placeholder {0}: data.collection.path
+#. placeholder {0}: collection.path
 #: ../features/collections/collection-page.tsx
 msgid "Choose a path under {0}."
 msgstr "Elija una ruta dentro de {0}."
@@ -1656,13 +1669,17 @@ msgstr "No se pudo cambiar el idioma. Inténtelo de nuevo."
 msgid "Could not check translations."
 msgstr "No se pudieron comprobar las traducciones."
 
+#: ../features/content/use-entry-actions.tsx
+msgid "Could not complete the file operation."
+msgstr "No se pudo completar la operación de archivo."
+
 #: ../features/content/content-mutations.ts
-msgid "Could not complete the file operation. Your local draft is retained."
-msgstr "No se pudo completar la operación con el archivo. Se ha conservado su borrador local."
+#~ msgid "Could not complete the file operation. Your local draft is retained."
+#~ msgstr "No se pudo completar la operación con el archivo. Se ha conservado su borrador local."
 
 #: ../features/media/media-mutations.ts
-msgid "Could not complete the media operation."
-msgstr "No se pudo completar la operación con los archivos multimedia."
+#~ msgid "Could not complete the media operation."
+#~ msgstr "No se pudo completar la operación con los archivos multimedia."
 
 #: known-errors.ts
 msgid "Could not complete the operation."
@@ -1684,9 +1701,21 @@ msgstr "No se pudo crear la identidad del repositorio"
 msgid "Could not create the branch."
 msgstr "No se pudo crear la rama."
 
+#: ../components/collection-entry-creator.tsx
+msgid "Could not create the entry."
+msgstr "No se pudo crear la entrada."
+
+#: ../features/media/media-mutations.ts
+msgid "Could not create the folder."
+msgstr "No se pudo crear la carpeta."
+
 #: ../features/dashboard/repository-templates.tsx
 msgid "Could not create the repository."
 msgstr "No se pudo crear el repositorio."
+
+#: ../features/media/media-mutations.ts
+msgid "Could not delete the file."
+msgstr "No se pudo eliminar el archivo."
 
 #: ../features/account/delete-account.tsx
 msgid "Could not delete your account. Try again."
@@ -1718,19 +1747,27 @@ msgid "Could not leave the project."
 msgstr "No se pudo salir del proyecto."
 
 #: ../features/settings/account-settings-contribution.tsx
-msgid "Could not load {label}"
-msgstr "No se pudo cargar {label}"
+#~ msgid "Could not load {label}"
+#~ msgstr "No se pudo cargar {label}"
 
 #: ../features/settings/user-settings-skeleton.tsx
 #: ../features/settings/user-settings.tsx
 msgid "Could not load account settings"
 msgstr "No se pudo cargar la configuración de la cuenta"
 
+#: ../features/admin/actions-page.tsx
+msgid "Could not load action runs."
+msgstr "No se pudieron cargar las ejecuciones de acciones."
+
 #: ../components/repository-shell.tsx
 #: ../features/dashboard/branch-manager.tsx
 #: ../features/dashboard/create-branch-dialog.tsx
-msgid "Could not load branches."
-msgstr "No se pudieron cargar las ramas."
+#~ msgid "Could not load branches."
+#~ msgstr "No se pudieron cargar las ramas."
+
+#: ../features/admin/cache-page.tsx
+msgid "Could not load cache status."
+msgstr "No se pudo cargar el estado de la caché."
 
 #: ../features/admin/cache-files.tsx
 msgid "Could not load cached files."
@@ -1744,7 +1781,7 @@ msgstr "No se pudo cargar la revisión de cambios"
 #~ msgid "Could not load entries"
 #~ msgstr "No se pudieron cargar las entradas"
 
-#. placeholder {0}: failedEntry.name
+#. placeholder {0}: failedFolder.path
 #: ../features/collections/collection-table.tsx
 msgid "Could not load entries for {0}."
 msgstr "No se pudieron cargar las entradas de {0}."
@@ -1771,8 +1808,8 @@ msgid "Could not load media."
 msgstr "No se pudo cargar el contenido multimedia."
 
 #: ../features/activity/activity-feed.tsx
-msgid "Could not load more activity."
-msgstr "No se pudo cargar más actividad."
+#~ msgid "Could not load more activity."
+#~ msgstr "No se pudo cargar más actividad."
 
 #: ../features/dashboard/create-branch-dialog.tsx
 #~ msgid "Could not load or create branches."
@@ -1823,8 +1860,8 @@ msgstr "No se pudo cargar la última versión. Su borrador se conserva."
 #~ msgstr "No se pudo cargar este idioma."
 
 #: ../features/collections/collection-page.tsx
-msgid "Could not load this language. Previous results are still shown."
-msgstr "No se pudo cargar este idioma. Se siguen mostrando los resultados anteriores."
+#~ msgid "Could not load this language. Previous results are still shown."
+#~ msgstr "No se pudo cargar este idioma. Se siguen mostrando los resultados anteriores."
 
 #: ../features/repository/overview-local-files.tsx
 msgid "Could not load your entries."
@@ -1833,6 +1870,10 @@ msgstr "No se pudieron cargar sus entradas."
 #: ../features/admin/actions-page.tsx
 msgid "Could not manage action run."
 msgstr "No se pudo gestionar la ejecución de la acción."
+
+#: ../features/media/media-mutations.ts
+msgid "Could not move the file."
+msgstr "No se pudo mover el archivo."
 
 #. placeholder {0}: parseErrorPaths.length
 #: ../features/collections/collection-page.tsx
@@ -1868,8 +1909,8 @@ msgstr "No se pudo registrar la identidad del repositorio"
 #~ msgstr "No se pudieron actualizar las acciones."
 
 #: ../features/admin/actions-page.tsx
-msgid "Could not refresh actions. The displayed results may be out of date."
-msgstr "No se pudieron actualizar las acciones. Los resultados mostrados pueden estar desactualizados."
+#~ msgid "Could not refresh actions. The displayed results may be out of date."
+#~ msgstr "No se pudieron actualizar las acciones. Los resultados mostrados pueden estar desactualizados."
 
 #: ../features/admin/cache-page.tsx
 msgid "Could not refresh cache status."
@@ -1900,16 +1941,16 @@ msgid "Could not refresh media. The displayed results may be out of date."
 msgstr "No se pudo actualizar el contenido multimedia. Los resultados mostrados pueden estar desactualizados."
 
 #: ../features/admin/sign-in-allowlist.tsx
-msgid "Could not refresh sign-in rules. The displayed results may be out of date."
-msgstr "No se pudieron actualizar las reglas de inicio de sesión. Los resultados mostrados podrían no estar actualizados."
+#~ msgid "Could not refresh sign-in rules. The displayed results may be out of date."
+#~ msgstr "No se pudieron actualizar las reglas de inicio de sesión. Los resultados mostrados podrían no estar actualizados."
 
 #: ../features/admin/sign-in-allowlist.tsx
 #~ msgid "Could not refresh the allowlist. The displayed results may be out of date."
 #~ msgstr "No se pudo actualizar la lista de acceso. Los resultados mostrados podrían no estar actualizados."
 
 #: ../features/editor/file-locale-menu.tsx
-msgid "Could not refresh translations. The displayed results may be out of date."
-msgstr "No se pudieron actualizar las traducciones. Los resultados mostrados pueden estar desactualizados."
+#~ msgid "Could not refresh translations. The displayed results may be out of date."
+#~ msgstr "No se pudieron actualizar las traducciones. Los resultados mostrados pueden estar desactualizados."
 
 #: ../features/drafts/draft-merge-dialog.tsx
 msgid "Could not reload changes"
@@ -1918,6 +1959,10 @@ msgstr "No se pudieron recargar los cambios"
 #: ../features/admin/collaborators-page.tsx
 msgid "Could not remove collaborator."
 msgstr "No se pudo eliminar al colaborador."
+
+#: ../features/media/media-mutations.ts
+msgid "Could not rename the file."
+msgstr "No se pudo cambiar el nombre del archivo."
 
 #: ../features/drafts/draft-save-button.tsx
 #~ msgid "Could not restore or save this draft."
@@ -1942,6 +1987,10 @@ msgstr "No se pudo ejecutar la acción."
 #: ../features/drafts/use-content-draft.tsx
 #~ msgid "Could not save"
 #~ msgstr "No se pudo guardar"
+
+#: ../components/content-entry-editor.tsx
+msgid "Could not save changes."
+msgstr "No se pudieron guardar los cambios."
 
 #: ../features/drafts/use-content-draft.tsx
 msgid "Could not save changes. Check the draft for details."
@@ -1991,6 +2040,10 @@ msgstr "No se pudo cerrar sesión. Inténtelo de nuevo."
 msgid "Could not start this translation."
 msgstr "No se pudo iniciar esta traducción."
 
+#: ../components/collection-entry-creator.tsx
+msgid "Could not store the draft."
+msgstr "No se pudo guardar el borrador."
+
 #: known-errors.ts
 msgid "Could not update “{value0}”. Check Actions for its status."
 msgstr "No se pudo actualizar “{value0}”. Consulte su estado en Acciones."
@@ -2000,8 +2053,12 @@ msgid "Could not update action runs. Refresh Actions to try again."
 msgstr "No se pudieron actualizar las ejecuciones de acciones. Actualice Acciones para volver a intentarlo."
 
 #: ../features/admin/configuration-page.tsx
-msgid "Could not update configuration. Your local draft is retained."
-msgstr "No se pudo actualizar la configuración. Se conserva su borrador local."
+msgid "Could not update configuration. Your draft is retained."
+msgstr "No se pudo actualizar la configuración. Tu borrador se conserva."
+
+#: ../features/admin/configuration-page.tsx
+#~ msgid "Could not update configuration. Your local draft is retained."
+#~ msgstr "No se pudo actualizar la configuración. Se conserva su borrador local."
 
 #: ../features/admin/sign-in-allowlist.tsx
 msgid "Could not update sign-in rules."
@@ -2015,7 +2072,6 @@ msgstr "No se pudieron actualizar las reglas de inicio de sesión."
 msgid "Could not update the cache."
 msgstr "No se pudo actualizar la caché."
 
-#: ../features/repository/overview-media-upload.tsx
 #: known-errors.ts
 msgid "Could not upload media."
 msgstr "No se pudo subir el contenido multimedia."
@@ -2087,7 +2143,6 @@ msgstr "La creación de entradas está deshabilitada para esta colección."
 msgid "Creating this content is disabled"
 msgstr "La creación de este contenido está deshabilitada."
 
-#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Creating…"
@@ -2178,6 +2233,10 @@ msgstr "La eliminación de este contenido está deshabilitada."
 #: ../features/media/media-browser.tsx
 msgid "Deleting this file can break links to it in your content."
 msgstr "Si elimina este archivo, los enlaces que apuntan a él en su contenido podrían dejar de funcionar."
+
+#: ../features/media/media-browser.tsx
+msgid "Deleting…"
+msgstr "Eliminando…"
 
 #: known-errors.ts
 msgid "Delimiters must be strings"
@@ -2311,7 +2370,7 @@ msgid "Edit {0}"
 msgstr "Editar {0}"
 
 #. placeholder {0}: params._splat ?? 'entry'
-#. placeholder {1}: loaderData?.label ?? params.name
+#. placeholder {1}: params.name
 #: ../routes/github.$owner.$repo.$branch.collection.$name_.entry.$.tsx
 msgid "Edit {0} | {1}"
 msgstr "Editar {0} | {1}"
@@ -2464,6 +2523,10 @@ msgstr "El contexto de la acción de la entrada no es válido"
 msgid "Entry actions"
 msgstr "Acciones de la entrada"
 
+#: ../components/collection-entry-creator.tsx
+msgid "Entry created"
+msgstr "Entrada creada"
+
 #: known-errors.ts
 msgid "Entry exceeds the 5 MB limit"
 msgstr "La entrada supera el límite de 5 MB"
@@ -2579,17 +2642,17 @@ msgid "File actions cannot define a ''scope''."
 msgstr "Las acciones de archivo no pueden definir un ''scope''."
 
 #: ../features/content/content-mutations.ts
-msgid "File created"
-msgstr "Archivo creado"
+#~ msgid "File created"
+#~ msgstr "Archivo creado"
 
-#: ../features/content/content-mutations.ts
+#: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
 msgid "File deleted"
 msgstr "Archivo eliminado"
 
 #: ../features/content/use-entry-actions.tsx
-msgid "File deleted. A newer local draft was retained for download."
-msgstr "Archivo eliminado. Se ha conservado un borrador local más reciente para que pueda descargarlo."
+#~ msgid "File deleted. A newer local draft was retained for download."
+#~ msgstr "Archivo eliminado. Se ha conservado un borrador local más reciente para que pueda descargarlo."
 
 #: ../features/media/media-mutations.ts
 msgid "File moved"
@@ -2599,16 +2662,16 @@ msgstr "Archivo movido"
 msgid "File not found"
 msgstr "No se encontró el archivo"
 
-#: ../features/content/content-mutations.ts
+#: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
 msgid "File renamed"
 msgstr "Nombre del archivo cambiado"
 
 #: ../features/content/use-entry-actions.tsx
-msgid "File renamed. Some local drafts could not be moved and were retained for recovery."
-msgstr "Se ha cambiado el nombre del archivo. Algunos borradores locales no se pudieron mover y se han conservado para que pueda recuperarlos."
+#~ msgid "File renamed. Some local drafts could not be moved and were retained for recovery."
+#~ msgstr "Se ha cambiado el nombre del archivo. Algunos borradores locales no se pudieron mover y se han conservado para que pueda recuperarlos."
 
-#: ../features/content/content-mutations.ts
+#: ../features/drafts/use-content-draft.tsx
 msgid "File saved"
 msgstr "Archivo guardado"
 
@@ -3338,7 +3401,6 @@ msgstr "Política de cambio de nombre de carga no válida"
 msgid "Invalid value"
 msgstr "Valor no válido"
 
-#: ../features/collaborators/collaborator-status.tsx
 #: known-errors.ts
 msgid "Invitation expired"
 msgstr "Invitación caducada"
@@ -3356,7 +3418,6 @@ msgstr "Invitación enviada"
 msgid "Invitations expire after 24 hours."
 msgstr "Las invitaciones caducan después de 24 horas."
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Invite collaborator"
@@ -3471,6 +3532,10 @@ msgstr "Claro"
 msgid "Light, dark, or system. Applies only to this browser."
 msgstr "Claro, oscuro o sistema. Solo se aplica a este navegador."
 
+#: ../features/collaborators/collaborator-status.tsx
+msgid "Limited access"
+msgstr "Acceso limitado"
+
 #: ../components/ui/editor/index.tsx
 msgid "Link"
 msgstr "Enlace"
@@ -3505,12 +3570,12 @@ msgstr "Cargando actividad"
 
 #: ../components/repository-shell.tsx
 #: ../features/dashboard/branch-manager.tsx
-msgid "Loading branches"
-msgstr "Cargando ramas"
+#~ msgid "Loading branches"
+#~ msgstr "Cargando ramas"
 
 #: ../components/repository-shell.tsx
-msgid "Loading branches…"
-msgstr "Cargando ramas…"
+#~ msgid "Loading branches…"
+#~ msgstr "Cargando ramas…"
 
 #: ../features/admin/cache-skeleton.tsx
 msgid "Loading cache"
@@ -3819,8 +3884,8 @@ msgid "Move to…"
 msgstr "Mover a…"
 
 #: ../features/media/media-mutations.ts
-msgid "Moving {filename}…"
-msgstr "Moviendo {filename}…"
+#~ msgid "Moving {filename}…"
+#~ msgstr "Moviendo {filename}…"
 
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
@@ -3854,8 +3919,8 @@ msgstr "Neutro"
 msgid "New entry"
 msgstr "Nueva entrada"
 
-#. placeholder {0}: loaderData?.label ?? params.name
-#. placeholder {1}: match.loaderDeps.parent ? ` / ${match.loaderDeps.parent}` : ''
+#. placeholder {0}: params.name
+#. placeholder {1}: match.search.parent ? ` / ${match.search.parent}` : ''
 #: ../routes/github.$owner.$repo.$branch.collection.$name_.new.tsx
 msgid "New entry | {0}{1}"
 msgstr "Nueva entrada | {0}{1}"
@@ -4120,7 +4185,7 @@ msgstr "O"
 msgid "Organization"
 msgstr "Organización"
 
-#: ../features/media/media-mutations.ts
+#: ../features/media/media-browser.tsx
 msgid "Original file changed"
 msgstr "Archivo original cambiado"
 
@@ -4142,7 +4207,6 @@ msgid "core.fallback.bc3023b360"
 msgstr "Página no encontrada"
 
 #: ../features/repository/repository-route-state.tsx
-#: ../routes/github.$owner.$repo.$branch.$page.tsx
 #: ../routes/github.$owner.$repo.$branch.actions.tsx
 #: ../routes/github.$owner.$repo.$branch.cache.tsx
 #: ../routes/github.$owner.$repo.$branch.collaborators.tsx
@@ -4353,13 +4417,11 @@ msgstr "La paginación de referencias no avanzó."
 msgid "Reference request is too large"
 msgstr "La solicitud de referencia es demasiado grande"
 
-#: ../features/admin/actions-page.tsx
 #: ../features/admin/actions-skeleton.tsx
 #: ../features/collections/collection-page.tsx
 msgid "Refresh"
 msgstr "Actualizar"
 
-#: ../features/admin/actions-page.tsx
 #: ../features/admin/actions-skeleton.tsx
 msgid "Refresh action runs"
 msgstr "Actualizar ejecuciones de acciones"
@@ -4373,7 +4435,6 @@ msgid "Refreshing results"
 msgstr "Actualizando resultados"
 
 #: ../features/drafts/use-draft-merge.tsx
-#: ../features/settings/account-settings-contribution.tsx
 msgid "Reload page"
 msgstr "Recargar página"
 
@@ -4531,7 +4592,6 @@ msgstr "Cambiar el nombre de las traducciones"
 msgid "Renaming this content is disabled"
 msgstr "Cambiar el nombre de este contenido está deshabilitado"
 
-#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Renaming…"
@@ -4580,7 +4640,7 @@ msgstr "Repositorios"
 msgid "Repository"
 msgstr "Repositorio"
 
-#. placeholder {0}: repository.repo
+#. placeholder {0}: repository.name
 #: ../features/dashboard/repository-templates.tsx
 msgid "Repository “{0}” created"
 msgstr "Repositorio “{0}” creado"
@@ -4760,16 +4820,16 @@ msgid "Save changes"
 msgstr "Guardar cambios"
 
 #: ../features/collections/collection-table.tsx
-msgid "Saving…"
-msgstr "Guardando…"
+#~ msgid "Saving…"
+#~ msgstr "Guardando…"
 
 #: known-errors.ts
 msgid "Schema is not a collection"
 msgstr "El esquema no es una colección."
 
 #: ../features/collections/collection-table.tsx
-msgid "Search"
-msgstr "Buscar"
+#~ msgid "Search"
+#~ msgstr "Buscar"
 
 #: ../features/admin/admin-loading.tsx
 msgid "Search {id}"
@@ -4811,13 +4871,11 @@ msgstr "Buscar ramas…"
 msgid "Search by name"
 msgstr "Buscar por nombre"
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Search collaborators"
 msgstr "Buscar colaboradores"
 
-#: ../components/collaborators-loading.tsx
 #: ../features/admin/collaborators-page.tsx
 #: ../features/admin/collaborators-skeleton.tsx
 msgid "Search collaborators…"
@@ -5195,8 +5253,8 @@ msgid "The cached configuration is fetched again when needed after clearing."
 msgstr "La configuración en caché se volverá a obtener cuando sea necesaria después de borrarla."
 
 #: ../features/settings/user-settings.tsx
-msgid "The connected GitHub account was not found."
-msgstr "No se encontró la cuenta de GitHub conectada."
+#~ msgid "The connected GitHub account was not found."
+#~ msgstr "No se encontró la cuenta de GitHub conectada."
 
 #: known-errors.ts
 msgid "The content configuration changed. Reload before reviewing your draft."
@@ -5239,8 +5297,8 @@ msgid "The file is already in this folder"
 msgstr "El archivo ya está en esta carpeta."
 
 #: ../features/content/content-mutations.ts
-msgid "The file operation completed, but local recovery data could not be updated."
-msgstr "La operación del archivo se completó, pero no se pudieron actualizar los datos de recuperación local."
+#~ msgid "The file operation completed, but local recovery data could not be updated."
+#~ msgstr "La operación del archivo se completó, pero no se pudieron actualizar los datos de recuperación local."
 
 #: known-errors.ts
 msgid "The file was deleted, but a newer local draft was retained for download."
@@ -5272,8 +5330,8 @@ msgid "core.error.invitation-revoked"
 msgstr "La invitación fue revocada."
 
 #: ../features/media/media-mutations.ts
-msgid "The media operation completed, but its local view could not be updated."
-msgstr "La operación de medios se completó, pero su vista local no pudo actualizarse."
+#~ msgid "The media operation completed, but its local view could not be updated."
+#~ msgstr "La operación de medios se completó, pero su vista local no pudo actualizarse."
 
 #: ../routes/__root.tsx
 msgid "The open-source CMS for GitHub repositories."
@@ -5319,6 +5377,10 @@ msgstr "El repositorio en esta dirección cambió. Vuelva a cargar antes de cont
 #: known-errors.ts
 msgid "The repository at this address changed. Reload before saving."
 msgstr "El repositorio en esta dirección cambió. Vuelva a cargar antes de guardar."
+
+#: ../features/collections/collection-page.tsx
+msgid "The repository closed."
+msgstr "El repositorio se cerró."
 
 #: known-errors.ts
 msgid "The repository configuration is invalid"
@@ -5711,6 +5773,7 @@ msgstr "Utilice el flujo de creación de colecciones para crear un nuevo grupo d
 msgid "User menu"
 msgstr "Menú de usuario"
 
+#: ../features/admin/admin-page.tsx
 #: known-errors.ts
 msgid "User sessions revoked"
 msgstr "Sesiones de usuario revocadas"
