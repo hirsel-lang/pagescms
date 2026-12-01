@@ -1399,7 +1399,7 @@ Wave 1.
 | # | Item | How it is settled |
 |---|---|---|
 | ~~U1~~ | **Closed [V] by W0-d, 2026-12-01.** Cookie names, 7-day / 1-day numbers (no token rotation), limiter rules (429 + `X-Retry-After`), `account_not_linked` (302 `?error=`), `TOO_MANY_ATTEMPTS` (403) are in §3.3–§3.5, §3.9 and §3.10. Two findings: implicit linking by verified email *is* on upstream, and "Connect GitHub" does not bind to the session (P10, for the lead to ratify) | §3.10 |
-| ~~U2~~ | **Settled by S1: not on the pin.** Runtime 9012 slice 2 (`PlaceConfig.http`) delivers it; gap H1 below | S1 |
+| ~~U2~~ | **Settled by S1: on the pin since `cf492d28`.** One Place serves the wire, site files and raw routes through `PlaceConfig.http`; H1 below is closed | S1 |
 | ~~U3~~ | **Closed by S2.** 64 KiB rows pass; a view's first image is capped at 220,904 B, so a 512 KiB view is refused; a 10,000-row scan takes 769,061 steps | S2 |
 | ~~U4~~ | **Closed by S3.** PKCS#8 DER file grant signs RS256; strings are `wrap`, `mac`, `verify`, `aead(chacha20-poly1305)` (§4.3 corrected) | S3 |
 | ~~U5~~ | **Closed by S3.** `www.googleapis.com` (`/oauth2/v3/certs`) | S3 |
@@ -1408,7 +1408,7 @@ Wave 1.
 | U8 | The wiring of `auth.revoke_and_notify` / `auth.invalidate` / `auth.monitor` across two Places. The functions exist [V]; the design also pushes `Repo.revoke`, which does not depend on them | Lane S1 |
 | ~~U9~~ | **Closed [V] by W0-d, 2026-12-01: no.** Neither upstream nor Better Auth refreshes GitHub user tokens in upstream's setup. Tokens are overwritten at each GitHub sign-in, and an expired token gives "GitHub credentials have expired. Reconnect GitHub." The port matches and drops the unread refresh columns (§3.4 Tokens) | §3.10 G1–G3 |
 | U10 | `src/routes/github.$owner.$repo.$branch.$page.tsx` was not read | F2 |
-| U11 | **Re-checked at the pin bump to `73faa538` (2026-12-01).** `HIRSEL-PIN` is `73faa538`, built as `//:hirsel-toolchain-base` plus `//:toolchain-packages` (see `TOOLCHAIN`); it contains `28422f41`, `9d5e002a`, `765bc495` and Runtime 9012 slice 2 `49f5c208`. Drift that code against the pin follows: `min_hirsel` is required (`"0.4.4"`); `std.hex.encode`, `std.string.join` and `std.codec.encode` write into a `mut out` argument; `runner.main` and `PlaceConfig.on_migrate` are gone and `PlaceConfig.http` is new; `std.regex` is no longer in `std`, so `kernel/directory` binds `github:hirsel-lang/regex` at `96bc5273`; `auth.create` takes `lifetime_ms`. `std/assets.hirsel` and `runner-operate-http.hirsel` still exist at the pin | Re-check at the next pin bump |
+| U11 | **Re-checked at the pin bump to `cf492d28` (2026-12-01).** `HIRSEL-PIN` is `cf492d28`, built as the full `//:hirsel-toolchain` (see `TOOLCHAIN`). Drift since `73faa538`: `jwtbind.verifier` takes no `Net` or trust for a `Static` source; `PlaceConfig.members` is new; the package root of `hirsel.ai/regex` at `96bc5273` is re-digested (`sha256:e97b44c4…`). At `73faa538` the pin contained `28422f41`, `9d5e002a`, `765bc495` and Runtime 9012 slice 2 `49f5c208`. Drift that code against the pin follows: `min_hirsel` is required (`"0.4.4"`); `std.hex.encode`, `std.string.join` and `std.codec.encode` write into a `mut out` argument; `runner.main` and `PlaceConfig.on_migrate` are gone and `PlaceConfig.http` is new; `std.regex` is no longer in `std`, so `kernel/directory` binds `github:hirsel-lang/regex` at `96bc5273`; `auth.create` takes `lifetime_ms`. `std/assets.hirsel` and `runner-operate-http.hirsel` still exist at the pin | Re-check at the next pin bump |
 | U12 | `@hirsel/react` published to npm | F1 |
 | U13 | Upstream files not read in full: `github/webhook.ts` (1,013 lines), `access/policy.ts`, `cache/*`, `actions/actions.ts`, `content/entry-editor.ts`. The kernels' behaviour for these comes from the upstream documentation and tests during K3–K5 | The lane that ports each |
 
@@ -1422,7 +1422,7 @@ The spike programs are scratch and are not in this repository; each block gives 
 command shape and what it printed. Gaps are named H*n* (Hirsel upstream, with the owning
 orchestrator) or P*n* (pagescms, user space).
 
-**S1 (U2): one Place cannot serve wire and raw HTTP routes on the pin.**
+**S1 (U2): one Place serves wire and raw HTTP routes on the pin (since `cf492d28`).**
 - Evidence at `5479a2c2`: `hirsel new s1 --place`, `hirsel dev . -- --origin '{origin}'`,
   then `curl` against the printed address. `GET /` 200 `text/html`, `GET /app.js` 200,
   `GET /hirsel/status` 200, WebSocket upgrade on `/hirsel` answered; `GET /api/x` and
@@ -1438,7 +1438,16 @@ orchestrator) or P*n* (pagescms, user space).
 - What works today: wire plus static files from one Place, through
   `session.site = Some(std.wsock.Site(dir, find, sdk))`. `std.assets` is an HTTP router
   handler, so it waits on the same change.
-- **H1 (Runtime, lane 9012):** `PlaceConfig.http` is in the pin but a Place that uses it
+- Re-run at `cf492d28` (2026-12-01): the same Place with `PlaceConfig.http = Some(PlaceHttp)`
+  and raw `GET`/`POST /api/x` starts under `hirsel dev . -- --origin '{origin}'`; on its one
+  address `GET /` 200 `text/html`, `GET /app.js` 200, `GET /hirsel/status` 200, `GET /api/x`
+  and `POST /api/x` 200 from the Place's handlers, and a `hirsel.8` WebSocket upgrade on
+  `/hirsel` answers 101. It starts only once `PlaceHttp.server_bytes` is at least the Place's
+  whole server reserve (19,362,896 B here); below that it refuses with `place.server_bytes is
+  19362896, above the most this place accepts, <PlaceHttp.server_bytes>` (gap H5).
+- **H5 (Runtime):** the refusal names `place.server_bytes` but the bound it compares against
+  is `PlaceHttp.server_bytes`, and the needed figure is not documented next to the field.
+- ~~**H1 (Runtime, lane 9012):**~~ closed at `cf492d28`. `PlaceConfig.http` is in the pin but a Place that uses it
   fails at start under `hirsel dev` (above). Until that is fixed, a Place that needs raw
   routes (OAuth callbacks, the webhook, media bytes) is a second, HTTP-only Place.
 
@@ -1454,11 +1463,14 @@ orchestrator) or P*n* (pagescms, user space).
 | View of one row, 220,000 B / 230,000 B | pass / `Refused(Budget(requested 230030, available 220904))` |
 | View of 3 × 64 KiB / 4 × 64 KiB / 8 × 64 KiB (512 KiB) | pass / refused / `Refused(Budget(requested 524528, available 220904))` |
 | Call argument of 64 KiB / 128 KiB / 262,000 B | pass / pass / pass at `5479a2c2`, `Failed(OutOfBytes(requested 393216, available 327768))` at `73faa538`; 262,090 B and above closes the connection |
+| Bare `Bytes` call argument, recovered entry, n = 393,216, at `cf492d28` | 262,092 B returns; 262,093 B is `WindowRefused(262133, 262132)` before sending, and the connection stays open (the next call on it is answered). The same probe on a `transact_unrecovered` entry cannot run: `runner.fixture` keys every transact callee as recovered, so it answers `Refused(NoEntry)` (gap H6) |
 | 10,000-row scan (256 B rows) in a `transact` entry | pass; least step bound 769,061 (about 77 per row) against `DEFAULT_STEPS` 2^30 |
 | The same scan in a query with byte bound 1 MiB | `Failed(OutOfBytes(requested 917504, available 327168))` |
 | Query registered with byte bound 8 MiB | `Refused(Budget(requested …, available 1670752))` |
 | View of 700 / 800 rows of 256 B | pass / refused (228,800 B) |
 
+- **H6 (Runtime):** `runner.fixture` has no callee for a `transact_unrecovered` entry, so a
+  fixture test cannot call the entries pagescms registers.
 - The refusing setting is `session.socket.max_frame`. Its default, 262,144, is also its
   ceiling (`WIRE_FRAME_MAX`), and the first image must fit one frame after the outcome
   reserve: 262,144 − 5 × (8,192 + 48) − 24 − 16 = 220,904 B. No setting raises it.
