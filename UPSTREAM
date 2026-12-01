@@ -3,7 +3,8 @@ hunvreus/pagescms e23a34b (MIT, © 2025 Ronan Berder); imported trees:
   src/i18n, src/locales, src/router.tsx, src/client.tsx, src/styles.css,
   src/shadcn-tailwind.css, src/package/{configured-icons,icon-path}.ts → web/src/
   public (without _headers), index.html, components.json, tsr.config.json,
-  package.json, tsconfig.json, vite.config.ts, scripts/check-performance-budget.mjs → web/
+  package.json, tsconfig.json, vite.config.ts, prettier.config.js,
+  scripts/check-performance-budget.mjs → web/
   tests/field-validation.ts → web/tests/
   tests/e2e → e2e/
 Not imported: src/server, src/client, src/plugins, src/deployment, src/integrations,
