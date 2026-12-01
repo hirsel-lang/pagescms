@@ -1,6 +1,7 @@
-import type { Page } from '@playwright/test'
+import type { APIRequestContext, Page } from '@playwright/test'
 import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
+import { holdCommit } from './harness/seam'
 
 const entry =
   '/github/pagescms/fixture/main/collection/posts/entry/content/posts/hello.md'
@@ -26,6 +27,14 @@ function holdCall(entry?: string) {
     abort: async (_reason: 'failed') => held.fail(),
   }
 }
+/**
+ * Parks the next commit on the fake GitHub until `continue` or `abort`: the Repo answers the
+ * save call at once and queues its commit, which is what upstream's slow request was.
+ */
+async function holdSave(request: APIRequestContext) {
+  const gate = await holdCommit(request)
+  return { continue: gate.release, abort: async (_reason: 'failed') => gate.fail() }
+}
 /** Drafts live in the Repo; Overview lists the ones left. */
 async function expectNoDrafts(page: Page) {
   await overview(page).click()
@@ -34,12 +43,13 @@ async function expectNoDrafts(page: Page) {
 
 test('save continues off-page, preserves immediate later typing, and permits a second save with the new SHA', async ({
   page,
+  request,
 }) => {
   await page.goto(entry)
   await expect(title(page)).toBeVisible()
   await page.waitForLoadState('networkidle')
   await title(page).fill('Submitted title')
-  const held = holdCall()
+  const held = await holdSave(request)
   await save(page).click()
   const route = held
   await expect(save(page)).toHaveAttribute('aria-busy', 'true')
@@ -74,11 +84,12 @@ test('save continues off-page, preserves immediate later typing, and permits a s
 
 test('a failed background save retains edits and reports failure when reopened', async ({
   page,
+  request,
 }) => {
   await page.goto(entry)
   await expect(title(page)).toBeVisible()
   await title(page).fill('Recover failed save')
-  const held = holdCall()
+  const held = await holdSave(request)
   await save(page).click()
   const route = held
   await overview(page).click()
@@ -161,7 +172,7 @@ test('failed delete restores the row and keeps its local draft', async ({
     .click()
   await page.getByRole('button', { name: 'Entry actions' }).click()
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
-  const held = holdCall()
+  const held = holdCall('entry/delete')
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Delete', exact: true })
@@ -192,7 +203,7 @@ test('confirmed delete removes the matching draft after leaving the editor', asy
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
   const dialog = page.getByRole('alertdialog')
   await expect(dialog).toContainText('local draft will also be discarded')
-  const held = holdCall()
+  const held = holdCall('entry/delete')
   await dialog.getByRole('button', { name: 'Delete', exact: true }).click()
   const route = held
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -244,7 +255,7 @@ test('delete never discards a draft changed in another tab after submission', as
   await expect(title(second)).toHaveValue('First draft')
   await page.getByRole('button', { name: 'Entry actions' }).click()
   await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
-  const held = holdCall()
+  const held = holdCall('entry/delete')
   await page
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Delete', exact: true })

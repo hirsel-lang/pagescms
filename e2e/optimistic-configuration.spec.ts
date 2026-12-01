@@ -1,29 +1,17 @@
-import { placeWire, REPO_WIRE, type PlaceWire } from './place-wire'
 import { expect, test } from './test'
 import { configuration } from './fake-github/seed'
-
-let wire: PlaceWire
-test.beforeEach(async ({ page }) => {
-  wire = await placeWire(page, REPO_WIRE)
-})
-/** Withholds the next Repo call from the Place until `continue` or `abort`. */
-function holdCall() {
-  const held = wire.intercept()
-  return {
-    continue: async () => held.forward(),
-    abort: async (_reason: 'failed') => held.fail(),
-  }
-}
+import { holdCommit } from './harness/seam'
 
 test('configuration save survives navigation and rebases later edits', async ({
   page,
+  request,
 }) => {
   await page.goto('/github/pagescms/fixture/main/configuration')
   const editor = page.getByRole('textbox', { name: 'Configuration' })
   await expect(editor).toHaveAttribute('contenteditable', 'true')
   await page.waitForLoadState('networkidle')
   await editor.fill(`# Submitted\n${configuration}`)
-  const held = holdCall()
+  const held = await holdCommit(request)
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   const route = held
   await expect(
@@ -46,7 +34,7 @@ test('configuration save survives navigation and rebases later edits', async ({
     page.getByRole('button', { name: 'Save', exact: true }),
   ).toBeDisabled()
   await page.getByRole('link', { name: 'Overview', exact: true }).click()
-  await route.continue()
+  await route.release()
   await expect(
     page.getByText('Configuration saved', { exact: true }),
   ).toBeVisible()

@@ -71,6 +71,7 @@ import { useRepoOperation } from '#/features/repository/use-repo-operation'
 import { actionContext } from '#/components/repository-action-buttons'
 import {
   some,
+  usePendingRepoCalls,
   useRepoView,
   type ActionContext,
   type ActionInputValue,
@@ -183,6 +184,10 @@ function ActionsPageContent({
     runs: items.map((item) => actionRun(item, actions)),
   }
   const dispatch = useRepoOperation('action.run')
+  // A dispatch this tab sent, from this page or another, that the Repo has not answered yet.
+  const dispatching =
+    dispatch.busy ||
+    usePendingRepoCalls('action.run').some((call) => call.branch === branch)
   const management = useRepoOperation('action.cancel')
   const [formAction, setFormAction] = useState<string | null>(null)
   const [values, setValues] = useState<
@@ -239,7 +244,7 @@ function ActionsPageContent({
   )
 
   async function start(action: RepositoryAction) {
-    if (dispatch.busy) return
+    if (dispatching) return
     setPendingAction(null)
     setRunning(action.name)
     try {
@@ -274,7 +279,7 @@ function ActionsPageContent({
   }
 
   async function manage(runId: string, intent: 'cancel' | 'rerun') {
-    if (management.busy || dispatch.busy) return
+    if (management.busy || dispatching) return
     const run = items.find((item) => item.run_key === runId)
     if (!run) return
     setCancelRun(null)
@@ -381,16 +386,16 @@ function ActionsPageContent({
               <Button
                 aria-label={_t({ message: 'Run' })}
                 className="max-md:size-8 max-md:p-0 max-md:has-data-[icon=inline-start]:pl-0 max-md:has-data-[icon=inline-end]:pr-0"
-                aria-busy={dispatch.busy || running !== null}
+                aria-busy={dispatching || running !== null}
                 disabled={
-                  !data.actions.length || dispatch.busy || running !== null
+                  !data.actions.length || dispatching || running !== null
                 }
               >
                 <HugeiconsIcon
                   aria-hidden="true"
                   icon={Play}
                   className={
-                    dispatch.busy || running !== null
+                    dispatching || running !== null
                       ? 'max-md:hidden'
                       : undefined
                   }
@@ -399,7 +404,7 @@ function ActionsPageContent({
                 <span className="hidden md:inline">
                   <UiTrans>Run</UiTrans>
                 </span>
-                {dispatch.busy || running !== null ? (
+                {dispatching || running !== null ? (
                   <Spinner aria-hidden="true" data-icon="inline-end" />
                 ) : (
                   <HugeiconsIcon
@@ -574,12 +579,12 @@ function ActionsPageContent({
                   </FieldGroup>
                   <div className="flex justify-end">
                     <Button
-                      aria-busy={dispatch.busy && running === action.name}
-                      disabled={running !== null || dispatch.busy}
+                      aria-busy={dispatching && running === action.name}
+                      disabled={running !== null || dispatching}
                       type="submit"
                     >
                       <UiTrans>Run</UiTrans>
-                      {dispatch.busy && running === action.name ? (
+                      {dispatching && running === action.name ? (
                         <Spinner aria-hidden="true" data-icon="inline-end" />
                       ) : null}
                     </Button>

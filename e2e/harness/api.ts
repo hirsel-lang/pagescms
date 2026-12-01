@@ -294,6 +294,11 @@ export async function startApi(options: {
         )
         return send(200, JSON.stringify({ text }))
       }
+      if (url.pathname === '/api/e2e/commit-gate' && request.method === 'POST') {
+        const { mode } = (await body(request)) as { mode: 'hold' | 'release' | 'fail' }
+        options.executor.gateCommit(mode)
+        return send(204, '')
+      }
       if (url.pathname === '/api/e2e/reset' && request.method === 'POST') {
         await options.executor.restore()
         await options.repo.call('harness.reset', undefined)

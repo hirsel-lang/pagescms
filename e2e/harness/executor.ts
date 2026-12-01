@@ -62,6 +62,11 @@ export interface Executor {
   upload(branch: string, path: string, data: Buffer, message: string, uid: string): Promise<string>
   /** Pushes back to `main` whatever earlier tests changed since the fixture's first commit, and mirrors it. */
   restore(): Promise<void>
+  /**
+   * Sets what the next commit of an op does: `hold` parks it (and the queue behind it) until
+   * `release` lets it commit or `fail` rejects it; `fail` alone rejects the next one at once.
+   */
+  gateCommit(mode: 'hold' | 'release' | 'fail'): void
   stop(): Promise<void>
 }
 
@@ -174,6 +179,26 @@ export function startExecutor(options: {
   }
 
   /** Commits the op's files on its branch, or dispatches its workflow; answers how it ended. */
+  // The next commit's gate: open once released or failed.
+  let gate: { opened: Promise<void>; open(): void; fail: boolean } | undefined
+  function gateCommit(mode: 'hold' | 'release' | 'fail') {
+    if (!gate) {
+      let open = () => {}
+      const opened = new Promise<void>((resolve) => (open = resolve))
+      gate = { opened, open, fail: false }
+    }
+    if (mode === 'hold') return
+    gate.fail = mode === 'fail'
+    gate.open()
+  }
+  async function passGate() {
+    const passing = gate
+    if (!passing) return true
+    await passing.opened
+    gate = undefined
+    return !passing.fail
+  }
+
   async function githubOp(op: { n: bigint }): Promise<unknown> {
     const row = (await call({ tag: 'OutboxOp', value: op })) as Extract<Reply, { tag: 'Op' }>
     const { kind, branch } = row.value
@@ -191,6 +216,7 @@ export function startExecutor(options: {
       return { tag: 'Dispatched', value: { tag: 'None' } }
     }
     if (kind.tag === 'ActionCancel') return { tag: 'Cancelled' }
+    if (!(await passGate())) return { tag: 'Rejected', value: 'The commit failed' }
     const files: OpFile[] = []
     while (files.length < row.value.files) {
       const page = (await call({ tag: 'OutboxFiles', values: [op, files.length] })) as Extract<
@@ -343,6 +369,9 @@ export function startExecutor(options: {
   }
 
   async function restore() {
+    // A gate an earlier test left lets its commit through and is gone.
+    gate?.open()
+    gate = undefined
     const blobSha = (text: string) => {
       const content = Buffer.from(text)
       return createHash('sha1').update(`blob ${content.length}\0`).update(content).digest('hex')
@@ -419,6 +448,7 @@ export function startExecutor(options: {
     read,
     upload,
     restore,
+    gateCommit,
     async stop() {
       stopped = true
       clearInterval(timer)

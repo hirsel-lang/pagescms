@@ -31,3 +31,16 @@ export async function file(request: APIRequestContext, path: string, branch = 'm
   )
   return ((await response.json()) as { text: string | null }).text
 }
+
+/**
+ * Parks the next commit the Repo's queue makes (and the queue behind it) on the fake GitHub:
+ * `release` lets it commit, `fail` rejects it as GitHub refusing the write would.
+ */
+export async function holdCommit(request: APIRequestContext) {
+  const gate = async (mode: 'hold' | 'release' | 'fail') => {
+    const response = await request.post('/api/e2e/commit-gate', { data: { mode } })
+    if (!response.ok()) throw new Error(`commit gate failed: ${await response.text()}`)
+  }
+  await gate('hold')
+  return { release: () => gate('release'), fail: () => gate('fail') }
+}
