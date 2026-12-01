@@ -1,0 +1,470 @@
+// Request builders: one function per GitHub call (see `github.hirsel` for the conventions).
+/// Files one `files_query` may name: GitHub's node limit leaves room for 50 blobs with text.
+pub const FILES_PER_QUERY: u64 = 50
+
+/// One path of a `create_tree`: `Write(path, blob)` points the path at an existing blob,
+/// `Erase(path)` removes it.
+pub type TreeChange = Write(String, iface.Sha) | Erase(String)
+
+/// The repository a GraphQL query names: by owner and name, or by its `node_id`.
+pub type GraphTarget = ByName(String, String) | ByNode(String)
+
+// ---- Paths ------------------------------------------------------------------------------------
+fn segment(mut out: String, text: String) {
+    std.uri.encode(mut out, string.as_bytes(text), Segment)
+}
+
+/// Appends `/segment` for every non-empty segment of a slash-separated path or branch name.
+fn slashed(mut out: String, path: String) {
+    let mut at: u64 = 0
+    while let Some((part, after)) = std.string.next_split(path, at, "/") {
+        at = after
+        if string.byte_len(part) > 0 {
+            string.push(mut out, "/")
+            segment(mut out, part)
+        }
+    }
+}
+
+fn root(target: Target) -> String {
+    match target {
+        Id(id) => "/repositories/\(id)",
+        Named(owner, name) => {
+            let mut out = string.from("/repos/")
+            segment(mut out, owner)
+            string.push(mut out, "/")
+            segment(mut out, name)
+            out
+        },
+    }
+}
+
+fn request(take method: iface.Method, take path: String, cred: iface.Cred) -> iface.GitHubRequest {
+    iface.GitHubRequest(host: Api, method: take method, path: take path, query: list.new(),
+        accept: None, if_none_match: None, body: list.new(), cred: clone(cred))
+}
+
+fn param(mut req: iface.GitHubRequest, name: String, value: String) {
+    list.push(mut req.query, iface.Param(name: string.from(name), value: string.from(value)))
+}
+
+fn paged(mut req: iface.GitHubRequest, page: u32) {
+    param(mut req, "per_page", "100")
+    param(mut req, "page", "\(page)")
+}
+
+/// `"committer":{"name":…,"email":…}` for a person; the App commits as itself.
+fn committer(mut out: String, author: iface.Author) {
+    if let Person(name, email) = author {
+        key(mut out, "committer")
+        string.push(mut out, "{")
+        member(mut out, "name", name)
+        member(mut out, "email", email.lower)
+        string.push(mut out, "}")
+    }
+}
+
+// ---- The signed-in user -----------------------------------------------------------------------
+/// `GET /user`: the profile behind a user token.
+pub fn user(cred: iface.Cred) -> iface.GitHubRequest {
+    request(Get, string.from("/user"), cred)
+}
+
+/// `GET /user/emails`.
+pub fn user_emails(cred: iface.Cred) -> iface.GitHubRequest {
+    let mut req = request(Get, string.from("/user/emails"), cred)
+    param(mut req, "per_page", "100")
+    req
+}
+
+/// `GET /user/installations`: the App installations the user can reach. `page` counts from 1.
+pub fn user_installations(cred: iface.Cred, page: u32) -> iface.GitHubRequest {
+    let mut req = request(Get, string.from("/user/installations"), cred)
+    paged(mut req, page)
+    req
+}
+
+/// `GET /user/installations/{id}/repositories`: the repositories of one installation the
+/// user can reach.
+pub fn installation_repositories(cred: iface.Cred, installation: u64, page: u32) ->
+    iface.GitHubRequest {
+    let mut req = request(Get, "/user/installations/\(installation)/repositories", cred)
+    paged(mut req, page)
+    req
+}
+
+/// `GET /search/repositories`: the ten most recently updated repositories of `owner` whose
+/// name contains `keyword`, forks included.
+pub fn search_repositories(cred: iface.Cred, owner: iface.Account, keyword: String) ->
+    iface.GitHubRequest {
+    let scope = match owner.kind {
+        Organization => "org",
+        Person => "user",
+    }
+    let mut req = request(Get, string.from("/search/repositories"), cred)
+    param(mut req, "q", "\(keyword) in:name \(scope):\(owner.login) fork:true")
+    param(mut req, "sort", "updated")
+    param(mut req, "order", "desc")
+    param(mut req, "per_page", "10")
+    req
+}
+
+// ---- Repositories and branches ----------------------------------------------------------------
+/// `GET /repos/{owner}/{repo}` or `GET /repositories/{id}`.
+pub fn repository(cred: iface.Cred, target: Target) -> iface.GitHubRequest {
+    request(Get, root(target), cred)
+}
+
+/// `POST /repos/{template_owner}/{template_repo}/generate`: a new repository `owner/name`
+/// from a template repository.
+pub fn generate(cred: iface.Cred, template: Target, owner: String, name: String) ->
+    iface.GitHubRequest {
+    let mut path = root(template)
+    string.push(mut path, "/generate")
+    let mut body = string.from("{")
+    member(mut body, "owner", owner)
+    member(mut body, "name", name)
+    string.push(mut body, "}")
+    let mut req = request(Post, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `GET …/branches`. `page` counts from 1.
+pub fn branches(cred: iface.Cred, target: Target, page: u32) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/branches")
+    let mut req = request(Get, take path, cred)
+    paged(mut req, page)
+    req
+}
+
+/// `GET …/git/ref/heads/{branch}`: the branch's head commit.
+pub fn branch_ref(cred: iface.Cred, target: Target, branch: String) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/ref/heads")
+    slashed(mut path, branch)
+    request(Get, take path, cred)
+}
+
+/// `POST …/git/refs`: a new branch at `sha`.
+pub fn create_branch(cred: iface.Cred, target: Target, branch: String, sha: iface.Sha) ->
+    iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/refs")
+    let mut body = string.from("{")
+    member(mut body, "ref", "refs/heads/\(branch)")
+    member(mut body, "sha", sha.hex)
+    string.push(mut body, "}")
+    let mut req = request(Post, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `PATCH …/git/refs/heads/{branch}`: moves the branch to `sha`, fast-forward only.
+pub fn update_branch(cred: iface.Cred, target: Target, branch: String, sha: iface.Sha) ->
+    iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/refs/heads")
+    slashed(mut path, branch)
+    let mut body = string.from("{")
+    member(mut body, "sha", sha.hex)
+    string.push(mut body, ",\"force\":false}")
+    let mut req = request(Patch, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+// ---- Reading files ----------------------------------------------------------------------------
+fn contents_path(target: Target, path: String) -> String {
+    let mut out = root(target)
+    string.push(mut out, "/contents")
+    slashed(mut out, path)
+    out
+}
+
+/// `GET …/contents/{path}?ref=`: a file with its bytes, or a directory's children. `rev` is a
+/// branch or a commit.
+pub fn contents(cred: iface.Cred, target: Target, path: String, rev: String) ->
+    iface.GitHubRequest {
+    let mut req = request(Get, contents_path(target, path), cred)
+    param(mut req, "ref", rev)
+    req
+}
+
+/// The same call with the raw media type: the body is the file's bytes at any size the
+/// contents API serves, and `etag` answers 304 when the file is unchanged.
+pub fn raw(cred: iface.Cred, target: Target, path: String, rev: String, etag: Option[String]) ->
+    iface.GitHubRequest {
+    let mut req = contents(cred, target, path, rev)
+    req.accept = Some(string.from("application/vnd.github.raw"))
+    req.if_none_match = clone(etag)
+    req
+}
+
+/// `GET …/git/blobs/{sha}`.
+pub fn blob(cred: iface.Cred, target: Target, sha: iface.Sha) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/blobs/")
+    segment(mut path, sha.hex)
+    request(Get, take path, cred)
+}
+
+/// `GET …/git/trees/{rev}`: `rev` is a branch, a commit or a tree. `recursive` lists every
+/// level; otherwise only the tree's own children.
+pub fn tree(cred: iface.Cred, target: Target, rev: String, recursive: bool) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/trees")
+    slashed(mut path, rev)
+    let mut req = request(Get, take path, cred)
+    if recursive {
+        param(mut req, "recursive", "1")
+    }
+    req
+}
+
+/// `GET …/commits?sha=&path=`: the commits of `branch` that changed `path`, newest first.
+pub fn history(cred: iface.Cred, target: Target, branch: String, path: String, per_page: u32,
+    page: u32) -> iface.GitHubRequest {
+    let mut out = root(target)
+    string.push(mut out, "/commits")
+    let mut req = request(Get, take out, cred)
+    param(mut req, "sha", branch)
+    param(mut req, "path", path)
+    param(mut req, "per_page", "\(per_page)")
+    param(mut req, "page", "\(page)")
+    req
+}
+
+/// `POST /graphql`: the blob at each of `paths` on `rev`, with its text, in one request. At
+/// most `FILES_PER_QUERY` paths. The answer's `file<i>` belongs to `paths[i]`.
+pub fn files_query(cred: iface.Cred, target: GraphTarget, rev: String, paths: List[String]) ->
+    iface.GitHubRequest {
+    let mut query = string.from("query PagesCmsFiles(")
+    let mut variables = string.from("{")
+    let opening = match target {
+        ByName(owner, name) => {
+            string.push(mut query, "$owner: String!, $repo: String!")
+            member(mut variables, "owner", owner)
+            member(mut variables, "repo", name)
+            "repository(owner: $owner, name: $repo) {"
+        },
+        ByNode(node) => {
+            string.push(mut query, "$nodeId: ID!")
+            member(mut variables, "nodeId", node)
+            "repository: node(id: $nodeId) { ... on Repository {"
+        },
+    }
+    let mut fields = string.new()
+    let mut i: u64 = 0
+    for path in paths {
+        string.push(mut query, ", $exp\(i): String!")
+        string.push(mut fields,
+            " file\(i): object(expression: $exp\(i)) { ... on Blob { oid byteSize text isBinary isTruncated } }")
+        member(mut variables, "exp\(i)", "\(rev):\(path)")
+        i += 1
+    }
+    string.push(mut query, ") { ")
+    string.push(mut query, opening)
+    string.push(mut query, fields)
+    string.push(mut query, match target {
+        ByName(_, _) => " } }",
+        ByNode(_) => " } } }",
+    })
+    string.push(mut variables, "}")
+    let mut body = string.from("{")
+    member(mut body, "query", query)
+    key(mut body, "variables")
+    string.push(mut body, variables)
+    string.push(mut body, "}")
+    let mut req = request(Post, string.from("/graphql"), cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+// ---- Writing ----------------------------------------------------------------------------------
+/// `PUT …/contents/{path}`: one commit that writes one file. `base` is the blob the path
+/// holds now, or `None` when the path must not exist.
+pub fn put_file(cred: iface.Cred, target: Target, path: String, branch: String, message: String,
+    data: Bytes, base: Option[iface.Sha], author: iface.Author) -> iface.GitHubRequest {
+    let mut body = string.from("{")
+    member(mut body, "message", message)
+    member(mut body, "content", std.base64.encode_string(data))
+    member(mut body, "branch", branch)
+    if let Some(sha) = base {
+        member(mut body, "sha", sha.hex)
+    }
+    committer(mut body, author)
+    string.push(mut body, "}")
+    let mut req = request(Put, contents_path(target, path), cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `DELETE …/contents/{path}`: one commit that removes one file whose blob is `base`.
+pub fn delete_file(cred: iface.Cred, target: Target, path: String, branch: String, message: String,
+    base: iface.Sha, author: iface.Author) -> iface.GitHubRequest {
+    let mut body = string.from("{")
+    member(mut body, "message", message)
+    member(mut body, "sha", base.hex)
+    member(mut body, "branch", branch)
+    committer(mut body, author)
+    string.push(mut body, "}")
+    let mut req = request(Delete, contents_path(target, path), cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `POST …/git/blobs`: stores `data` and answers its blob id.
+pub fn create_blob(cred: iface.Cred, target: Target, data: Bytes) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/blobs")
+    let mut body = string.from("{")
+    member(mut body, "content", std.base64.encode_string(data))
+    member(mut body, "encoding", "base64")
+    string.push(mut body, "}")
+    let mut req = request(Post, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `POST …/git/trees`: the tree `base` (a tree or a commit) with `changes` applied.
+pub fn create_tree(cred: iface.Cred, target: Target, base: iface.Sha, changes: List[TreeChange]) ->
+    iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/trees")
+    let mut body = string.from("{")
+    member(mut body, "base_tree", base.hex)
+    key(mut body, "tree")
+    string.push(mut body, "[")
+    for change in changes {
+        sep(mut body)
+        string.push(mut body, "{")
+        match change {
+            Write(file, sha) => {
+                member(mut body, "path", file)
+                member(mut body, "mode", "100644")
+                member(mut body, "type", "blob")
+                member(mut body, "sha", sha.hex)
+            },
+            Erase(file) => {
+                member(mut body, "path", file)
+                member(mut body, "mode", "100644")
+                member(mut body, "type", "blob")
+                string.push(mut body, ",\"sha\":null")
+            },
+        }
+        string.push(mut body, "}")
+    }
+    string.push(mut body, "]}")
+    let mut req = request(Post, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `POST …/git/commits`: a commit of `tree` on top of `parent`. It is on no branch until
+/// `update_branch` moves one to it.
+pub fn create_commit(cred: iface.Cred, target: Target, message: String, tree_sha: iface.Sha,
+    parent: iface.Sha, author: iface.Author) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/git/commits")
+    let mut body = string.from("{")
+    member(mut body, "message", message)
+    member(mut body, "tree", tree_sha.hex)
+    key(mut body, "parents")
+    string.push(mut body, "[")
+    std.json.push_quoted(mut body, parent.hex)
+    string.push(mut body, "]")
+    committer(mut body, author)
+    string.push(mut body, "}")
+    let mut req = request(Post, take path, cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+// ---- Actions ----------------------------------------------------------------------------------
+fn workflow_path(target: Target, workflow: String, tail: String) -> String {
+    let mut out = root(target)
+    string.push(mut out, "/actions/workflows/")
+    segment(mut out, workflow)
+    string.push(mut out, tail)
+    out
+}
+
+/// `POST …/actions/workflows/{workflow}/dispatches`. `workflow` is the workflow's file name;
+/// `inputs` are its `workflow_dispatch` inputs, every value a string.
+pub fn dispatch(cred: iface.Cred, target: Target, workflow: String, ref_name: String, inputs: List[
+    iface.Param]) -> iface.GitHubRequest {
+    let mut body = string.from("{")
+    member(mut body, "ref", ref_name)
+    key(mut body, "inputs")
+    string.push(mut body, "{")
+    for input in inputs {
+        member(mut body, input.name, input.value)
+    }
+    string.push(mut body, "}}")
+    let mut req = request(Post, workflow_path(target, workflow, "/dispatches"), cred)
+    req.body = string.into_bytes(take body)
+    req
+}
+
+/// `GET …/actions/workflows/{workflow}/runs`: the ten latest dispatched runs on `branch`.
+pub fn workflow_runs(cred: iface.Cred, target: Target, workflow: String, branch: String) ->
+    iface.GitHubRequest {
+    let mut req = request(Get, workflow_path(target, workflow, "/runs"), cred)
+    param(mut req, "branch", branch)
+    param(mut req, "event", "workflow_dispatch")
+    param(mut req, "per_page", "10")
+    req
+}
+
+/// `GET …/actions/runs/{run_id}`.
+pub fn run(cred: iface.Cred, target: Target, run_id: u64) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/actions/runs/\(run_id)")
+    request(Get, take path, cred)
+}
+
+/// `POST …/actions/runs/{run_id}/cancel`.
+pub fn cancel_run(cred: iface.Cred, target: Target, run_id: u64) -> iface.GitHubRequest {
+    let mut path = root(target)
+    string.push(mut path, "/actions/runs/\(run_id)/cancel")
+    request(Post, take path, cred)
+}
+
+// ---- The App and tokens -----------------------------------------------------------------------
+/// `GET /app/installations/{id}`, as the App.
+pub fn app_installation(installation: u64) -> iface.GitHubRequest {
+    request(Get, "/app/installations/\(installation)", AppJwt)
+}
+
+/// `GET /repos/{owner}/{repo}/installation`, as the App: the installation that covers a
+/// repository.
+pub fn repo_installation(owner: String, name: String) -> iface.GitHubRequest {
+    let mut path = root(Named(string.from(owner), string.from(name)))
+    string.push(mut path, "/installation")
+    request(Get, take path, AppJwt)
+}
+
+/// `POST /app/installations/{id}/access_tokens`, as the App: a one-hour installation token.
+pub fn installation_token(installation: u64) -> iface.GitHubRequest {
+    request(Post, "/app/installations/\(installation)/access_tokens", AppJwt)
+}
+
+/// `POST https://github.com/login/oauth/access_token`: redeems an OAuth `code`. The body is a
+/// form without `client_secret`; the executor appends that field from its sealed secret.
+pub fn oauth_token(client_id: String, code: String, verifier: String, redirect_uri: String) ->
+    iface.GitHubRequest {
+    let mut body: Bytes = list.new()
+    let mut form = std.uri.form_writer()
+    std.uri.write_form_pair(mut form, mut body, string.as_bytes("client_id"), string.as_bytes(
+        client_id))
+    std.uri.write_form_pair(mut form, mut body, string.as_bytes("code"), string.as_bytes(code))
+    std.uri.write_form_pair(mut form, mut body, string.as_bytes("code_verifier"), string.as_bytes(
+        verifier))
+    std.uri.write_form_pair(mut form, mut body, string.as_bytes("redirect_uri"), string.as_bytes(
+        redirect_uri))
+    iface.GitHubRequest(host: Web, method: Post, path: string.from("/login/oauth/access_token"),
+        query: list.new(), accept: Some(string.from("application/json")), if_none_match: None,
+        body: take body, cred: Anonymous)
+}

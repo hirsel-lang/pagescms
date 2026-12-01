@@ -1,0 +1,348 @@
+// One case per decoder, over the response examples GitHub's documentation publishes
+// (`examples.hirsel`). The expected values are read off those examples by hand.
+fn ok(take body: String) -> iface.GitHubResponse {
+    answer(200, take body)
+}
+
+fn answer(status: u16, take body: String) -> iface.GitHubResponse {
+    iface.GitHubResponse(status, etag: None, retry_after_s: None, body: string.into_bytes(
+        take body))
+}
+
+fn want(holds: bool, what: String) -> Result[(), String] {
+    if holds {
+        Ok(())
+    } else {
+        Error(string.from(what))
+    }
+}
+
+fn refused(f: Failure) -> String {
+    match f {
+        Status(status, message, _) => "status \(status): \(message)",
+        Malformed(what) => "malformed: \(what)",
+    }
+}
+
+fn none[T](o: Option[T]) -> bool {
+    match o {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn person(a: iface.Account) -> bool {
+    match a.kind {
+        Person => true,
+        Organization => false,
+    }
+}
+
+fn selected(i: Installation) -> bool {
+    match i.selection {
+        Selected => true,
+        All => false,
+    }
+}
+
+fn is_dir(n: iface.TreeNode) -> bool {
+    match n.kind {
+        Dir => true,
+        File => false,
+    }
+}
+
+fn queued(r: Run) -> bool {
+    match r.status {
+        Queued => true,
+        _ => false,
+    }
+}
+
+fn hello_world(repo: Repository) -> Result[(), String] {
+    want(repo.id == 1296269, "id")?
+    want(repo.node_id == "MDEwOlJlcG9zaXRvcnkxMjk2MjY5", "node_id")?
+    want(repo.name == "Hello-World", "name")?
+    want(repo.owner.id == 1 && repo.owner.login == "octocat" && person(repo.owner), "owner")?
+    want(repo.default_branch == "master", "default_branch")?
+    want(!repo.private_repo, "private")?
+    want(!repo.can_push, "permissions.push")?
+    want(repo.updated_ms == 1296069283000, "updated_at")
+}
+
+@test
+fn decodes_profile() -> Result[(), String] {
+    let p = match decode_profile(ok(example_profile())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(p.id == 1, "id")?
+    want(p.login == "octocat", "login")?
+    want(p.name == Some(string.from("monalisa octocat")), "name")?
+    want(p.avatar_url == Some(string.from("https://github.com/images/error/octocat_happy.gif")),
+        "avatar_url")
+}
+
+@test
+fn decodes_emails() -> Result[(), String] {
+    let rows = match decode_emails(ok(example_emails())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(list.len(rows) == 1, "one row")?
+    want(rows[0].email == "octocat@github.com", "email")?
+    want(rows[0].primary && rows[0].verified, "primary and verified")
+}
+
+@test
+fn decodes_installations() -> Result[(), String] {
+    let page = match decode_installations(ok(example_installations())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(page.total == 2, "total_count")?
+    want(list.len(page.items) == 2, "two installations")?
+    want(page.items[0].id == 1 && page.items[0].account.id == 1, "first ids")?
+    want(page.items[1].id == 3 && page.items[1].account.id == 2, "second ids")?
+    want(page.items[0].account.login == "octocat" && person(page.items[0].account), "account")?
+    want(!selected(page.items[0]) && !page.items[0].suspended, "all repositories, live")
+}
+
+@test
+fn decodes_installation() -> Result[(), String] {
+    let i = match decode_installation(ok(example_installation())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(i.id == 1, "id")?
+    want(i.account.id == 1 && i.account.login == "octocat" && person(i.account), "account")?
+    want(selected(i), "repository_selection")?
+    want(!i.suspended, "suspended_at")
+}
+
+@test
+fn decodes_installation_token() -> Result[(), String] {
+    let t = match decode_installation_token(answer(201, example_installation_token())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(t.token == "ghs_16C7e42F292c6912E7710c838347Ae178B4a", "token")?
+    want(t.expires_ms == 1468275250000, "expires_at")
+}
+
+@test
+fn decodes_installation_repositories() -> Result[(), String] {
+    let page = match decode_installation_repositories(ok(example_installation_repositories())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(page.total == 1, "total_count")?
+    want(list.len(page.items) == 1, "one repository")?
+    hello_world(page.items[0])
+}
+
+@test
+fn decodes_repository() -> Result[(), String] {
+    let repo = match decode_repository(ok(example_repository())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    hello_world(repo)
+}
+
+@test
+fn decodes_search() -> Result[(), String] {
+    let page = match decode_search(ok(example_search())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(page.total == 40, "total_count")?
+    want(list.len(page.items) == 1, "one item")?
+    want(page.items[0].id == 3081286, "id")?
+    want(page.items[0].node_id == "MDEwOlJlcG9zaXRvcnkzMDgxMjg2", "node_id")?
+    want(page.items[0].name == "Tetris", "name")?
+    want(page.items[0].owner.id == 872147 && page.items[0].owner.login == "dtrupenn", "owner")?
+    want(page.items[0].default_branch == "master", "default_branch")?
+    want(!page.items[0].private_repo && !page.items[0].can_push, "private, no permissions")?
+    want(page.items[0].updated_ms == 1357408727000, "updated_at")
+}
+
+@test
+fn decodes_branches() -> Result[(), String] {
+    let heads = match decode_branches(ok(example_branches())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(list.len(heads) == 1, "one branch")?
+    want(heads[0].branch == "master", "name")?
+    want(heads[0].head.hex == "c5b97d5ae6c19d5c5df71a34c7fbeeda2479ccbc", "commit.sha")?
+    want(heads[0].protected == Some(true), "protected")
+}
+
+@test
+fn decodes_branch_ref() -> Result[(), String] {
+    let sha = match decode_ref(ok(example_ref())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(sha.hex == "aa218f56b14c9653891f9e74264a383fa43fefbd", "object.sha")
+}
+
+/// The documentation's `content` here is not valid base64 (it carries a literal backslash),
+/// so the file decodes with no data; `blob` covers a content that does decode.
+@test
+fn decodes_contents_file() -> Result[(), String] {
+    let content = match decode_contents(ok(example_contents_file())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    let File(file) = content else {
+        return Error("a file")
+    }
+    want(file.path == "README.md", "path")?
+    want(file.sha.hex == "3d21ec53a331a6f037a91c368710b99387d012c1", "sha")?
+    want(file.size == 5362, "size")?
+    want(none(file.data), "undecodable content")
+}
+
+@test
+fn decodes_contents_directory() -> Result[(), String] {
+    let content = match decode_contents(ok(example_contents_directory())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    let Listing(nodes) = content else {
+        return Error("a directory")
+    }
+    want(list.len(nodes) == 2, "two children")?
+    want(nodes[0].path == "lib/octokit.rb" && !is_dir(nodes[0]) && nodes[0].size == 625, "file")?
+    want(nodes[0].sha.hex == "fff6fe3a23bf1c8ea0692b4a883af99bee26fd3b", "file sha")?
+    want(nodes[1].path == "lib/octokit" && is_dir(nodes[1]) && nodes[1].size == 0, "dir")?
+    want(nodes[1].sha.hex == "a84d88e7554fc1fa21bcbc4efae3c782a70d2b9d", "dir sha")
+}
+
+@test
+fn decodes_written_file() -> Result[(), String] {
+    let done = match decode_written(ok(example_put_file())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(done.commit_sha.hex == "18a43cd8e1e3a79c786e3d808a73d23b6d212b16", "commit.sha")?
+    want(list.len(done.files) == 1, "one file")?
+    want(done.files[0].path == "notes/hello.txt", "content.path")?
+    want(done.files[0].sha.hex == "a56507ed892d05a37c6d6128c260937ea4d287bd", "content.sha")
+}
+
+@test
+fn decodes_deleted_file() -> Result[(), String] {
+    let done = match decode_written(ok(example_delete_file())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(done.commit_sha.hex == "7638417db6d59f3c431d3e1f261cc637155684cd", "commit.sha")?
+    want(list.len(done.files) == 0, "no file")
+}
+
+@test
+fn decodes_created_commit() -> Result[(), String] {
+    let sha = match decode_created(answer(201, example_create_commit())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(sha.hex == "7638417db6d59f3c431d3e1f261cc637155684cd", "sha")
+}
+
+@test
+fn decodes_blob() -> Result[(), String] {
+    let b = match decode_blob(ok(example_blob())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(b.sha.hex == "3a0f86fb8db8eea7ccbb9a95f325ddbedfb25e15", "sha")?
+    want(b.size == 19, "size")?
+    want(string.view_utf8(b.data) == Some("Content of the blob"), "content")
+}
+
+@test
+fn decodes_tree() -> Result[(), String] {
+    let t = match decode_tree(ok(example_tree())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(t.sha.hex == "9fb037999f264ba9a7fc6274d15fa3ae2ab98312", "sha")?
+    want(!t.truncated, "truncated")?
+    want(list.len(t.nodes) == 3, "three entries")?
+    want(t.nodes[0].path == "file.rb" && !is_dir(t.nodes[0]) && t.nodes[0].size == 30, "blob")?
+    want(t.nodes[0].sha.hex == "44b4fc6d56897b048c772eb4087f854f46256132", "blob sha")?
+    want(t.nodes[1].path == "subdir" && is_dir(t.nodes[1]), "tree")?
+    want(t.nodes[1].sha.hex == "f484d249c660418515fb01c2b9662073663c242e", "tree sha")?
+    want(t.nodes[2].path == "exec_file" && !is_dir(t.nodes[2]) && t.nodes[2].size == 75,
+        "executable blob")
+}
+
+@test
+fn decodes_history() -> Result[(), String] {
+    let commits = match decode_history(ok(example_history())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(list.len(commits) == 1, "one commit")?
+    want(commits[0].sha.hex == "6dcb09b5b57875f334f61aebed695e2e4193db5e", "sha")?
+    want(commits[0].message == "Fix all the bugs", "message")?
+    want(commits[0].author_name == "Monalisa Octocat", "commit.author.name")?
+    want(commits[0].author_login == Some(string.from("octocat")), "author.login")?
+    want(commits[0].at_ms == 1302796849000, "commit.author.date")?
+    want(commits[0].html_url ==
+        "https://github.com/octocat/Hello-World/commit/6dcb09b5b57875f334f61aebed695e2e4193db5e",
+        "html_url")
+}
+
+fn build_run(r: Run, branch: String) -> Result[(), String] {
+    want(r.id == 30433642, "id")?
+    want(r.workflow == ".github/workflows/build.yml@main", "path")?
+    want(r.head_branch == branch, "head_branch")?
+    want(r.head_sha.hex == "acb5820ced9479c074f688cc328bf03f341a511d", "head_sha")?
+    want(queued(r), "status")?
+    want(none(r.conclusion), "conclusion")?
+    want(r.html_url == "https://github.com/octo-org/octo-repo/actions/runs/30433642", "html_url")?
+    want(r.created_ms == 1579721588000 && r.updated_ms == 1579721588000, "times")
+}
+
+@test
+fn decodes_runs() -> Result[(), String] {
+    let found = match decode_runs(ok(example_runs())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(list.len(found) == 1, "one run")?
+    build_run(found[0], "master")
+}
+
+@test
+fn decodes_run() -> Result[(), String] {
+    let found = match decode_run(ok(example_run())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    build_run(found, "main")
+}
+
+@test
+fn decodes_dispatch() -> Result[(), String] {
+    let id = match decode_dispatch(ok(example_dispatch())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(id == Some(1), "workflow_run_id")
+}
+
+@test
+fn decodes_user_token() -> Result[(), String] {
+    let t = match decode_user_token(ok(example_user_token())) {
+        Ok(v) => v,
+        Error(f) => return Error(refused(f)),
+    }
+    want(t.access_token == "gho_16C7e42F292c6912E7710c838347Ae178B4a", "access_token")?
+    want(t.scope == "repo,gist", "scope")?
+    want(none(t.expires_in_s) && none(t.refresh_token), "no expiry")
+}

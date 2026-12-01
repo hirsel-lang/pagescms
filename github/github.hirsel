@@ -1,2 +1,82 @@
-// Pure GitHub request builders and response decoders over `iface.GitHubRequest` and
-// `iface.GitHubResponse` (docs/DESIGN.md §2.9, §3.8). Written by lane K7.
+// Every GitHub call the port makes, as data (docs/DESIGN.md §2.9 point 2, §3.8). `requests.hirsel`
+// builds an `iface.GitHubRequest`; `responses.hirsel` decodes the `iface.GitHubResponse` the
+// executor read. Nothing here does I/O, reads a clock or sees a token: a request carries the
+// `iface.Cred` the caller chose, and the executor turns that into the `Authorization` header.
+//
+// Conventions the executor relies on:
+//   - `path` is ready to send: every segment is already percent-encoded.
+//   - `query` values are raw; the executor encodes them.
+//   - a non-empty `body` on host `Api` is JSON (`content-type: application/json`); on host
+//     `Web` it is `application/x-www-form-urlencoded`.
+//   - `accept: None` means `application/vnd.github+json`.
+//
+// This file: the types both halves share and their JSON helpers.
+/// A repository by its id (`/repositories/{id}`, which survives a rename or transfer) or by
+/// owner and name (`/repos/{owner}/{name}`).
+pub type Target = Id(u64) | Named(String, String)
+
+/// Why a response did not decode. `Status(status, message, retry_after_s)` is GitHub's own
+/// refusal with the `message` of its error body; `Malformed` is a 2xx whose body is not what
+/// the documentation describes, and names what was missing.
+pub type Failure = Status(u16, String, Option[u32]) | Malformed(String)
+
+// ---- Writing JSON -----------------------------------------------------------------------------
+fn sep(mut out: String) {
+    let n = string.byte_len(out)
+    if n > 0 {
+        let last = string.as_bytes(out)[n - 1]
+        if last != b'{' && last != b'[' && last != b':' {
+            string.push(mut out, ",")
+        }
+    }
+}
+
+fn key(mut out: String, name: String) {
+    sep(mut out)
+    std.json.push_quoted(mut out, name)
+    string.push(mut out, ":")
+}
+
+fn member(mut out: String, name: String, value: String) {
+    key(mut out, name)
+    std.json.push_quoted(mut out, value)
+}
+
+// ---- Reading JSON -----------------------------------------------------------------------------
+fn text_at(doc: std.json.Json, p: String) -> Option[String] {
+    let node = std.json.pointer(doc, p)?
+    let text = std.json.as_text(node)?
+    Some(string.from(text))
+}
+
+fn u64_at(doc: std.json.Json, p: String) -> Option[u64] {
+    let node = std.json.pointer(doc, p)?
+    std.json.as_u64(node)
+}
+
+fn bool_at(doc: std.json.Json, p: String) -> Option[bool] {
+    let node = std.json.pointer(doc, p)?
+    match node {
+        True => Some(true),
+        False => Some(false),
+        _ => None,
+    }
+}
+
+/// An RFC 3339 time as Unix milliseconds.
+fn ms_at(doc: std.json.Json, p: String) -> Option[u64] {
+    let text = text_at(doc, p)?
+    match std.time.parse_rfc3339(text) {
+        Ok((t, _)) => int.try_narrow(std.time.unix_ms(t)),
+        Error(_) => None,
+    }
+}
+
+fn sha_at(doc: std.json.Json, p: String) -> Option[iface.Sha] {
+    let hex = text_at(doc, p)?
+    Some(iface.Sha(hex: take hex))
+}
+
+fn missing(what: String) -> Failure {
+    Malformed(string.from(what))
+}

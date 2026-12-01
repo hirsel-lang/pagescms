@@ -1,0 +1,787 @@
+// Response decoders: one per response shape (see `github.hirsel` for the conventions). Each
+// reads only the members the port uses and ignores the rest, so a field GitHub adds changes
+// nothing. A status outside 2xx decodes to `Failure.Status` with GitHub's `message`.
+pub type Profile {
+    id: u64,
+    login: String,
+    name: Option[String],
+    avatar_url: Option[String]
+}
+
+pub type EmailRow {
+    email: String,
+    primary: bool,
+    verified: bool
+}
+
+pub type Installation {
+    id: u64,
+    account: iface.Account,
+    selection: iface.Selection,
+    suspended: bool
+}
+
+pub type InstallationPage {
+    total: u64,
+    items: List[Installation]
+}
+
+/// `can_push` is `permissions.push`, false when GitHub sent no `permissions`.
+pub type Repository {
+    id: u64,
+    node_id: String,
+    owner: iface.Account,
+    name: String,
+    default_branch: String,
+    private_repo: bool,
+    can_push: bool,
+    updated_ms: u64
+}
+
+pub type RepositoryPage {
+    total: u64,
+    items: List[Repository]
+}
+
+/// `data` is `None` when GitHub sent no decodable content: above 1 MB the contents API
+/// answers `encoding: none`, and the bytes come from `raw` or `blob`.
+pub type FileContent {
+    path: String,
+    sha: iface.Sha,
+    size: u64,
+    data: Option[Bytes]
+}
+
+/// `Listing` nodes carry full repository paths.
+pub type Content = File(FileContent) | Listing(List[iface.TreeNode])
+
+/// `Fresh(bytes, etag)`, or `Unchanged` for a 304.
+pub type Raw = Fresh(Bytes, Option[String]) | Unchanged
+
+pub type Blob {
+    sha: iface.Sha,
+    size: u64,
+    data: Bytes
+}
+
+/// `nodes` paths are relative to the tree asked for. `truncated` means GitHub left entries
+/// out and the tree must be walked level by level.
+pub type Tree {
+    sha: iface.Sha,
+    truncated: bool,
+    nodes: List[iface.TreeNode]
+}
+
+pub type Commit {
+    sha: iface.Sha,
+    message: String,
+    author_name: String,
+    author_login: Option[String],
+    at_ms: u64,
+    html_url: String
+}
+
+/// `workflow` is the workflow file's path as GitHub prints it.
+pub type Run {
+    id: u64,
+    workflow: String,
+    head_branch: String,
+    head_sha: iface.Sha,
+    status: iface.RunStatus,
+    conclusion: Option[String],
+    html_url: String,
+    created_ms: u64,
+    updated_ms: u64
+}
+
+pub type InstallationToken {
+    token: String,
+    expires_ms: u64
+}
+
+pub type UserToken {
+    access_token: String,
+    scope: String,
+    expires_in_s: Option[u64],
+    refresh_token: Option[String]
+}
+
+/// `text` is `None` for a binary blob and for one GitHub truncated.
+pub type FileText {
+    sha: iface.Sha,
+    size: u64,
+    text: Option[String]
+}
+
+// ---- Status and body --------------------------------------------------------------------------
+/// The refusal a non-2xx response carries: the `message` of GitHub's error body, or a sentence
+/// naming the status when there is none.
+pub fn failure(resp: iface.GitHubResponse) -> Failure {
+    let mut message = "GitHub request failed with status \(resp.status)"
+    if let Some(body) = string.view_utf8(resp.body) {
+        region r {
+            if let Ok(doc) = std.json.parse(r, body) {
+                if let Some(text) = text_at(doc, "/message") {
+                    message = take text
+                }
+            }
+        }
+    }
+    Status(resp.status, take message, resp.retry_after_s)
+}
+
+/// The body of a 2xx response as text.
+fn accepted(resp: iface.GitHubResponse) -> Result[String, Failure] {
+    if resp.status < 200 || resp.status >= 300 {
+        return Error(failure(resp))
+    }
+    match string.view_utf8(resp.body) {
+        Some(text) => Ok(string.from(text)),
+        None => Error(missing("a UTF-8 body")),
+    }
+}
+
+/// A call whose answer has nothing to read: `cancel_run` (202).
+pub fn decode_empty(resp: iface.GitHubResponse) -> Result[(), Failure] {
+    if resp.status < 200 || resp.status >= 300 {
+        return Error(failure(resp))
+    }
+    Ok(())
+}
+
+fn base64_bytes(text: String) -> Option[Bytes] {
+    let mut packed: Bytes = list.new()
+    for b in string.as_bytes(text) {
+        if b != b'\n' && b != b'\r' && b != b' ' {
+            list.push(mut packed, b)
+        }
+    }
+    std.base64.decode(packed)
+}
+
+// ---- The signed-in user -----------------------------------------------------------------------
+/// `user`.
+pub fn decode_profile(resp: iface.GitHubResponse) -> Result[Profile, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(id) = u64_at(doc, "/id") else {
+            return Error(missing("id"))
+        }
+        let Some(login) = text_at(doc, "/login") else {
+            return Error(missing("login"))
+        }
+        Ok(Profile(id, login: take login, name: text_at(doc, "/name"), avatar_url: text_at(doc,
+            "/avatar_url")))
+    }
+}
+
+/// `user_emails`.
+pub fn decode_emails(resp: iface.GitHubResponse) -> Result[List[EmailRow], Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Arr(items) = doc else {
+            return Error(missing("an array"))
+        }
+        let mut out: List[EmailRow] = list.new()
+        for item in items {
+            let Some(email) = text_at(item, "/email") else {
+                return Error(missing("email"))
+            }
+            list.push(mut out, EmailRow(email: take email, primary: bool_at(item, "/primary") ==
+                Some(true), verified: bool_at(item, "/verified") == Some(true)))
+        }
+        Ok(take out)
+    }
+}
+
+fn account_at(doc: std.json.Json, p: String) -> Option[iface.Account] {
+    let id = u64_at(doc, "\(p)/id")?
+    let login = text_at(doc, "\(p)/login")?
+    let kind: iface.AccountKind = match text_at(doc, "\(p)/type") {
+        Some(text) => if text == "Organization" {
+            Organization
+        } else {
+            Person
+        },
+        None => Person,
+    }
+    Some(iface.Account(id, login: take login, kind: take kind))
+}
+
+fn installation_of(doc: std.json.Json) -> Result[Installation, Failure] {
+    let Some(id) = u64_at(doc, "/id") else {
+        return Error(missing("installation id"))
+    }
+    let Some(account) = account_at(doc, "/account") else {
+        return Error(missing("installation account"))
+    }
+    let selection: iface.Selection = match text_at(doc, "/repository_selection") {
+        Some(text) => if text == "selected" {
+            Selected
+        } else {
+            All
+        },
+        None => return Error(missing("repository_selection")),
+    }
+    let suspended = match text_at(doc, "/suspended_at") {
+        Some(_) => true,
+        None => false,
+    }
+    Ok(Installation(id, account: take account, selection: take selection, suspended))
+}
+
+/// `user_installations`.
+pub fn decode_installations(resp: iface.GitHubResponse) -> Result[InstallationPage, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(total) = u64_at(doc, "/total_count") else {
+            return Error(missing("total_count"))
+        }
+        let Some(node) = std.json.pointer(doc, "/installations") else {
+            return Error(missing("installations"))
+        }
+        let Arr(items) = node else {
+            return Error(missing("installations"))
+        }
+        let mut out: List[Installation] = list.new()
+        for item in items {
+            list.push(mut out, installation_of(item)?)
+        }
+        Ok(InstallationPage(total, items: take out))
+    }
+}
+
+/// `app_installation` and `repo_installation`.
+pub fn decode_installation(resp: iface.GitHubResponse) -> Result[Installation, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        installation_of(doc)
+    }
+}
+
+// ---- Repositories and branches ----------------------------------------------------------------
+fn repository_of(doc: std.json.Json) -> Result[Repository, Failure] {
+    let Some(id) = u64_at(doc, "/id") else {
+        return Error(missing("repository id"))
+    }
+    let Some(node_id) = text_at(doc, "/node_id") else {
+        return Error(missing("node_id"))
+    }
+    let Some(owner) = account_at(doc, "/owner") else {
+        return Error(missing("owner"))
+    }
+    let Some(name) = text_at(doc, "/name") else {
+        return Error(missing("name"))
+    }
+    let Some(default_branch) = text_at(doc, "/default_branch") else {
+        return Error(missing("default_branch"))
+    }
+    let Some(private_repo) = bool_at(doc, "/private") else {
+        return Error(missing("private"))
+    }
+    let updated_ms = match ms_at(doc, "/updated_at") {
+        Some(ms) => ms,
+        None => 0,
+    }
+    Ok(Repository(id, node_id: take node_id, owner: take owner, name: take name,
+        default_branch: take default_branch, private_repo, can_push: bool_at(doc,
+        "/permissions/push") == Some(true), updated_ms))
+}
+
+/// `repository` and `generate`.
+pub fn decode_repository(resp: iface.GitHubResponse) -> Result[Repository, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        repository_of(doc)
+    }
+}
+
+fn repository_page(resp: iface.GitHubResponse, list_at: String) -> Result[RepositoryPage, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(total) = u64_at(doc, "/total_count") else {
+            return Error(missing("total_count"))
+        }
+        let Some(node) = std.json.pointer(doc, list_at) else {
+            return Error(missing("the repository list"))
+        }
+        let Arr(items) = node else {
+            return Error(missing("the repository list"))
+        }
+        let mut out: List[Repository] = list.new()
+        for item in items {
+            list.push(mut out, repository_of(item)?)
+        }
+        Ok(RepositoryPage(total, items: take out))
+    }
+}
+
+/// `installation_repositories`.
+pub fn decode_installation_repositories(resp: iface.GitHubResponse) -> Result[RepositoryPage,
+    Failure] {
+    repository_page(resp, "/repositories")
+}
+
+/// `search_repositories`.
+pub fn decode_search(resp: iface.GitHubResponse) -> Result[RepositoryPage, Failure] {
+    repository_page(resp, "/items")
+}
+
+/// `branches`.
+pub fn decode_branches(resp: iface.GitHubResponse) -> Result[List[iface.BranchHead], Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Arr(items) = doc else {
+            return Error(missing("an array"))
+        }
+        let mut out: List[iface.BranchHead] = list.new()
+        for item in items {
+            let Some(branch) = text_at(item, "/name") else {
+                return Error(missing("branch name"))
+            }
+            let Some(head) = sha_at(item, "/commit/sha") else {
+                return Error(missing("branch commit"))
+            }
+            list.push(mut out, iface.BranchHead(branch: take branch, head: take head,
+                protected: bool_at(item, "/protected")))
+        }
+        Ok(take out)
+    }
+}
+
+/// `branch_ref`, `create_branch` and `update_branch`: the commit the branch points at.
+pub fn decode_ref(resp: iface.GitHubResponse) -> Result[iface.Sha, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        match sha_at(doc, "/object/sha") {
+            Some(sha) => Ok(take sha),
+            None => Error(missing("object.sha")),
+        }
+    }
+}
+
+// ---- Reading files ----------------------------------------------------------------------------
+/// `contents`: a file, or a directory's children. A symlink lists as a file; a submodule is
+/// left out.
+pub fn decode_contents(resp: iface.GitHubResponse) -> Result[Content, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        if let Arr(items) = doc {
+            let mut nodes: List[iface.TreeNode] = list.new()
+            for item in items {
+                let Some(kind_text) = text_at(item, "/type") else {
+                    return Error(missing("type"))
+                }
+                let kind: iface.NodeKind = if kind_text == "dir" {
+                    Dir
+                } else if kind_text == "file" || kind_text == "symlink" {
+                    File
+                } else {
+                    continue
+                }
+                let Some(path) = text_at(item, "/path") else {
+                    return Error(missing("path"))
+                }
+                let Some(sha) = sha_at(item, "/sha") else {
+                    return Error(missing("sha"))
+                }
+                let size = match u64_at(item, "/size") {
+                    Some(n) => n,
+                    None => 0,
+                }
+                list.push(mut nodes, iface.TreeNode(path: take path, sha: take sha, size,
+                    kind: take kind))
+            }
+            return Ok(Listing(take nodes))
+        }
+        if text_at(doc, "/type") != Some(string.from("file")) {
+            return Error(missing("a file or a directory"))
+        }
+        let Some(path) = text_at(doc, "/path") else {
+            return Error(missing("path"))
+        }
+        let Some(sha) = sha_at(doc, "/sha") else {
+            return Error(missing("sha"))
+        }
+        let Some(size) = u64_at(doc, "/size") else {
+            return Error(missing("size"))
+        }
+        let data: Option[Bytes] = match text_at(doc, "/content") {
+            Some(text) => if text_at(doc, "/encoding") == Some(string.from("base64")) {
+                base64_bytes(text)
+            } else {
+                None
+            },
+            None => None,
+        }
+        Ok(File(FileContent(path: take path, sha: take sha, size, data: take data)))
+    }
+}
+
+/// `raw`: the file's bytes with their ETag, or `Unchanged` when the ETag sent still matches.
+pub fn decode_raw(resp: iface.GitHubResponse) -> Result[Raw, Failure] {
+    if resp.status == 304 {
+        return Ok(Unchanged)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        return Error(failure(resp))
+    }
+    Ok(Fresh(clone(resp.body), clone(resp.etag)))
+}
+
+/// `blob`.
+pub fn decode_blob(resp: iface.GitHubResponse) -> Result[Blob, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(sha) = sha_at(doc, "/sha") else {
+            return Error(missing("sha"))
+        }
+        let Some(size) = u64_at(doc, "/size") else {
+            return Error(missing("size"))
+        }
+        let Some(content) = text_at(doc, "/content") else {
+            return Error(missing("content"))
+        }
+        let decoded = if text_at(doc, "/encoding") == Some(string.from("base64")) {
+            base64_bytes(content)
+        } else {
+            Some(string.into_bytes(take content))
+        }
+        let Some(data) = decoded else {
+            return Error(missing("base64 content"))
+        }
+        Ok(Blob(sha: take sha, size, data: take data))
+    }
+}
+
+/// `tree`. A submodule entry (`type: commit`) is left out.
+pub fn decode_tree(resp: iface.GitHubResponse) -> Result[Tree, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(sha) = sha_at(doc, "/sha") else {
+            return Error(missing("sha"))
+        }
+        let Some(node) = std.json.pointer(doc, "/tree") else {
+            return Error(missing("tree"))
+        }
+        let Arr(items) = node else {
+            return Error(missing("tree"))
+        }
+        let mut nodes: List[iface.TreeNode] = list.new()
+        for item in items {
+            let Some(kind_text) = text_at(item, "/type") else {
+                return Error(missing("type"))
+            }
+            let kind: iface.NodeKind = if kind_text == "tree" {
+                Dir
+            } else if kind_text == "blob" {
+                File
+            } else {
+                continue
+            }
+            let Some(path) = text_at(item, "/path") else {
+                return Error(missing("path"))
+            }
+            let Some(entry) = sha_at(item, "/sha") else {
+                return Error(missing("sha"))
+            }
+            let size = match u64_at(item, "/size") {
+                Some(n) => n,
+                None => 0,
+            }
+            list.push(mut nodes, iface.TreeNode(path: take path, sha: take entry, size,
+                kind: take kind))
+        }
+        Ok(Tree(sha: take sha, truncated: bool_at(doc, "/truncated") == Some(true),
+            nodes: take nodes))
+    }
+}
+
+/// `history`.
+pub fn decode_history(resp: iface.GitHubResponse) -> Result[List[Commit], Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Arr(items) = doc else {
+            return Error(missing("an array"))
+        }
+        let mut out: List[Commit] = list.new()
+        for item in items {
+            let Some(sha) = sha_at(item, "/sha") else {
+                return Error(missing("sha"))
+            }
+            let Some(message) = text_at(item, "/commit/message") else {
+                return Error(missing("commit.message"))
+            }
+            let author_name = match text_at(item, "/commit/author/name") {
+                Some(text) => text,
+                None => string.new(),
+            }
+            let at_ms = match ms_at(item, "/commit/author/date") {
+                Some(ms) => ms,
+                None => 0,
+            }
+            let html_url = match text_at(item, "/html_url") {
+                Some(text) => text,
+                None => string.new(),
+            }
+            list.push(mut out, Commit(sha: take sha, message: take message,
+                author_name: take author_name, author_login: text_at(item, "/author/login"), at_ms,
+                html_url: take html_url))
+        }
+        Ok(take out)
+    }
+}
+
+/// `files_query`, for a request that named `count` paths: one answer per path, `None` where
+/// the revision has no blob at that path.
+pub fn decode_files(resp: iface.GitHubResponse, count: u64) -> Result[List[Option[FileText]],
+    Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        if let Some(message) = text_at(doc, "/errors/0/message") {
+            return Error(Status(resp.status, take message, resp.retry_after_s))
+        }
+        let Some(repo) = std.json.pointer(doc, "/data/repository") else {
+            return Error(missing("data.repository"))
+        }
+        let Obj(_) = repo else {
+            return Error(missing("data.repository"))
+        }
+        let mut out: List[Option[FileText]] = list.new()
+        let mut i: u64 = 0
+        while i < count {
+            let at = "/file\(i)"
+            let found: Option[FileText] = match sha_at(repo, "\(at)/oid") {
+                Some(sha) => {
+                    let size = match u64_at(repo, "\(at)/byteSize") {
+                        Some(n) => n,
+                        None => 0,
+                    }
+                    let whole = bool_at(repo, "\(at)/isTruncated") != Some(true) && bool_at(repo,
+                        "\(at)/isBinary") != Some(true)
+                    let text = if whole {
+                        text_at(repo, "\(at)/text")
+                    } else {
+                        None
+                    }
+                    Some(FileText(sha: take sha, size, text: take text))
+                },
+                None => None,
+            }
+            list.push(mut out, take found)
+            i += 1
+        }
+        Ok(take out)
+    }
+}
+
+// ---- Writing ----------------------------------------------------------------------------------
+/// `put_file` and `delete_file`: the commit made, and for a write the file's new blob.
+pub fn decode_written(resp: iface.GitHubResponse) -> Result[iface.Committed, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(commit_sha) = sha_at(doc, "/commit/sha") else {
+            return Error(missing("commit.sha"))
+        }
+        let mut files: List[iface.FileSha] = list.new()
+        if let Some(path) = text_at(doc, "/content/path") {
+            let Some(sha) = sha_at(doc, "/content/sha") else {
+                return Error(missing("content.sha"))
+            }
+            list.push(mut files, iface.FileSha(path: take path, sha: take sha))
+        }
+        Ok(iface.Committed(commit_sha: take commit_sha, files: take files))
+    }
+}
+
+/// `create_blob`, `create_tree` and `create_commit`: the id of the object made.
+pub fn decode_created(resp: iface.GitHubResponse) -> Result[iface.Sha, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        match sha_at(doc, "/sha") {
+            Some(sha) => Ok(take sha),
+            None => Error(missing("sha")),
+        }
+    }
+}
+
+// ---- Actions ----------------------------------------------------------------------------------
+fn run_of(doc: std.json.Json) -> Result[Run, Failure] {
+    let Some(id) = u64_at(doc, "/id") else {
+        return Error(missing("run id"))
+    }
+    let Some(state) = text_at(doc, "/status") else {
+        return Error(missing("status"))
+    }
+    let status: iface.RunStatus = if state == "completed" {
+        Completed
+    } else if state == "in_progress" {
+        InProgress
+    } else if state == "queued" {
+        Queued
+    } else {
+        Requested
+    }
+    let Some(head_sha) = sha_at(doc, "/head_sha") else {
+        return Error(missing("head_sha"))
+    }
+    let workflow = match text_at(doc, "/path") {
+        Some(text) => text,
+        None => string.new(),
+    }
+    let head_branch = match text_at(doc, "/head_branch") {
+        Some(text) => text,
+        None => string.new(),
+    }
+    let html_url = match text_at(doc, "/html_url") {
+        Some(text) => text,
+        None => string.new(),
+    }
+    let created_ms = match ms_at(doc, "/created_at") {
+        Some(ms) => ms,
+        None => 0,
+    }
+    let updated_ms = match ms_at(doc, "/updated_at") {
+        Some(ms) => ms,
+        None => created_ms,
+    }
+    Ok(Run(id, workflow: take workflow, head_branch: take head_branch, head_sha: take head_sha,
+        status: take status, conclusion: text_at(doc, "/conclusion"), html_url: take html_url,
+        created_ms, updated_ms))
+}
+
+/// `dispatch`: the run's id when GitHub names it (200), `None` for the bodyless 204.
+pub fn decode_dispatch(resp: iface.GitHubResponse) -> Result[Option[u64], Failure] {
+    if resp.status == 204 || (resp.status >= 200 && resp.status < 300 && list.len(resp.body) == 0) {
+        return Ok(None)
+    }
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        Ok(u64_at(doc, "/workflow_run_id"))
+    }
+}
+
+/// `workflow_runs`, newest first.
+pub fn decode_runs(resp: iface.GitHubResponse) -> Result[List[Run], Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(node) = std.json.pointer(doc, "/workflow_runs") else {
+            return Error(missing("workflow_runs"))
+        }
+        let Arr(items) = node else {
+            return Error(missing("workflow_runs"))
+        }
+        let mut out: List[Run] = list.new()
+        for item in items {
+            list.push(mut out, run_of(item)?)
+        }
+        Ok(take out)
+    }
+}
+
+/// `run`.
+pub fn decode_run(resp: iface.GitHubResponse) -> Result[Run, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        run_of(doc)
+    }
+}
+
+// ---- Tokens -----------------------------------------------------------------------------------
+/// `installation_token`.
+pub fn decode_installation_token(resp: iface.GitHubResponse) -> Result[InstallationToken, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        let Some(token) = text_at(doc, "/token") else {
+            return Error(missing("token"))
+        }
+        let Some(expires_ms) = ms_at(doc, "/expires_at") else {
+            return Error(missing("expires_at"))
+        }
+        Ok(InstallationToken(token: take token, expires_ms))
+    }
+}
+
+/// `oauth_token`. GitHub answers 200 for a refused code too, with `error` and
+/// `error_description`; that decodes to `Failure.Status` with the description.
+pub fn decode_user_token(resp: iface.GitHubResponse) -> Result[UserToken, Failure] {
+    let body = accepted(resp)?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return Error(missing("JSON"))
+        }
+        if let Some(code) = text_at(doc, "/error") {
+            let message = match text_at(doc, "/error_description") {
+                Some(text) => text,
+                None => take code,
+            }
+            return Error(Status(resp.status, take message, None))
+        }
+        let Some(access_token) = text_at(doc, "/access_token") else {
+            return Error(missing("access_token"))
+        }
+        let scope = match text_at(doc, "/scope") {
+            Some(text) => text,
+            None => string.new(),
+        }
+        Ok(UserToken(access_token: take access_token, scope: take scope, expires_in_s: u64_at(doc,
+            "/expires_in"), refresh_token: text_at(doc, "/refresh_token")))
+    }
+}
