@@ -17,6 +17,15 @@ import type {
 } from './iface'
 import type { Option } from './wire'
 
+/** One commit that changed a path, newest first (GitHub's commits API, through the Token). */
+export interface HistoryCommit {
+  sha: string
+  url: string
+  author_name: string
+  author_login: Option<string>
+  authored_ms: Option<bigint>
+}
+
 export interface RepoOpened {
   repo_id: RepoId
   place_key: PlaceKey
@@ -70,7 +79,8 @@ export interface Dashboard {
 
 // ---- Account (§2.4 `account_settings`, `account.*`, §3.2) ----------------------------------
 
-export type NewTranslations = { tag: 'Ask' } | { tag: 'Blank' } | { tag: 'Copy' }
+export type NewTranslations =
+  { tag: 'Ask' } | { tag: 'Blank' } | { tag: 'Copy' }
 
 /** `iface.Preferences`. */
 export interface Preferences {
@@ -130,7 +140,8 @@ export interface AdminRepos {
   pages: bigint
 }
 
-export type AllowKind = { tag: 'Address' } | { tag: 'Domain' } | { tag: 'Pattern' }
+export type AllowKind =
+  { tag: 'Address' } | { tag: 'Domain' } | { tag: 'Pattern' }
 
 export interface AllowRule {
   id: string
@@ -220,8 +231,9 @@ export interface DirectoryCalls {
   'repos.open': { args: { owner: string; name: string }; reply: RepoOpened }
   'collab.invite': { args: { repo_id: RepoId; emails: Email[] }; reply: DirOp }
   'collab.remove': { args: { repo_id: RepoId; email: Email }; reply: DirOp }
+  /** One page of the commits that changed `path`; an empty page ends the history. */
   history: {
     args: { repo_id: RepoId; branch: string; path: string; page: number }
-    reply: unknown
+    reply: HistoryCommit[]
   }
 }

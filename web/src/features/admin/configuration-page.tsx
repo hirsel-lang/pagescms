@@ -4,41 +4,27 @@ import {
 } from '@lingui/react/macro'
 import { ConfigurationSetup } from './configuration-setup'
 import { loadCodeEditor } from '#/features/editor/editor-component-loaders'
-import {
-  ConfigurationContribution,
-  preloadConfigurationContribution,
-} from './configuration-contribution'
 import { configurationCompletion } from '#/lib/configuration-completion'
-import { invalidateRepositories } from '#/client/queries/repository-invalidation'
-import { repositoryRequest } from '#/lib/repository-identity'
 import { useContentDraft } from '#/features/drafts/use-content-draft'
 import { useDraftMerge } from '#/features/drafts/use-draft-merge'
-import { isContentConflict } from '#/shared/content-conflict'
 import {
   DraftBadge,
   DraftSaveButton,
 } from '#/features/drafts/draft-save-button'
 import { useUnsavedWarning } from '#/hooks/use-unsaved-warning'
-import {
-  operationKey,
-  refreshQueries,
-  useOperation,
-} from '#/features/pending-writes/use-operation'
 import { FileEditorHistory } from '#/components/file-editor-history'
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { EditorSkeleton } from '#/components/editor-skeleton'
-import { createPortal } from 'react-dom'
-import { useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 
 import { OperationError } from '#/components/operation-error'
 import { ButtonGroup } from '#/components/ui/button-group'
-import {
-  getConfigurationEditor,
-  updateConfiguration,
-} from '#/client/api/configuration'
 import { validateConfigurationSource } from '#/shared/configuration-source'
-import { configurationEditorQueryOptions } from '#/client/queries/content'
-import { queryKeys } from '#/client/queries/keys'
+import { notifyError, toast } from '#/lib/notifications'
+import { some, useRepoView, type EntryId } from '#/place'
+import {
+  partsText,
+  useRepository,
+} from '#/features/repository/repository-context'
 
 import { EditorLayout } from '#/components/editor-layout'
 import { FileEditorMenu } from '#/components/file-editor-menu'
@@ -49,55 +35,42 @@ import {
 
 const CodeEditor = lazy(loadCodeEditor)
 
-export function ConfigurationPage({
-  owner,
-  repo,
-  branch,
-  repoId,
-  source: provider,
-  onDirtyChange,
-  showGitHubLink = false,
-}: {
-  owner: string
-  repo: string
-  branch: string
-  repoId?: string
-  source?: string
-  onDirtyChange?: (dirty: boolean) => void
-  showGitHubLink?: boolean
-}) {
+const CONFIG: EntryId = { tag: 'Config' }
+/** `.pages.yml` is stored as the text the user typed. */
+const yamlCodec = {
+  schema: 'configuration',
+  encode: (value: string) => value,
+  decode: (text: string) => text,
+}
+
+export function ConfigurationPage() {
   const { t: _t } = useUiMessages()
   useEffect(() => {
     void loadCodeEditor().catch(() => {})
-    void preloadConfigurationContribution().catch(() => {})
   }, [])
-
-  const params = { owner, repo, branch, repoId, source: provider }
-  const { data: initial } = useSuspenseQuery(
-    configurationEditorQueryOptions(params),
+  const { owner, repo, branch, canViewGitHub } = useRepository()
+  const view = useRepoView('configuration', { branch })
+  const mirror = view.status === 'ready' ? view.value : undefined
+  const initialValue = useMemo(
+    () => (mirror ? partsText(mirror.text) : ''),
+    [mirror],
   )
-  const queryClient = useQueryClient()
-  const operation = useOperation<
-    Awaited<ReturnType<typeof updateConfiguration>>
-  >(operationKey('configuration-save', params))
+
   const draft = useContentDraft({
-    target: {
-      ...params,
-      name: 'Configuration',
-      path: '.pages.yml',
-      kind: 'configuration',
-    },
-    schema: { mode: 'configuration' },
-    initialValue: initial.source,
-    initialSha: initial.sha,
+    branch,
+    entryId: CONFIG,
+    view: mirror?.draft,
+    initialValue,
+    initialSha: (mirror && some(mirror.sha)?.hex) ?? null,
+    codec: yamlCodec,
     title: 'Configuration',
   })
-  const [generating, setGenerating] = useState(false)
   const source = draft.value
   const merge = useDraftMerge(draft.session, 'Configuration')
   const setSource = draft.setValue
   const sha = draft.baseSha
-  const saving = operation.pending || merge.loading
+  const [submitting, setSubmitting] = useState(false)
+  const saving = submitting || draft.phase === 'saving' || merge.loading
   const error = merge.error
   const diagnostics = useMemo(
     () => (draft.ready ? validateConfigurationSource(source).diagnostics : []),
@@ -108,93 +81,34 @@ export function ConfigurationPage({
   )
   const dirty = draft.dirty
   useUnsavedWarning(dirty || saving)
-  useEffect(() => {
-    onDirtyChange?.(dirty)
-  }, [dirty, onDirtyChange])
-
-  async function persist(handled = false) {
-    const session = draft.session
-    if (!session)
-      throw new Error('Your draft is not ready. Reload and try again.')
-    const { value: submitted, baseSha } = session.getSnapshot()
-    if (
-      validateConfigurationSource(submitted).diagnostics.some(
-        (item) => item.severity === 'error',
-      )
-    )
-      throw new Error('Fix the configuration errors before saving.')
-    await operation.run({
-      coordinates: params,
-      paths: ['.pages.yml'],
-      expectedAccount: session.summary.account,
-      retain: () => session.retain(),
-      successMessage: _t({ message: 'Configuration saved' }),
-      handledError: (failure) =>
-        draft.reportSaveError(failure) || handled || isContentConflict(failure),
-      failureMessage: _t({
-        message:
-          'Could not update configuration. Your local draft is retained.',
-      }),
-      prepare: () => session.beginSave(submitted),
-      run: () =>
-        updateConfiguration({
-          ...repositoryRequest(params),
-          source: submitted,
-          sha: baseSha,
-        }),
-      confirmed: async (result, active) => {
-        if (active())
-          queryClient.setQueryData(
-            configurationEditorQueryOptions(params).queryKey,
-            { source: submitted, sha: result.sha },
-          )
-        await session.acknowledge(submitted, submitted, result.sha)
-        if (active()) {
-          refreshQueries(queryClient, [queryKeys.branch(params)])
-          void invalidateRepositories(queryClient, params).catch(() => {})
-        }
-      },
-    })
-  }
 
   async function save() {
-    const session = draft.session
-    if (errors.length || !session || !draft.ready || saving) return
+    if (errors.length || !draft.session || !draft.ready || saving) return
     merge.clearError()
+    setSubmitting(true)
     try {
-      await persist()
+      await draft.save()
+      toast.success(_t({ message: 'Configuration saved' }))
     } catch (cause) {
-      await merge.handle(
-        cause,
-        async () => {
-          const latest = await getConfigurationEditor(params)
-          return {
-            value: latest.source,
-            sha: latest.sha,
-            onApplied: () =>
-              queryClient.setQueryData(
-                configurationEditorQueryOptions(params).queryKey,
-                latest,
-              ),
-          }
-        },
-        () => persist(true),
-      )
+      if (!draft.reportSaveError(cause))
+        notifyError(
+          cause,
+          _t({
+            message: 'Could not update configuration. Your draft is retained.',
+          }),
+        )
+    } finally {
+      setSubmitting(false)
     }
   }
 
-  const [actionsTarget, setActionsTarget] = useState<HTMLDivElement | null>(
-    null,
-  )
   const controls = (
     <>
-      <div ref={setActionsTarget} className="flex empty:hidden" />
-      <DraftBadge draft={draft} busy={saving || generating} />
+      <DraftBadge draft={draft} busy={saving} />
       <DraftSaveButton
         draft={draft}
         busy={saving}
         invalid={errors.length > 0}
-        disabled={generating}
         onSave={() => void save()}
       />
       <ButtonGroup
@@ -202,20 +116,12 @@ export function ConfigurationPage({
         className="empty:hidden"
       >
         {sha ? (
-          <FileEditorHistory
-            key={`${JSON.stringify(params)}:${sha}`}
-            coordinates={{
-              ...params,
-              name: 'Configuration',
-              path: '.pages.yml',
-              configuration: true,
-            }}
-          />
+          <FileEditorHistory key={`${branch}:${sha}`} path=".pages.yml" />
         ) : null}
         <FileEditorMenu
           disabled={saving}
           href={
-            showGitHubLink && sha
+            canViewGitHub && sha
               ? `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeURIComponent(branch)}/.pages.yml`
               : undefined
           }
@@ -266,28 +172,12 @@ export function ConfigurationPage({
             />
           }
         >
-          <Suspense fallback={!sha ? <ConfigurationSetup /> : null}>
-            <ConfigurationContribution
-              owner={owner}
-              repo={repo}
-              branch={branch}
-              repoId={repoId}
-              source={source}
-              disabled={saving}
-              onChange={setSource}
-              onBusyChange={setGenerating}
-              setup={!sha ? <ConfigurationSetup /> : null}
-              renderActions={(content) =>
-                actionsTarget ? createPortal(content, actionsTarget) : null
-              }
-            />
-          </Suspense>
+          {!sha ? <ConfigurationSetup /> : null}
           <CodeEditor
             placeholder={_t({
               message:
                 'media: media\ncontent:\n  - name: posts\n    type: collection\n    path: content/posts',
             })}
-            readOnly={generating}
             format="yaml"
             extraExtension={configurationCompletion}
             diagnostics={diagnostics}

@@ -7,7 +7,7 @@ import {
 } from '#/features/repository/repository-route-state'
 import { pageTitle } from '#/lib/page-title'
 import { createFileRoute } from '@tanstack/react-router'
-import { RepositoryConfigurationPage } from '#/features/admin/repository-configuration-page'
+import { ConfigurationPage } from '#/features/admin/configuration-page'
 import { RepositoryAdminGate } from '#/features/admin/repository-admin-access'
 import { ConfigurationSkeleton } from '#/features/admin/configuration-skeleton'
 import { loadCodeEditor } from '#/features/editor/editor-component-loaders'
@@ -23,7 +23,7 @@ export const Route = createFileRoute(
   errorComponent: RepositoryError,
   component: () => (
     <RepositoryAdminGate page="configuration">
-      <RepositoryConfigurationPage />
+      <ConfigurationPage />
     </RepositoryAdminGate>
   ),
   head: ({ params, matches, match }) =>

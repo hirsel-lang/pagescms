@@ -6,7 +6,6 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Spinner } from '#/components/ui/spinner'
 import { useState } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import History from '@hugeicons/core-free-icons/HistoryIcon'
 import CircleAlert from '@hugeicons/core-free-icons/AlertCircleIcon'
 import { Avatar, AvatarFallback, AvatarImage } from '#/components/ui/avatar'
@@ -19,46 +18,58 @@ import {
   DropdownMenuTrigger,
 } from '#/components/ui/dropdown-menu'
 import { Skeleton } from '#/components/ui/skeleton'
-import { useRepositoryGitHubLink } from '#/hooks/use-repository-github-link'
-import { authenticationQueryOptions } from '#/client/queries/session'
-import { fileHistoryQueryOptions } from '#/client/queries/file-history'
-import type { FileHistoryCoordinates } from '#/client/queries/file-history'
+import { useRepository } from '#/features/repository/repository-context'
+import { some, useDirectoryCall, type HistoryCommit } from '#/place'
 
-export function FileEditorHistory({
-  coordinates,
-}: {
-  coordinates: FileHistoryCoordinates
-}) {
+/** The commits that changed `path` on the branch, read a page at a time when opened. */
+export function FileEditorHistory({ path }: { path: string }) {
   const { t: _t } = useUiMessages()
   const { i18n: dateI18n } = useLingui()
 
-  const canViewGitHub = useRepositoryGitHubLink()
+  const repository = useRepository()
+  const canViewGitHub = repository.canViewGitHub
+  const call = useDirectoryCall('history')
+  const [pages, setPages] = useState<(readonly HistoryCommit[])[]>()
+  const [error, setError] = useState<unknown>(null)
   const [open, setOpen] = useState(false)
-  const { data: auth } = useQuery(authenticationQueryOptions())
-  const query = useInfiniteQuery({
-    ...fileHistoryQueryOptions(coordinates, auth?.user?.id),
-    enabled: open && Boolean(auth?.user),
-  })
-  const history = query.data
-    ? [
-        ...new Map(
-          query.data.pages.flat().map((commit) => [commit.sha, commit]),
-        ).values(),
-      ]
-    : undefined
-  const loading = query.isFetching
-  const error = query.error
-  const hasMore = query.hasNextPage
+  const loading = call.busy
+  const history = pages && [
+    ...new Map(
+      pages.flat().map((commit) => [
+        commit.sha,
+        {
+          sha: commit.sha,
+          url: commit.url,
+          authorName: commit.author_name,
+          authorLogin: some(commit.author_login),
+          authoredAt: some(commit.authored_ms),
+        },
+      ]),
+    ).values(),
+  ]
+  const hasMore = pages !== undefined && (pages.at(-1)?.length ?? 0) > 0
 
-  function loadHistory() {
-    if (loading) return
-    if (query.isFetchNextPageError || (!error && history !== undefined))
-      void query.fetchNextPage()
-    else void query.refetch()
+  async function loadHistory() {
+    if (call.busy) return
+    const settled = await call.run({
+      repo_id: { id: BigInt(repository.repoId) },
+      branch: repository.branch,
+      path,
+      page: pages?.length ?? 0,
+    })
+    if (settled.ok) {
+      setError(null)
+      setPages((current) => [...(current ?? []), settled.value])
+    } else setError('refusal' in settled ? settled.refusal : settled.failure)
+  }
+
+  function toggle(next: boolean) {
+    setOpen(next)
+    if (next && pages === undefined) void loadHistory()
   }
 
   return (
-    <DropdownMenu open={open} onOpenChange={setOpen}>
+    <DropdownMenu open={open} onOpenChange={toggle}>
       <DropdownMenuTrigger asChild>
         <Button
           aria-busy={loading}
@@ -121,7 +132,7 @@ export function FileEditorHistory({
                     <span className="block truncate">{commit.authorName}</span>
                     <span className="block truncate text-xs text-muted-foreground">
                       {commit.authoredAt
-                        ? new Date(commit.authoredAt).toLocaleString(
+                        ? new Date(Number(commit.authoredAt)).toLocaleString(
                             dateI18n.locale,
                           )
                         : _t({ message: 'Unknown date' })}

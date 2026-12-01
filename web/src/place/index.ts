@@ -22,6 +22,7 @@ export {
 export type {
   DirectoryCalls,
   DirectoryViews,
+  HistoryCommit,
   OpProgress,
   RepoOpened,
 } from './directory-api'
