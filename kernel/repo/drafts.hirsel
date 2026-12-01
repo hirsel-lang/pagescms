@@ -743,9 +743,11 @@ fn ob_queue_op(op: u64) -> List[iface.RepoEffect] {
     take fx
 }
 
-/// Enqueues the draft's `Local` at `row.rev` as one single-file commit and marks it `Saving`.
+/// Enqueues the draft's `Local` at `row.rev` as one single-file commit on the blob `on` and marks
+/// it `Saving`. `on` is the draft's base, or GitHub's latest blob for a reviewed save.
 fn ob_save(mut tx: store.Tx, t: DraftTables, now: u64, a: Checked, r: DraftRef,
-    take row: iface.DraftRow, message: String) -> Result[Out[iface.OpId], Fault] {
+    take row: iface.DraftRow, take on: Option[iface.Sha], message: String) -> Result[Out[
+    iface.OpId], Fault] {
     let k = ob_key(r)
     let Some(take path) = ob_path(r)? else {
         return refuse(Invalid(string.from("The entry has no path yet.")))
@@ -762,8 +764,8 @@ fn ob_save(mut tx: store.Tx, t: DraftTables, now: u64, a: Checked, r: DraftRef,
         st(store.put(mut tx, t.outbox_parts, (op, 0, n), clone(p)))?
         n += 1
     }
-    st(store.put(mut tx, t.outbox_files, (op, 0), iface.OpFile(path: take path, base: clone(
-        row.base_sha), change: Put(n, row.size))))?
+    st(store.put(mut tx, t.outbox_files, (op, 0), iface.OpFile(path: take path, base: take on,
+        change: Put(n, row.size))))?
     let mut next = take row
     next.state = Saving(iface.OpId(n: op), next.rev)
     st(store.put(mut tx, t.drafts, take k, take next))?
@@ -806,11 +808,13 @@ pub fn entry_save(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, entry:
     if row.rev != rev || row.rev == 0 {
         return refuse(Stale(row.rev))
     }
-    ob_save(mut tx, t, now, a, r, take row, message)
+    let on: Option[iface.Sha] = clone(row.base_sha)
+    ob_save(mut tx, t, now, a, r, take row, take on, message)
 }
 
-/// `entry.resolve`: the conflict is settled with `Local` at `rev`, or with `merged` when given.
-/// `Base` becomes `Latest`, and the result is saved on the latest blob.
+/// `entry.resolve`: the conflict is settled with `Local` at `rev`, or with `merged` when given,
+/// and the result is saved on the latest blob. `Base` and `Latest` stay until the commit lands,
+/// so a reviewed save that fails is reviewed again.
 pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, entry: iface.EntryId,
     rev: u64, merged: Option[Bytes], message: String) -> Result[Out[iface.OpId], Fault] {
     ob_live(tx, t)?
@@ -834,14 +838,9 @@ pub fn entry_resolve(mut tx: store.Tx, t: DraftTables, now: u64, g: Allowed, ent
         row.size = ob_size(parts)
         row.rev += 1
     }
-    let theirs = draft_text(tx, t, k, Latest, row.latest_parts)?
-    row.base_parts = ob_slot_set(mut tx, t, k, Base, row.base_parts, theirs)?
-    let none: List[Bytes] = list.new()
-    row.latest_parts = ob_slot_set(mut tx, t, k, Latest, row.latest_parts, none)?
-    row.base_sha = Some(take latest)
     row.state = Editing
     row.updated_ms = now
-    ob_save(mut tx, t, now, a, r, take row, message)
+    ob_save(mut tx, t, now, a, r, take row, Some(take latest), message)
 }
 
 // ---- Structural ops and actions ----------------------------------------------------------------
@@ -1115,12 +1114,20 @@ fn ob_op_strip(mut tx: store.Tx, t: DraftTables, op: u64, files: u32) -> Result[
     Ok(())
 }
 
-/// Ends an op that will not commit: its draft is editable again with `Local` untouched.
+/// Ends an op that will not commit: its draft is editable again with `Local` untouched, or in
+/// `Conflict` again when the op was a reviewed save, made on a blob other than the draft's base.
 fn ob_op_dead(mut tx: store.Tx, t: DraftTables, op: u64, take row: iface.OutboxRow,
     why: iface.DeadReason) -> Result[(), Fault] {
     if let Some((k, take d)) = ob_draft_of(tx, t, op, row)? {
         let mut next = take d
         next.state = Editing
+        if let Some(f) = st(store.fetch(tx, t.outbox_files, (op, 0)))? {
+            if f.base != next.base_sha {
+                if let Some(latest) = f.base {
+                    next.state = Conflict(clone(latest))
+                }
+            }
+        }
         st(store.put(mut tx, t.drafts, take k, take next))?
     }
     match row.kind {
@@ -1412,6 +1419,8 @@ fn ob_committed(mut tx: store.Tx, t: DraftTables, now: u64, op: u64, row: iface.
             ob_draft_delete(mut tx, t, k, d)?
         } else {
             let mut next = take d
+            let none: List[Bytes] = list.new()
+            next.latest_parts = ob_slot_set(mut tx, t, k, Latest, next.latest_parts, none)?
             next.base_parts = ob_slot_set(mut tx, t, k, Base, next.base_parts, first_text)?
             next.base_sha = take first_sha
             next.state = Editing

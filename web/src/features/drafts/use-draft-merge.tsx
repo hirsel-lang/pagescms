@@ -16,6 +16,7 @@ import { lazy, Suspense, useState, useSyncExternalStore } from 'react'
 import { withErrorNotification } from '#/lib/notifications'
 import { mergeField } from './draft-merge-fields'
 import { mergeDraft } from './merge-draft'
+import { DraftFailureError } from './draft-session'
 import type { DraftSession, DraftState } from './draft-session'
 import type { ReferenceContext } from '#/features/editor/fields/field-types'
 import type { DraftMergeDialog as DraftMergeDialogComponent } from './draft-merge-dialog'
@@ -34,7 +35,8 @@ const none = () => undefined
  * The three-way review of a draft in `Conflict` (docs/DESIGN.md §5.5): GitHub refused the save
  * because the file changed, the Repo stored GitHub's text as `Latest`, and the view says so.
  * The dialog opens by itself once per conflicting blob; `review()` reopens it. Applying calls
- * `entry.resolve` with the merged value, which saves it on the latest blob.
+ * `entry.resolve` with the merged value, which saves it on the latest blob; the review stays open
+ * until that commit lands, and a commit that fails puts the draft back in `Conflict` to retry.
  */
 export function useDraftMerge<T>(
   session: DraftSession<T> | undefined,
@@ -52,15 +54,21 @@ export function useDraftMerge<T>(
   )
   const [dismissed, setDismissed] = useState<string>()
   const [error, setError] = useState<unknown>(null)
-  const conflict =
-    state?.phase === 'conflict' && state.latest ? state.latest : undefined
+  /** The review being saved: the draft is `Saving` until the commit lands or fails. */
+  const [held, setHeld] = useState<Review<T>>()
+  const live: Review<T> | undefined =
+    state?.phase === 'conflict' && state.latest
+      ? { base: state.base, value: state.value, latest: state.latest }
+      : undefined
+  const review = live ?? held
+  const conflict = review?.latest
   const open = Boolean(session && conflict && dismissed !== conflict.sha)
   const plan =
-    open && state && conflict
+    open && review
       ? mergeDraft(
-          state.base,
-          state.value,
-          conflict.value,
+          review.base,
+          review.value,
+          review.latest.value,
           (path) => mergeField(path, fields)?.type === 'block',
         )
       : undefined
@@ -71,19 +79,29 @@ export function useDraftMerge<T>(
   }
 
   function apply(value: T) {
-    if (!session) return Promise.resolve()
-    return withErrorNotification(
-      async () => {
-        try {
-          await session.resolve(value, message?.())
-          setError(null)
-        } catch (cause) {
-          setError(cause)
-          throw cause
-        }
-      },
-      _t({ message: 'Could not save your changes. Your draft is retained.' }),
-    )
+    if (!session || !live) return Promise.resolve()
+    const reviewing = live
+    const failed = _t({
+      message: 'Could not save your changes. Your draft is retained.',
+    })
+    setHeld(reviewing)
+    return withErrorNotification(async () => {
+      try {
+        await session.resolve(value, message?.())
+        const ended = await leftSaving(session)
+        if (
+          ended.phase === 'conflict' &&
+          ended.latest?.sha === reviewing.latest.sha
+        )
+          throw new DraftFailureError(failed)
+        setError(null)
+      } catch (cause) {
+        if (!(cause instanceof DraftFailureError)) setError(cause)
+        throw cause
+      } finally {
+        setHeld(undefined)
+      }
+    }, failed)
   }
 
   return {
@@ -115,6 +133,26 @@ export function useDraftMerge<T>(
       </CatchBoundary>
     ) : null,
   }
+}
+
+interface Review<T> {
+  base: { value: T }
+  value: T
+  latest: { value: T; sha: string }
+}
+
+/** The draft's state once its save has ended: committed, returned, or in conflict again. */
+function leftSaving<T>(session: DraftSession<T>) {
+  return new Promise<DraftState<T>>((resolve) => {
+    const check = () => {
+      const state = session.getSnapshot()
+      if (state.phase === 'saving') return
+      stop()
+      resolve(state)
+    }
+    const stop = session.subscribe(check)
+    check()
+  })
 }
 
 function DraftReviewPending({
