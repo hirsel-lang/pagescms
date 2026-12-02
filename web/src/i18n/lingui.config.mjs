@@ -11,7 +11,8 @@ export default {
         new URL('../locales/{locale}/messages', import.meta.url),
       ),
       include: [fileURLToPath(new URL('../', import.meta.url))],
-      exclude: ['**/*.test.*', '**/routeTree.gen.ts'],
+      // `place/sdk/` is the generated Hirsel client (gitignored, no UI strings).
+      exclude: ['**/*.test.*', '**/routeTree.gen.ts', '**/place/sdk/**'],
     },
   ],
   format: formatter({ lineNumbers: false }),

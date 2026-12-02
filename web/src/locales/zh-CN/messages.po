@@ -1673,13 +1673,13 @@ msgstr "无法检查翻译。"
 msgid "Could not complete the file operation."
 msgstr "无法完成文件操作。"
 
-#: ../features/content/content-mutations.ts
-#~ msgid "Could not complete the file operation. Your local draft is retained."
-#~ msgstr "无法完成文件操作。您的本地草稿已保留。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the file operation. Your local draft is retained."
+msgstr "无法完成文件操作。您的本地草稿已保留。"
 
-#: ../features/media/media-mutations.ts
-#~ msgid "Could not complete the media operation."
-#~ msgstr "无法完成媒体操作。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the media operation."
+msgstr "无法完成媒体操作。"
 
 #: known-errors.ts
 msgid "Could not complete the operation."
@@ -2056,9 +2056,9 @@ msgstr "无法更新操作运行记录。请刷新“操作”后重试。"
 msgid "Could not update configuration. Your draft is retained."
 msgstr "无法更新配置。您的草稿已保留。"
 
-#: ../features/admin/configuration-page.tsx
-#~ msgid "Could not update configuration. Your local draft is retained."
-#~ msgstr "无法更新配置。您的本地草稿将被保留。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not update configuration. Your local draft is retained."
+msgstr "无法更新配置。您的本地草稿将被保留。"
 
 #: ../features/admin/sign-in-allowlist.tsx
 msgid "Could not update sign-in rules."
@@ -2143,6 +2143,7 @@ msgstr "此集合已禁止创建条目"
 msgid "Creating this content is disabled"
 msgstr "已禁止创建此内容"
 
+#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Creating…"
@@ -2235,8 +2236,8 @@ msgid "Deleting this file can break links to it in your content."
 msgstr "删除此文件可能会导致内容中指向它的链接失效。"
 
 #: ../features/media/media-browser.tsx
-msgid "Deleting…"
-msgstr "正在删除…"
+#~ msgid "Deleting…"
+#~ msgstr "正在删除…"
 
 #: known-errors.ts
 msgid "Delimiters must be strings"
@@ -2524,8 +2525,8 @@ msgid "Entry actions"
 msgstr "条目操作"
 
 #: ../components/collection-entry-creator.tsx
-msgid "Entry created"
-msgstr "条目已创建"
+#~ msgid "Entry created"
+#~ msgstr "条目已创建"
 
 #: known-errors.ts
 msgid "Entry exceeds the 5 MB limit"
@@ -2641,9 +2642,9 @@ msgstr "文件操作"
 msgid "File actions cannot define a ''scope''."
 msgstr "文件操作不能定义 ''scope''。"
 
-#: ../features/content/content-mutations.ts
-#~ msgid "File created"
-#~ msgstr "文件已创建"
+#: ../components/collection-entry-creator.tsx
+msgid "File created"
+msgstr "文件已创建"
 
 #: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
@@ -4417,14 +4418,13 @@ msgstr "引用分页未推进"
 msgid "Reference request is too large"
 msgstr "引用请求过大"
 
-#: ../features/admin/actions-skeleton.tsx
 #: ../features/collections/collection-page.tsx
 msgid "Refresh"
 msgstr "刷新"
 
 #: ../features/admin/actions-skeleton.tsx
-msgid "Refresh action runs"
-msgstr "刷新操作运行"
+#~ msgid "Refresh action runs"
+#~ msgstr "刷新操作运行"
 
 #: ../components/repository-page-header.tsx
 msgid "Refreshing page"

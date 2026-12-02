@@ -1673,13 +1673,13 @@ msgstr "Não foi possível verificar as traduções."
 msgid "Could not complete the file operation."
 msgstr "Não foi possível concluir a operação de arquivo."
 
-#: ../features/content/content-mutations.ts
-#~ msgid "Could not complete the file operation. Your local draft is retained."
-#~ msgstr "Não foi possível concluir a operação no arquivo. Seu rascunho local foi mantido."
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the file operation. Your local draft is retained."
+msgstr "Não foi possível concluir a operação no arquivo. Seu rascunho local foi mantido."
 
-#: ../features/media/media-mutations.ts
-#~ msgid "Could not complete the media operation."
-#~ msgstr "Não foi possível concluir a operação de mídia."
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the media operation."
+msgstr "Não foi possível concluir a operação de mídia."
 
 #: known-errors.ts
 msgid "Could not complete the operation."
@@ -2056,9 +2056,9 @@ msgstr "Não foi possível atualizar as execuções de ações. Atualize Ações
 msgid "Could not update configuration. Your draft is retained."
 msgstr "Não foi possível atualizar a configuração. Seu rascunho foi mantido."
 
-#: ../features/admin/configuration-page.tsx
-#~ msgid "Could not update configuration. Your local draft is retained."
-#~ msgstr "Não foi possível atualizar a configuração. Seu rascunho local será mantido."
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not update configuration. Your local draft is retained."
+msgstr "Não foi possível atualizar a configuração. Seu rascunho local será mantido."
 
 #: ../features/admin/sign-in-allowlist.tsx
 msgid "Could not update sign-in rules."
@@ -2143,6 +2143,7 @@ msgstr "A criação de entradas está desativada para esta coleção"
 msgid "Creating this content is disabled"
 msgstr "A criação deste conteúdo está desativada"
 
+#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Creating…"
@@ -2235,8 +2236,8 @@ msgid "Deleting this file can break links to it in your content."
 msgstr "Excluir este arquivo pode quebrar os links para ele no seu conteúdo."
 
 #: ../features/media/media-browser.tsx
-msgid "Deleting…"
-msgstr "Excluindo…"
+#~ msgid "Deleting…"
+#~ msgstr "Excluindo…"
 
 #: known-errors.ts
 msgid "Delimiters must be strings"
@@ -2524,8 +2525,8 @@ msgid "Entry actions"
 msgstr "Ações de entrada"
 
 #: ../components/collection-entry-creator.tsx
-msgid "Entry created"
-msgstr "Entrada criada"
+#~ msgid "Entry created"
+#~ msgstr "Entrada criada"
 
 #: known-errors.ts
 msgid "Entry exceeds the 5 MB limit"
@@ -2641,9 +2642,9 @@ msgstr "Ações de arquivo"
 msgid "File actions cannot define a ''scope''."
 msgstr "As ações do arquivo não podem definir um ''scope''."
 
-#: ../features/content/content-mutations.ts
-#~ msgid "File created"
-#~ msgstr "Arquivo criado"
+#: ../components/collection-entry-creator.tsx
+msgid "File created"
+msgstr "Arquivo criado"
 
 #: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
@@ -4417,14 +4418,13 @@ msgstr "A paginação de referência não avançou"
 msgid "Reference request is too large"
 msgstr "A solicitação de referência é muito grande"
 
-#: ../features/admin/actions-skeleton.tsx
 #: ../features/collections/collection-page.tsx
 msgid "Refresh"
 msgstr "Atualizar"
 
 #: ../features/admin/actions-skeleton.tsx
-msgid "Refresh action runs"
-msgstr "Atualizar execuções de ações"
+#~ msgid "Refresh action runs"
+#~ msgstr "Atualizar execuções de ações"
 
 #: ../components/repository-page-header.tsx
 msgid "Refreshing page"

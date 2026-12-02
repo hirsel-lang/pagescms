@@ -1628,13 +1628,13 @@ msgstr "翻訳を確認できませんでした。"
 msgid "Could not complete the file operation."
 msgstr "ファイル操作を完了できませんでした。"
 
-#: ../features/content/content-mutations.ts
-#~ msgid "Could not complete the file operation. Your local draft is retained."
-#~ msgstr "ファイル操作を完了できませんでした。ローカルの下書きは保持されています。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the file operation. Your local draft is retained."
+msgstr "ファイル操作を完了できませんでした。ローカルの下書きは保持されています。"
 
-#: ../features/media/media-mutations.ts
-#~ msgid "Could not complete the media operation."
-#~ msgstr "メディア操作を完了できませんでした。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not complete the media operation."
+msgstr "メディア操作を完了できませんでした。"
 
 #: known-errors.ts
 msgid "Could not complete the operation."
@@ -1950,9 +1950,9 @@ msgstr "アクションの実行を更新できませんでした。アクショ
 msgid "Could not update configuration. Your draft is retained."
 msgstr "設定を更新できませんでした。下書きは保持されています。"
 
-#: ../features/admin/configuration-page.tsx
-#~ msgid "Could not update configuration. Your local draft is retained."
-#~ msgstr "設定を更新できませんでした。ローカルの下書きは保持されています。"
+#: ../features/repository/failed-op-notices.tsx
+msgid "Could not update configuration. Your local draft is retained."
+msgstr "設定を更新できませんでした。ローカルの下書きは保持されています。"
 
 #: ../features/admin/sign-in-allowlist.tsx
 msgid "Could not update sign-in rules."
@@ -2033,6 +2033,7 @@ msgstr "このコレクションではエントリーの作成が無効になっ
 msgid "Creating this content is disabled"
 msgstr "このコンテンツの作成は無効になっています"
 
+#: ../features/collections/collection-table.tsx
 #: ../features/media/media-browser.tsx
 #: known-errors.ts
 msgid "Creating…"
@@ -2125,8 +2126,8 @@ msgid "Deleting this file can break links to it in your content."
 msgstr "このファイルを削除すると、コンテンツ内のこのファイルへのリンクが切れる可能性があります。"
 
 #: ../features/media/media-browser.tsx
-msgid "Deleting…"
-msgstr "削除中…"
+#~ msgid "Deleting…"
+#~ msgstr "削除中…"
 
 #: known-errors.ts
 msgid "Delimiters must be strings"
@@ -2402,8 +2403,8 @@ msgid "Entry actions"
 msgstr "エントリーの操作"
 
 #: ../components/collection-entry-creator.tsx
-msgid "Entry created"
-msgstr "エントリーを作成しました"
+#~ msgid "Entry created"
+#~ msgstr "エントリーを作成しました"
 
 #: known-errors.ts
 msgid "Entry exceeds the 5 MB limit"
@@ -2519,9 +2520,9 @@ msgstr "ファイルの操作"
 msgid "File actions cannot define a ''scope''."
 msgstr "ファイルアクションでは ''scope'' を定義できません。"
 
-#: ../features/content/content-mutations.ts
-#~ msgid "File created"
-#~ msgstr "ファイルを作成しました"
+#: ../components/collection-entry-creator.tsx
+msgid "File created"
+msgstr "ファイルを作成しました"
 
 #: ../features/content/use-entry-actions.tsx
 #: ../features/media/media-mutations.ts
@@ -4259,14 +4260,13 @@ msgstr "参照のページネーションが進みませんでした"
 msgid "Reference request is too large"
 msgstr "参照のリクエストが大きすぎます"
 
-#: ../features/admin/actions-skeleton.tsx
 #: ../features/collections/collection-page.tsx
 msgid "Refresh"
 msgstr "更新"
 
 #: ../features/admin/actions-skeleton.tsx
-msgid "Refresh action runs"
-msgstr "アクションの実行を更新"
+#~ msgid "Refresh action runs"
+#~ msgstr "アクションの実行を更新"
 
 #: ../components/repository-page-header.tsx
 msgid "Refreshing page"
