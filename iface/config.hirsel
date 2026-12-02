@@ -107,8 +107,22 @@ pub type ContentI18n: codec + send {
 // ---- Fields ------------------------------------------------------------------------------------
 /// A field's type. `Reference` names the collection it points at. `Custom` is a field type the
 /// SPA registers that the kernels treat as opaque text.
-pub type FieldKind: codec + send = Boolean | Code | Date | File | Image | Number | Reference(String)
-    | RichText | Select | Str | Text | Uuid | Object | Block | Custom(String)
+pub type FieldKind: codec + send =
+    Boolean
+    | Code
+    | Date
+    | File
+    | Image
+    | Number
+    | Reference(String)
+    | RichText
+    | Select
+    | Str
+    | Text
+    | Uuid
+    | Object
+    | Block
+    | Custom(String)
 
 /// One field of a content item. `fields` are an object's children; `blocks` a block field's
 /// alternatives, each a field whose `name` is the block name, with `block_key` the key that
@@ -127,8 +141,16 @@ pub type Field: codec + send {
 // ---- Content -----------------------------------------------------------------------------------
 pub type ContentKind: codec + send = Collection | File
 
-pub type Format: codec + send = YamlFrontmatter | JsonFrontmatter | TomlFrontmatter | Yaml | Json
-    | Toml | Datagrid | Code | Raw
+pub type Format: codec + send =
+    YamlFrontmatter
+    | JsonFrontmatter
+    | TomlFrontmatter
+    | Yaml
+    | Json
+    | Toml
+    | Datagrid
+    | Code
+    | Raw
 
 /// Which structural operations the collection allows. `operations: false` is all three false.
 pub type Operations: codec + send {

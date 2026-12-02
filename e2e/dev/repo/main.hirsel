@@ -19,30 +19,33 @@ fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     Ok(Tables(k: take k, clock: take clock))
 }
 
-fn register(mut entries: runner.Registry[jwtbind.Grant, Tables]) -> Result[(),
+fn register(mut entries: runner.Registry[jwtbind.PublicGrant, Tables]) -> Result[(),
     runner.RegisterError] {
     repo.register(mut entries)
 }
 
-fn mint(seed: jwtbind.Grant, _tables: Tables, _input: ()) -> Result[jwtbind.Grant, Capacity] {
-    Ok(jwtbind.share(seed))
+fn mint(seed: jwtbind.PublicGrant, _tables: Tables, _input: ()) -> Result[jwtbind.PublicGrant,
+    Capacity] {
+    Ok(jwtbind.share_public(seed))
 }
 
-fn bind(grant: jwtbind.Grant, credential: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
-    let checked = jwtbind.bind(grant, credential)?
+fn bind(grant: jwtbind.PublicGrant, credential: Bytes) -> Result[runner.BindAnswer[
+    runner.BoundCaller], runner.BindRefusal] {
+    let checked = jwtbind.verify_public(grant, credential)?
     if checked.caller.issuer != ISSUER {
         return Error(Rejected)
     }
-    Ok(take checked)
+    Ok(Named(take checked))
 }
 
-fn grants(verifier: jwtbind.Verifier) -> runner.Grants[jwtbind.Grant, Tables, jwtbind.Grant] {
-    let for_bind = runner.Mint(seed: jwtbind.grant(verifier), mint: mint, mint_bytes: 65536u64,
-        mint_steps: runner.DEFAULT_STEPS)
+fn grants(verifier: jwtbind.PublicVerifier) -> runner.Grants[jwtbind.PublicGrant, Tables,
+    jwtbind.PublicGrant] {
+    let for_bind = runner.Mint(seed: jwtbind.public_grant(verifier), mint: mint,
+        mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)
     runner.Grants(attempt: None, call: None, claim: None, bind: Some(take for_bind))
 }
 
-pub fn replay() -> runner.ReplayEntry[jwtbind.Grant, Tables] {
+pub fn replay() -> runner.ReplayEntry[jwtbind.PublicGrant, Tables] {
     runner.replay_entry(code.describe(register), code.describe(schema), PLACE_BYTES)
 }
 
@@ -74,8 +77,7 @@ fn websocket_origin(a: Args) -> Result[std.http_origin.OriginPolicy, Exit] {
     Ok(std.http_origin.origin_policy(take origins, false) ?=> |_error| invalid)
 }
 
-fn verifier_of(keys_dir: Dir, a: Args, clock: Clock, random: Random, tasks: Tasks) -> Result[
-    jwtbind.Verifier, Exit] waits {
+fn verifier_of(keys_dir: Dir, a: Args, clock: Clock) -> Result[jwtbind.PublicVerifier, Exit] waits {
     let invalid = Exit(status: 2u8)
     // `--jwks` names a JWKS file in the read-only `.e2e` grant; the e2e harness writes it with a
     // fresh signing key before `hirsel dev` starts.
@@ -87,46 +89,54 @@ fn verifier_of(keys_dir: Dir, a: Args, clock: Clock, random: Random, tasks: Task
     let mut issuer = jwtbind.issuer_defaults("https://pagescms-e2e.invalid", "repo", ISSUER,
         std.jwt.allow(EdDsa))
     issuer.max_life_s = 3600u64
-    Ok(jwtbind.verifier(take issuer, Static(take keys), clock, random, tasks) ?=> |_e| invalid)
+    Ok(jwtbind.static_verifier(take issuer, keys, clock) ?=> |_e| invalid)
 }
 
 pub fn main(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    args: Args, process: Process, errors: Stderr, trace_sink: Telemetry) -> Result[(), Exit] waits {
     let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
         code.describe(serve))? else {
         return Ok(())
     }
-    runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
-        runner.Ended, runner.MainError] waits {
-        let config = configuration(directory, keys, net, clock, random, tasks, args)?
-        Ok(runner.operate_report(take config, take stop, result.unwrap(runner.status_root()), None,
-            errors) ?=> Start)
+    runner.store_place(process, errors, tasks, scoped fn() -> Result[runner.PlaceSetup[
+        jwtbind.PublicGrant, Tables], runner.MainError] {
+        configuration(directory, net, clock, random, tasks, args, trace_sink)
     })
 }
 
 fn serve(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    args: Args, process: Process, errors: Stderr, trace_sink: Telemetry) -> Result[(), Exit] waits {
     runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
         runner.Ended, runner.MainError] waits {
-        let config = configuration(directory, keys, net, clock, random, tasks, args)?
+        let setup = configuration(directory, net, clock, random, tasks, args, trace_sink)?
+        let config = serving(take setup, keys, clock, args)?
         Ok(runner.serve_installed(args, take config, take stop, result.unwrap(runner.status_root()),
             errors) ?=> Start)
     })
 }
 
-fn configuration(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args) -> Result[runner.PlaceConfig[jwtbind.Grant, Tables, jwtbind.Grant],
+// The serving arguments, the binding and its grants: an install reads none of them.
+fn serving(take setup: runner.PlaceSetup[jwtbind.PublicGrant, Tables], keys: Dir, clock: Clock,
+    args: Args) -> Result[runner.PlaceConfig[jwtbind.PublicGrant, Tables, jwtbind.PublicGrant],
     runner.MainError] waits {
+    let mut config = take setup
+    config.session.socket = std.wsock.defaults(websocket_origin(args) ?=> Usage)
+    let verifier = verifier_of(keys, args, clock) ?=> Usage
+    Ok(runner.place_config(take config, Some(runner.wire(code.describe(bind), jwtbind.BIND_BYTES,
+        jwtbind.BIND_STEPS)), Some(grants(verifier))))
+}
+
+// What an install and serving share.
+fn configuration(directory: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, args: Args,
+    trace_sink: Telemetry) -> Result[runner.PlaceSetup[jwtbind.PublicGrant, Tables],
+    runner.MainError] {
     let selected = runner.launch_selection(args) ?=> Usage
-    let origin = websocket_origin(args) ?=> Usage
-    let verifier = verifier_of(keys, args, clock, random, tasks) ?=> Usage
-    let session = runner.wire_defaults(65536u64, take origin)
-    Ok(runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory),
+    let session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    Ok(runner.PlaceSetup(startup: None, backing: runner.disk_backing(directory),
         sizes: store.default_settings(), selection: take selected, place: code.describe(register),
         n_place: PLACE_BYTES, schema: code.describe(schema), session: take session,
-        max_sessions: 32u64, proxies: list.new(), publisher_bytes: Some(8388608u64), listen: Tcp(
-        Addr(ip: V4(127, 0, 0, 1), port: 0u16)), net: net, tasks: tasks, clock: clock,
-        random: random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(runner.wire(
-        code.describe(bind), jwtbind.BIND_BYTES, jwtbind.BIND_STEPS)), grants: Some(grants(
-        verifier)), triggers: None, idle: None, http: None, members: None))
+        max_sessions: 32u64, proxies: list.new(), publisher_bytes: Some(8388608u64),
+        listen: Network(Addr(ip: V4(127, 0, 0, 1), port: 0u16)), net: net, tasks: tasks,
+        clock: clock, random: random, telemetry: trace_sink, stop: runner.Stop(lag_ms: 0u64,
+        grace_ms: 1000u64), triggers: None, idle: None, http: None, members: None))
 }

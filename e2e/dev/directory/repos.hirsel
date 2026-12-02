@@ -51,7 +51,7 @@ fn search(mut tx: store.Tx, t: main.Tables, p: main.Principal, take a: SearchArg
     Ok(take out)
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     main.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)?
     main.transact_unrecovered(mut r, code.describe(search), 65536u64, runner.DEFAULT_STEPS)

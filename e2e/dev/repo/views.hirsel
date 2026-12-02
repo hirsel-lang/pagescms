@@ -453,7 +453,7 @@ fn visit(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Vis
 /// runner's session ceiling; an allowance above that refuses every subscription (`Budget`).
 pub const VIEW_BYTES: u64 = 1048576u64
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     repo_kernel.query_as(mut r, code.describe(shell), slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     repo_kernel.query_as(mut r, code.describe(collection), slots(), VIEW_BYTES,

@@ -16,7 +16,7 @@ fn create(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Cr
         " (via Pages CMS)"), take files)
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     repo_kernel.transact_unrecovered(mut r, code.describe(create), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)

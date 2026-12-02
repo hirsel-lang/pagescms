@@ -95,11 +95,17 @@ fn declare_repos(mut db: store.Db) -> directory_kernel.DirectoryTables waits {
     take t
 }
 
-type Call: send = DoOpen(u64, directory_kernel.Open) | DoAccept(directory_kernel.Accept) | DoInvite(
-    u64, directory_kernel.Invite) | DoTick | DoAnswer(directory_kernel.Answered)
+type Call: send =
+    DoOpen(u64, directory_kernel.Open)
+    | DoAccept(directory_kernel.Accept)
+    | DoInvite(u64, directory_kernel.Invite)
+    | DoTick
+    | DoAnswer(directory_kernel.Answered)
 
-type Out: send = Effects(List[iface.DirectoryEffect]) | Opening(directory_kernel.Opened, List[
-    iface.DirectoryEffect]) | Turned(directory_kernel.Turn)
+type Out: send =
+    Effects(List[iface.DirectoryEffect])
+    | Opening(directory_kernel.Opened, List[iface.DirectoryEffect])
+    | Turned(directory_kernel.Turn)
 
 type Env: send {
     t: directory_kernel.DirectoryTables,

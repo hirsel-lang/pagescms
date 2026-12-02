@@ -448,7 +448,7 @@ fn forget(mut tx: store.Tx, t: AccessTables, uid: iface.Uid, email: iface.Email)
 pub const DIRECTORY: String = "directory"
 
 /// The runner-given Caller of one entry call, minted only by this module's adapters
-/// (`transact_unrecovered`, `query_as`, and `as_runner` for the sim).
+/// (`transact_unrecovered`, `query_as`).
 pub opaque scoped type Principal {
     who: store.Caller
 }
@@ -624,19 +624,6 @@ pub fn query_as[G: send, H: shareable + inert + send, A: codec, R: codec](mut r:
     H], f: StaticFn[fn(store.Tx, H, Principal, take A) -> Result[runner.Answer[R], Capacity]],
     take slots: runner.Slots[H], n: u64, s: u64) -> Result[(), runner.RegisterError] {
     runner.query_as_via(mut r, f, f, adapt_query, take slots, n, s)
-}
-
-// Hirsel gap: runner@1 cannot call a via-registered body in process (the fixture-proof fix is
-// queued with S&R, no SHA), so the sim (laws/kernels.hirsel, the only caller) stands in for the
-// runner here. Delete this when a law can run a registered entry against a memory Store.
-/// One transaction of `db` run as the call of `who`, the way the runner runs an entry body.
-pub fn as_runner[E: inert, R, A](mut db: store.Db, steps: Option[u64], take who: store.Caller,
-    take env: E, body: fn(mut store.Tx, Principal, E) -> Result[R, A]) -> Result[store.Outcome[R,
-    A], store.Error] waits {
-    store.run(mut db, steps, (take who, take env, body), fn(mut tx: store.Tx, e: (store.Caller, E,
-        fn(mut store.Tx, Principal, E) -> Result[R, A])) -> Result[R, A] {
-        (e.2)(mut tx, Principal(who: clone(e.0)), e.1)
-    })
 }
 
 /// The rows this file holds, and the rows that name `uid` or `email` (its admission and its

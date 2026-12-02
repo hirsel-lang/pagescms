@@ -154,7 +154,7 @@ fn rename_plan(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal,
         a.new_path) ?=> repo.fault)
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     repo_kernel.query_as(mut r, code.describe(read), repo.slots(), repo.VIEW_BYTES,
         runner.DEFAULT_STEPS)?

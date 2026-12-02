@@ -97,8 +97,10 @@ pub type DraftView: codec + send {
 }
 
 /// The newest commit on an entry's path that has not landed.
-pub type PendingOp: codec + send = Queued(iface.OpId) | Running(iface.OpId) | Failed(iface.OpId,
-    String)
+pub type PendingOp: codec + send =
+    Queued(iface.OpId)
+    | Running(iface.OpId)
+    | Failed(iface.OpId, String)
 
 /// An entry as an editor page reads it. `id` is the id its draft is kept under and its saves are
 /// made with: the id asked for, except for a fixed file in a locale other than its default,

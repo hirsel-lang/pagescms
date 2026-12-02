@@ -5,7 +5,7 @@ fn user(mut tx: store.Tx, t: main.Tables, p: main.Principal, take u: iface.AuthU
     main.user_put(mut tx, t, d, take u)
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     main.transact_unrecovered(mut r, code.describe(user), 1048576u64, runner.DEFAULT_STEPS)
 }

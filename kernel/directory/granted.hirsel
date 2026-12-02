@@ -81,8 +81,10 @@ pub type GrantedAsk: codec + send {
 
 /// How a call ended: `Entered` is `repos.open`'s answer, `Issued(uid, audience, expires_ms)`
 /// the scoped token the shell mints, `Turned` a refusal.
-pub type GrantedOutcome: codec + send = Entered(iface.RepoId, iface.PlaceKey, iface.Source)
-    | Issued(iface.Uid, iface.PlaceKey, u64) | Turned(iface.Refusal)
+pub type GrantedOutcome: codec + send =
+    Entered(iface.RepoId, iface.PlaceKey, iface.Source)
+    | Issued(iface.Uid, iface.PlaceKey, u64)
+    | Turned(iface.Refusal)
 
 pub type GrantedEnd: codec + send {
     req: u64,

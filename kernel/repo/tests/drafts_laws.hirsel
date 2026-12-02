@@ -65,11 +65,6 @@ fn rd_at(p: u64) -> DraftAt {
     DraftAt(branch: rd_branch(), entry: rd_entry_of(p), path: None)
 }
 
-/// The call of user `u`, made by the Store's owner standing in for the runner.
-fn rd_as(o: Owner, u: u64) -> Principal in o {
-    principal(o, ra_user(rd_uid_of(u).ulid))
-}
-
 /// What `authorize` allows user `u`'s call on `main`, or its refusal.
 fn rd_allowed(tx: store.Tx, t: RdSimTables, p: Principal, now: u64, ask: Ask) -> Result[Allowed,
     Fault] in p {
@@ -92,26 +87,41 @@ fn rd_admission(u: u64, version: u64) -> iface.Admission {
 }
 
 // ---- One call, one commit ----------------------------------------------------------------------
-type RdCall: send = Setup | Put(u64, u64, u64, Bytes) | PutPart(u64, u64, u64, u32, u32, Bytes)
-    | Save(u64, u64, u64) | Resolve(u64, u64, u64, Option[Bytes]) | Discard(u64, u64) | Claim(u64)
-    | Read(u64) | Mirror(u64, iface.Sha, Bytes) | Complete(iface.Lease, iface.OpResult) | Release(
-    iface.Lease, u64) | Access(u64, bool, u64) | Visit(u64, u64) | Forget(u64) | Move(u64, u64, u64)
-    | Delete(u64, u64, Option[iface.Sha]) | Purge | PurgeStep | Look
+type RdCall: codec + send =
+    Setup
+    | Put(u64, u64, u64, Bytes)
+    | PutPart(u64, u64, u64, u32, u32, Bytes)
+    | Save(u64, u64, u64)
+    | Resolve(u64, u64, u64, Option[Bytes])
+    | Discard(u64, u64)
+    | Claim(u64)
+    | Read(u64)
+    | Mirror(u64, iface.Sha, Bytes)
+    | Complete(iface.Lease, iface.OpResult)
+    | Release(iface.Lease, u64)
+    | Access(u64, bool, u64)
+    | Visit(u64, u64)
+    | Forget(u64)
+    | Move(u64, u64, u64)
+    | Delete(u64, u64, Option[iface.Sha])
+    | Purge
+    | PurgeStep
+    | Look
 
-type RdSeen: send {
+type RdSeen: codec + send {
     row: iface.DraftRow,
     local: Bytes,
     base: Bytes,
     latest: Bytes
 }
 
-type RdOpSeen: send {
+type RdOpSeen: codec + send {
     path: String,
     base: Option[iface.Sha],
     text: Bytes
 }
 
-type RdReply: send {
+type RdReply: codec + send {
     rev: u64,
     op: u64,
     claimed: Option[iface.Work],
@@ -125,10 +135,55 @@ type RdReply: send {
     purged: bool
 }
 
-type RdEnv: send {
-    t: RdSimTables,
+type RdIn: codec + send {
     now: u64,
     call: RdCall
+}
+
+/// Why a call committed nothing: the kernel's refusal, or a Store error.
+type RdErr: codec + send = Refused(iface.Refusal) | Store
+
+/// The laws' Place over the sim's tables, with a session of the Directory and one of each user.
+type RdPlace {
+    f: runner.fixture.Fixture,
+    dir: runner.fixture.Client,
+    u0: runner.fixture.Client,
+    u1: runner.fixture.Client,
+    /// A user who was never admitted.
+    stranger: runner.fixture.Client
+}
+
+/// The drafts laws' entries, whose replies carry whole drafts and mirror blobs.
+fn rd_place(mut r: runner.Registry[(), RdSimTables]) -> Result[(), runner.RegisterError] {
+    runner.with_reply_max(mut r, runner.REPLY_CEILING, rd_entries)
+}
+
+fn rd_entries(mut r: runner.Registry[(), RdSimTables]) -> Result[(), runner.RegisterError] {
+    transact_unrecovered(mut r, code.describe(rd_entry), LP_CALL_BYTES, runner.DEFAULT_STEPS)?
+    transact_unrecovered(mut r, code.describe(rf_directory_entry), LP_CALL_BYTES,
+        runner.DEFAULT_STEPS)?
+    transact_unrecovered(mut r, code.describe(rf_user_entry), LP_CALL_BYTES, runner.DEFAULT_STEPS)?
+    transact_unrecovered(mut r, code.describe(rd_look_entry), LP_CALL_BYTES, runner.DEFAULT_STEPS)
+}
+
+fn rd_open(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) -> RdPlace waits {
+    let f = lp_start(lp_config(code.describe(rd_place), code.describe(rd_schema), c, r, tasks, net,
+        telemetry))
+    let dir = lp_client(f, DIRECTORY)
+    let u0 = lp_client(f, rd_uid_of(0).ulid)
+    let u1 = lp_client(f, rd_uid_of(1).ulid)
+    let stranger = lp_client(f, rf_stranger().ulid)
+    RdPlace(f: take f, dir: take dir, u0: take u0, u1: take u1, stranger: take stranger)
+}
+
+fn rd_close(take pl: RdPlace) waits {
+    let RdPlace(f: take f, dir: take dir, u0: take u0, u1: take u1, stranger: take stranger) =
+        take pl
+    runner.fixture.close(take dir)
+    runner.fixture.close(take u0)
+    runner.fixture.close(take u1)
+    runner.fixture.close(take stranger)
+    lp_end(take f)
 }
 
 fn rd_empty_reply() -> RdReply {
@@ -348,42 +403,47 @@ fn rd_look(tx: store.Tx, t: RdSimTables, d: Directory, mut out: RdReply) -> Resu
     Ok(())
 }
 
-/// One call of the sim: the Directory's, or user `u`'s, as the call names. What the commit left
-/// is then read under the Directory.
-fn rd_transact(mut tx: store.Tx, o: Owner, e: RdEnv) -> Result[RdReply, Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+/// The user a call is made by, or None for the Directory's calls.
+fn rd_user_of(call: RdCall) -> Option[u64] {
+    match call {
+        Put(u, _, _, _) => Some(u),
+        PutPart(u, _, _, _, _, _) => Some(u),
+        Save(u, _, _) => Some(u),
+        Resolve(u, _, _, _) => Some(u),
+        Discard(u, _) => Some(u),
+        Visit(u, _) => Some(u),
+        Move(u, _, _) => Some(u),
+        Delete(u, _, _) => Some(u),
+        _ => None,
+    }
+}
+
+/// One call of the sim, as the session's Principal: a user's call as that user, every other
+/// call as the Directory, after which what the commit left is read.
+fn rd_entry(mut tx: store.Tx, t: RdSimTables, p: Principal, take e: RdIn) -> Result[RdReply,
+    RdErr] {
+    rd_wire(rd_body(mut tx, t, p, e))
+}
+
+fn rd_wire[R](take r: Result[R, Fault]) -> Result[R, RdErr] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(Refused(take why)) => Error(Refused(take why)),
+        Error(Store(_)) => Error(Store),
+    }
+}
+
+fn rd_body(mut tx: store.Tx, t: RdSimTables, up: Principal, e: RdIn) -> Result[RdReply, Fault] {
     let mut out = rd_empty_reply()
+    if let Some(_) = rd_user_of(e.call) {
+        rd_user_call(mut tx, t, up, e, mut out)?
+        return Ok(take out)
+    }
+    let d = directory(up) ?=> |why| Refused(why)
     match e.call {
-        Setup => rd_setup(mut tx, e.t, d)?,
-        Put(u, p, expected, text) => {
-            let up = rd_as(o, u)
-            out.rev = draft_put(mut tx, e.t.k, e.now, up, rd_at(p), expected, Whole(clone(text)))?
-        },
-        PutPart(u, p, expected, n, of, data) => {
-            let up = rd_as(o, u)
-            out.rev = draft_put(mut tx, e.t.k, e.now, up, rd_at(p), expected, Part(n, of, clone(
-                data)))?
-        },
-        Save(u, p, rev) => {
-            let up = rd_as(o, u)
-            let g = rd_allowed(tx, e.t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
-            let t_done = entry_save(mut tx, e.t.k, e.now, g, rd_entry_of(p), rev, "Update")?
-            out.op = t_done.reply.n
-        },
-        Resolve(u, p, rev, merged) => {
-            let up = rd_as(o, u)
-            let g = rd_allowed(tx, e.t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
-            let t_done = entry_resolve(mut tx, e.t.k, e.now, g, rd_entry_of(p), rev, clone(merged),
-                "Merge")?
-            out.op = t_done.reply.n
-        },
-        Discard(u, p) => {
-            let up = rd_as(o, u)
-            draft_discard(mut tx, e.t.k, e.now, up, rd_at(p))?
-        },
+        Setup => rd_setup(mut tx, t, d)?,
         Claim(t_within) => {
-            let got = claim(mut tx, e.t.k, d, e.now, t_within)?
+            let got = claim(mut tx, t.k, d, e.now, t_within)?
             match got.reply {
                 Idle => {},
                 Work(work) => {
@@ -393,53 +453,116 @@ fn rd_transact(mut tx: store.Tx, o: Owner, e: RdEnv) -> Result[RdReply, Fault] {
             }
         },
         Read(op) => {
-            out.read = Some(rd_read_op(tx, e.t, d, op)?)
+            out.read = Some(rd_read_op(tx, t, d, op)?)
         },
-        Mirror(p, sha, text) => rd_mirror_write(mut tx, e.t, p, sha, text)?,
-        Complete(lease, result) => complete(mut tx, e.t.k, d, e.now, lease, Op(clone(result)),
+        Mirror(p, sha, text) => rd_mirror_write(mut tx, t, p, sha, text)?,
+        Complete(lease, result) => complete(mut tx, t.k, d, e.now, lease, Op(clone(result)),
             json_fields)?,
         Release(lease, not_before) => {
-            let _ = release(mut tx, e.t.k, d, e.now, lease, not_before)?
+            let _ = release(mut tx, t.k, d, e.now, lease, not_before)?
         },
-        Access(u, on, v) => rd_access_write(mut tx, e.t, d, u, on, v)?,
-        Visit(u, p) => {
-            let up = rd_as(o, u)
-            visit_put(mut tx, e.t.k, e.now, up, rd_branch(), rd_entry_of(p), "A post")?
-        },
+        Access(u, on, v) => rd_access_write(mut tx, t, d, u, on, v)?,
         Forget(u) => {
-            let _ = forget_user(mut tx, e.t.k, d, rd_uid_of(u), rd_email_of(u))?
+            let _ = forget_user(mut tx, t.k, d, rd_uid_of(u), rd_email_of(u))?
         },
-        Move(u, from, to) => {
-            let up = rd_as(o, u)
-            let g = rd_allowed(tx, e.t, up, e.now, EntryMove("posts", rd_path_of(from), rd_path_of(
+        Purge => {
+            let fx = purge(mut tx, t.k, d, e.now, RD_PURGE_BUDGET)?
+            out.more = list.len(fx) > 0
+        },
+        PurgeStep => {
+            out.more = purge_step(mut tx, t.k, e.now, RD_PURGE_BUDGET)?
+        },
+        Look => {},
+        _ => {},
+    }
+    Ok(take out)
+}
+
+/// The most of a snapshot one reply carries; a Place answers no reply over `runner.REPLY_CEILING`.
+const RD_PAGE_BYTES: u64 = 32768
+
+/// Bytes `at` onward, at most `RD_PAGE_BYTES`, of the encoded snapshot of `total` bytes.
+type RdPage: codec + send {
+    total: u64,
+    part: Bytes
+}
+
+/// A page of the Repo as the Directory sees it after the last call, encoded as an `RdReply`.
+fn rd_look_entry(mut tx: store.Tx, t: RdSimTables, p: Principal, take at: u64) -> Result[RdPage,
+    RdErr] {
+    rd_wire(rd_look_page(tx, t, p, at))
+}
+
+fn rd_look_page(tx: store.Tx, t: RdSimTables, up: Principal, at: u64) -> Result[RdPage, Fault] {
+    let d = directory(up) ?=> |why| Refused(why)
+    let mut out = rd_empty_reply()
+    rd_look(tx, t, d, mut out)?
+    let mut all: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[RdReply]), mut all, out))
+    let total = list.len(all)
+    let lo = if at < total {
+        at
+    } else {
+        total
+    }
+    let hi = if total - lo < RD_PAGE_BYTES {
+        total
+    } else {
+        lo + RD_PAGE_BYTES
+    }
+    let mut part: Bytes = list.new()
+    list.append(mut part, list.slice(all, lo, hi))
+    Ok(RdPage(total: total, part: take part))
+}
+
+fn rd_user_call(mut tx: store.Tx, t: RdSimTables, up: Principal, e: RdIn, mut out: RdReply) ->
+    Result[(), Fault] {
+    match e.call {
+        Put(_, p, expected, text) => {
+            out.rev = draft_put(mut tx, t.k, e.now, up, rd_at(p), expected, Whole(clone(text)))?
+        },
+        PutPart(_, p, expected, n, of, data) => {
+            out.rev = draft_put(mut tx, t.k, e.now, up, rd_at(p), expected, Part(n, of, clone(
+                data)))?
+        },
+        Save(_, p, rev) => {
+            let g = rd_allowed(tx, t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
+            let t_done = entry_save(mut tx, t.k, e.now, g, rd_entry_of(p), rev, "Update")?
+            out.op = t_done.reply.n
+        },
+        Resolve(_, p, rev, merged) => {
+            let g = rd_allowed(tx, t, up, e.now, Entry(Update, "posts", rd_path_of(p)))?
+            let t_done = entry_resolve(mut tx, t.k, e.now, g, rd_entry_of(p), rev, clone(merged),
+                "Merge")?
+            out.op = t_done.reply.n
+        },
+        Discard(_, p) => {
+            draft_discard(mut tx, t.k, e.now, up, rd_at(p))?
+        },
+        Visit(_, p) => {
+            visit_put(mut tx, t.k, e.now, up, rd_branch(), rd_entry_of(p), "A post")?
+        },
+        Move(_, from, to) => {
+            let g = rd_allowed(tx, t, up, e.now, EntryMove("posts", rd_path_of(from), rd_path_of(
                 to)))?
             let mut files: List[NewFile] = list.new()
             list.push(mut files, NewFile(path: rd_path_of(to), base: None, change: MoveFrom(
                 rd_path_of(from))))
-            let t_done = submit(mut tx, e.t.k, e.now, g, NewOp(kind: EntryRename,
+            let t_done = submit(mut tx, t.k, e.now, g, NewOp(kind: EntryRename,
                 message: string.from("Rename"), files: take files))?
             out.op = t_done.reply.n
         },
-        Delete(u, p, base) => {
-            let up = rd_as(o, u)
-            let g = rd_allowed(tx, e.t, up, e.now, Entry(Delete, "posts", rd_path_of(p)))?
+        Delete(_, p, base) => {
+            let g = rd_allowed(tx, t, up, e.now, Entry(Delete, "posts", rd_path_of(p)))?
             let mut files: List[NewFile] = list.new()
             list.push(mut files, NewFile(path: rd_path_of(p), base: clone(base), change: Remove))
-            let t_done = submit(mut tx, e.t.k, e.now, g, NewOp(kind: EntryDelete,
+            let t_done = submit(mut tx, t.k, e.now, g, NewOp(kind: EntryDelete,
                 message: string.from("Delete"), files: take files))?
             out.op = t_done.reply.n
         },
-        Purge => {
-            let fx = purge(mut tx, e.t.k, d, e.now, RD_PURGE_BUDGET)?
-            out.more = list.len(fx) > 0
-        },
-        PurgeStep => {
-            out.more = purge_step(mut tx, e.t.k, e.now, RD_PURGE_BUDGET)?
-        },
-        Look => {},
+        _ => {},
     }
-    rd_look(tx, e.t, d, mut out)?
-    Ok(take out)
+    Ok(())
 }
 
 // ---- The model ---------------------------------------------------------------------------------
@@ -505,7 +628,6 @@ type RdTally {
 }
 
 type RdWorld {
-    t: RdSimTables,
     rng: std.rand.Pcg,
     now: u64,
     last: RdReply,
@@ -603,31 +725,65 @@ fn rd_code_of(r: iface.Refusal) -> u8 {
     }
 }
 
-/// Runs one call as one commit. A refusal aborts the commit and leaves `w.last` as it was,
-/// which is what the Store then holds.
-fn rd_act(mut db: store.Db, mut w: RdWorld, take call: RdCall) -> Result[(), String] waits {
-    let env = RdEnv(t: store.copy_env(w.t), now: w.now, call: take call)
-    let outcome = as_owner(mut db, None, take env, rd_transact) ?=> |_| string.from(
-        "harness: store.run failed")
-    match take outcome {
-        Committed(take t_done) => {
-            let mut d = take t_done
-            w.last = replace(mut d.value, rd_empty_reply())
+/// Runs one call as one commit, in the session of whoever makes it. A refusal aborts the commit
+/// and leaves `w.last` as it was, which is what the Store then holds. After a user's call the
+/// Directory reads what it left.
+/// The Repo as the Directory sees it now, read page by page.
+fn rd_seen(mut db: RdPlace) -> Option[RdReply] waits {
+    let mut all: Bytes = list.new()
+    loop {
+        let page = lp_call(mut db.dir, code.describe(rd_look_entry), list.len(all))
+        let Ok(take got) = take page else {
+            return None
+        }
+        list.append(mut all, got.part)
+        if list.len(all) >= got.total {
+            break
+        }
+    }
+    match std.codec.decode((std.codec.of() : std.codec.Codec[RdReply]), all) {
+        Ok(take seen) => Some(take seen),
+        Error(_) => None,
+    }
+}
+
+fn rd_act(mut db: RdPlace, mut w: RdWorld, take call: RdCall) -> Result[(), String] waits {
+    let by = rd_user_of(call)
+    let e = RdIn(now: w.now, call: take call)
+    let answer = match by {
+        None => lp_call(mut db.dir, code.describe(rd_entry), take e),
+        Some(u) => if u == 0 {
+            lp_call(mut db.u0, code.describe(rd_entry), take e)
+        } else {
+            lp_call(mut db.u1, code.describe(rd_entry), take e)
+        },
+    }
+    match take answer {
+        Ok(take reply) => {
+            let mut d = take reply
+            let Some(take seen) = rd_seen(mut db) else {
+                return Error(string.from("harness: the Directory could not read the Repo"))
+            }
+            let mut look = take seen
+            d.drafts = replace(mut look.drafts, list.new())
+            d.ops = replace(mut look.ops, list.new())
+            d.mirror = replace(mut look.mirror, list.new())
+            d.rows = look.rows
+            d.named = replace(mut look.named, list.new())
+            d.purged = look.purged
+            w.last = take d
             w.code = 0
             Ok(())
         },
-        Aborted(take undone) => match undone.value {
-            Refused(r) => {
-                w.code = rd_code_of(r)
-                w.stale_at = match r {
-                    Stale(at) => at,
-                    _ => 0,
-                }
-                Ok(())
-            },
-            Store(_) => Error(string.from("harness: a Store error aborted the commit")),
+        Error(Refused(r)) => {
+            w.code = rd_code_of(r)
+            w.stale_at = match r {
+                Stale(at) => at,
+                _ => 0,
+            }
+            Ok(())
         },
-        _ => Error(string.from("harness: the store refused a commit")),
+        Error(Store) => Error(string.from("harness: a Store error aborted the commit")),
     }
 }
 
@@ -777,7 +933,7 @@ fn rd_drop_job(mut w: RdWorld, j: u64) {
 }
 
 // ---- A person's actions ------------------------------------------------------------------------
-fn rd_do_put(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool, big: bool) -> Result[(),
+fn rd_do_put(mut db: RdPlace, mut w: RdWorld, u: u64, p: u64, stale: bool, big: bool) -> Result[(),
     String] waits {
     let i = u * 2 + p
     let mut d: RdMDraft = clone(w.drafts[i])
@@ -819,7 +975,7 @@ fn rd_do_put(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool, big:
 }
 
 /// A text of two parts, sent as two calls: the rev moves at the last part only.
-fn rd_do_put_parts(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
+fn rd_do_put_parts(mut db: RdPlace, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
     let i = u * 2 + p
     let mut d: RdMDraft = clone(w.drafts[i])
     if !d.live || !w.access[u] {
@@ -876,7 +1032,7 @@ fn rd_dead_state(d: RdMDraft, op: RdMOp) -> u8 {
     }
 }
 
-fn rd_do_save(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool) -> Result[(),
+fn rd_do_save(mut db: RdPlace, mut w: RdWorld, u: u64, p: u64, stale: bool) -> Result[(),
     String] waits {
     let i = u * 2 + p
     let d: RdMDraft = clone(w.drafts[i])
@@ -911,7 +1067,7 @@ fn rd_do_save(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, stale: bool) -> 
     rd_check(w, "one_commit_per_save")
 }
 
-fn rd_do_resolve(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, merge: bool) -> Result[(),
+fn rd_do_resolve(mut db: RdPlace, mut w: RdWorld, u: u64, p: u64, merge: bool) -> Result[(),
     String] waits {
     let i = u * 2 + p
     let mut d: RdMDraft = clone(w.drafts[i])
@@ -947,7 +1103,7 @@ fn rd_do_resolve(mut db: store.Db, mut w: RdWorld, u: u64, p: u64, merge: bool) 
     rd_check(w, "conflict_keeps_local")
 }
 
-fn rd_do_discard(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
+fn rd_do_discard(mut db: RdPlace, mut w: RdWorld, u: u64, p: u64) -> Result[(), String] waits {
     let i = u * 2 + p
     let saving = w.drafts[i].live && w.drafts[i].state == 1
     let want: u8 = if !w.access[u] {
@@ -965,7 +1121,7 @@ fn rd_do_discard(mut db: store.Db, mut w: RdWorld, u: u64, p: u64) -> Result[(),
     rd_check(w, "draft.discard")
 }
 
-fn rd_do_access(mut db: store.Db, mut w: RdWorld, u: u64, on: bool) -> Result[(), String] waits {
+fn rd_do_access(mut db: RdPlace, mut w: RdWorld, u: u64, on: bool) -> Result[(), String] waits {
     if w.forgotten[u] {
         return Ok(())
     }
@@ -980,7 +1136,7 @@ fn rd_do_access(mut db: store.Db, mut w: RdWorld, u: u64, on: bool) -> Result[()
 // ---- The executor and the model GitHub ---------------------------------------------------------
 /// `claim` per §2.5: the oldest op that is due. One whose author lost access ends
 /// `Dead(Denied)` and its draft is editable again; it is not handed out.
-fn rd_do_claim(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+fn rd_do_claim(mut db: RdPlace, mut w: RdWorld) -> Result[(), String] waits {
     let mut handed: Option[u64] = None
     for i in 0u64 .. list.len(w.ops) {
         if let None = handed {
@@ -1076,7 +1232,7 @@ fn rd_op_index(w: RdWorld, id: u64) -> Option[u64] {
 
 /// The model GitHub: a Contents PUT commits when the blob the author saw is the current one,
 /// and answers a conflict otherwise.
-fn rd_do_push(mut db: store.Db, mut w: RdWorld, j: u64, faults: bool) -> Result[(), String] waits {
+fn rd_do_push(mut db: RdPlace, mut w: RdWorld, j: u64, faults: bool) -> Result[(), String] waits {
     let mut job: RdJob = clone(w.jobs[j])
     let fate = if faults {
         std.rand.below(mut w.rng, 12)
@@ -1216,7 +1372,7 @@ fn rd_completed(mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) -> (
     (0, take law)
 }
 
-fn rd_do_complete(mut db: store.Db, mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) ->
+fn rd_do_complete(mut db: RdPlace, mut w: RdWorld, lease: iface.Lease, result: iface.OpResult) ->
     Result[(), String] waits {
     let (want, law) = rd_completed(mut w, lease, result)
     let sent_lease = iface.Lease(item: lease.item, grant: lease.grant)
@@ -1226,7 +1382,7 @@ fn rd_do_complete(mut db: store.Db, mut w: RdWorld, lease: iface.Lease, result: 
     rd_check(w, law)
 }
 
-fn rd_do_finish(mut db: store.Db, mut w: RdWorld, j: u64) -> Result[(), String] waits {
+fn rd_do_finish(mut db: RdPlace, mut w: RdWorld, j: u64) -> Result[(), String] waits {
     let mut job: RdJob = clone(w.jobs[j])
     let held: Option[iface.OpResult] = replace(mut job.result, None)
     let Some(result) = held else {
@@ -1265,7 +1421,7 @@ fn rd_pick_job(mut w: RdWorld, with_result: bool) -> Option[u64] {
     Some(found[std.rand.below(mut w.rng, list.len(found))])
 }
 
-fn rd_turn(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+fn rd_turn(mut db: RdPlace, mut w: RdWorld) -> Result[(), String] waits {
     w.now += std.rand.below(mut w.rng, 200)
     let u = std.rand.below(mut w.rng, 2)
     let p = std.rand.below(mut w.rng, 2)
@@ -1352,7 +1508,7 @@ fn rd_turn(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
 /// Quiescence: everyone has access, no executor fails, and the queue is run until it is empty.
 /// Then every accepted save has ended, and GitHub holds each committed op once, in the order
 /// the saves were accepted on its path.
-fn rd_settle(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+fn rd_settle(mut db: RdPlace, mut w: RdWorld) -> Result[(), String] waits {
     list.clear(mut w.jobs)
     rd_do_access(mut db, mut w, 0, true)?
     rd_do_access(mut db, mut w, 1, true)?
@@ -1413,7 +1569,7 @@ fn rd_settle(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
 
 /// `Forget(uid, email)` in the middle of everything: the user's drafts, visits and ops go, and
 /// what their executors still hold changes nothing afterwards.
-fn rd_do_forget(mut db: store.Db, mut w: RdWorld, u: u64) -> Result[(), String] waits {
+fn rd_do_forget(mut db: RdPlace, mut w: RdWorld, u: u64) -> Result[(), String] waits {
     let law = "purge_leaves_nothing"
     rd_act(mut db, mut w, Look)?
     w.tally.forgot_rows += w.last.named[u]
@@ -1443,7 +1599,7 @@ fn rd_do_forget(mut db: store.Db, mut w: RdWorld, u: u64) -> Result[(), String] 
 
 /// `purge` in the middle of everything: live ops, leases held, drafts in every state. Until
 /// the last row is gone every call is refused and nothing is handed out.
-fn rd_purge_all(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
+fn rd_purge_all(mut db: RdPlace, mut w: RdWorld) -> Result[(), String] waits {
     let law = "purge_leaves_nothing"
     for op in w.ops {
         if op.fate == 0 {
@@ -1494,12 +1650,12 @@ fn rd_purge_all(mut db: store.Db, mut w: RdWorld) -> Result[(), String] waits {
     Ok(())
 }
 
-fn rd_begin(mut db: store.Db, take t: RdSimTables, seed: u64) -> Result[RdWorld, String] waits {
-    let mut w = RdWorld(t: take t, rng: std.rand.new(seed, 54), now: 1000000,
-        last: rd_empty_reply(), code: 0, stale_at: 0, drafts: list.new(), ops: list.new(),
-        mirror_text: list.new(), mirror_sha: list.new(), access: list.new(), forgotten: list.new(),
-        hub_text: list.new(), hub_sha: list.new(), log: list.new(), next_n: 0, max_op: 0,
-        jobs: list.new(), sent: list.new(), tally: rd_empty_tally(), version: 1)
+fn rd_begin(mut db: RdPlace, seed: u64) -> Result[RdWorld, String] waits {
+    let mut w = RdWorld(rng: std.rand.new(seed, 54), now: 1000000, last: rd_empty_reply(), code: 0,
+        stale_at: 0, drafts: list.new(), ops: list.new(), mirror_text: list.new(),
+        mirror_sha: list.new(), access: list.new(), forgotten: list.new(), hub_text: list.new(),
+        hub_sha: list.new(), log: list.new(), next_n: 0, max_op: 0, jobs: list.new(),
+        sent: list.new(), tally: rd_empty_tally(), version: 1)
     for _ in 0u64 .. 4 {
         list.push(mut w.drafts, rd_no_draft())
     }
@@ -1522,13 +1678,16 @@ fn rd_begin(mut db: store.Db, take t: RdSimTables, seed: u64) -> Result[RdWorld,
     Ok(take w)
 }
 
-fn rd_schedule(c: Clock, r: Random, seed: u64, turns: u64, t_purge: bool) -> Result[RdTally,
-    String] waits {
-    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864,
-        store.default_settings())) ?=> |_| string.from("harness: no memory store")
-    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
-        "harness: schema refused")
-    let mut w = rd_begin(mut db, take t, seed)?
+fn rd_schedule(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry, seed: u64,
+    turns: u64, t_purge: bool) -> Result[RdTally, String] waits {
+    let mut db = rd_open(c, r, tasks, net, telemetry)
+    let got = rd_play(mut db, seed, turns, t_purge)
+    rd_close(take db)
+    got
+}
+
+fn rd_play(mut db: RdPlace, seed: u64, turns: u64, t_purge: bool) -> Result[RdTally, String] waits {
+    let mut w = rd_begin(mut db, seed)?
     for _ in 0u64 .. turns {
         rd_turn(mut db, mut w)?
     }
@@ -1546,11 +1705,11 @@ fn rd_schedule(c: Clock, r: Random, seed: u64, turns: u64, t_purge: bool) -> Res
     Ok(take total)
 }
 
-fn rd_sweep(c: Clock, r: Random, first: u64, seeds: u64, turns: u64, t_purge: bool) -> Result[
-    RdTally, String] waits {
+fn rd_sweep(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry, first: u64,
+    seeds: u64, turns: u64, t_purge: bool) -> Result[RdTally, String] waits {
     let mut total = rd_empty_tally()
     for seed in first .. first + seeds {
-        match rd_schedule(c, r, seed, turns, t_purge) {
+        match rd_schedule(c, r, tasks, net, telemetry, seed, turns, t_purge) {
             Ok(t) => rd_add(mut total, t),
             Error(e) => {
                 let mut m = string.from("seed ")
@@ -1574,7 +1733,7 @@ fn rd_reached(n: u64, law: String) -> Result[(), String] {
 }
 
 /// Claims the one op that is due and answers its lease.
-fn rd_claimed(mut db: store.Db, mut w: RdWorld, law: String) -> Result[iface.Lease, String] waits {
+fn rd_claimed(mut db: RdPlace, mut w: RdWorld, law: String) -> Result[iface.Lease, String] waits {
     rd_act(mut db, mut w, Claim(RD_LEASE_MS))?
     rd_expect(w, 0, law, "a claim")?
     match w.last.claimed {
@@ -1606,13 +1765,17 @@ fn rd_draft_gone(w: RdWorld, i: u64, law: String, what: String) -> Result[(), St
 /// it is renamed to b.md, saved there by one of them, then deleted. The oracle is §5.5: a
 /// rename carries every draft to the new path with its text, rev and base, and a delete drops
 /// every draft of the path with its parts.
-fn rd_rename_then_delete(c: Clock, r: Random) -> Result[(), String] waits {
+fn rd_rename_then_delete(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    let mut db = rd_open(c, r, tasks, net, telemetry)
+    let got = rd_renamed_then_deleted(mut db)
+    rd_close(take db)
+    got
+}
+
+fn rd_renamed_then_deleted(mut db: RdPlace) -> Result[(), String] waits {
     let law = "edits_during_save_survive"
-    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864,
-        store.default_settings())) ?=> |_| string.from("harness: no memory store")
-    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
-        "harness: schema refused")
-    let mut w = rd_begin(mut db, take t, 1)?
+    let mut w = rd_begin(mut db, 1)?
     let mine = rd_fresh(mut w, false)
     let theirs = rd_fresh(mut w, true)
     rd_act(mut db, mut w, Put(0, 0, 0, clone(mine)))?
@@ -1670,8 +1833,9 @@ fn rd_rename_then_delete(c: Clock, r: Random) -> Result[(), String] waits {
 /// or a completion arrives twice or from an earlier holder; a second op is accepted for a file
 /// while one is live; an op is based on a blob the draft is no longer based on.
 @test
-fn one_commit_per_save(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = rd_sweep(c, r, 100, RD_SEEDS, RD_TURNS, false)?
+fn one_commit_per_save(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) -> Result[
+    (), String] waits {
+    let t = rd_sweep(c, r, tasks, net, telemetry, 100, RD_SEEDS, RD_TURNS, false)?
     rd_reached(t.commits, "one_commit_per_save")?
     rd_reached(t.reclaimed, "one_commit_per_save, a lease that expired")?
     rd_reached(t.relanded, "one_commit_per_save, a crash after the commit")?
@@ -1682,16 +1846,18 @@ fn one_commit_per_save(c: Clock, r: Random) -> Result[(), String] waits {
 /// saving; the op sends the later text instead of the saved one; a rename or a delete leaves a
 /// draft under a path that no longer exists, or loses its text.
 @test
-fn edits_during_save_survive(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = rd_sweep(c, r, 200, RD_SEEDS, RD_TURNS, false)?
+fn edits_during_save_survive(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    let t = rd_sweep(c, r, tasks, net, telemetry, 200, RD_SEEDS, RD_TURNS, false)?
     rd_reached(t.survived, "edits_during_save_survive")?
-    rd_rename_then_delete(c, r)
+    rd_rename_then_delete(c, r, tasks, net, telemetry)
 }
 
 /// Bug: a conflict overwrites `Local` or `Base` with GitHub's text, or drops the draft.
 @test
-fn conflict_keeps_local(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = rd_sweep(c, r, 300, RD_SEEDS, RD_TURNS, false)?
+fn conflict_keeps_local(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    let t = rd_sweep(c, r, tasks, net, telemetry, 300, RD_SEEDS, RD_TURNS, false)?
     rd_reached(t.conflicts, "conflict_keeps_local")?
     rd_reached(t.resolved, "conflict_keeps_local, a resolve")
 }
@@ -1699,8 +1865,9 @@ fn conflict_keeps_local(c: Clock, r: Random) -> Result[(), String] waits {
 /// Bug: an op queued by someone who then lost access is handed to the executor; a denied op
 /// leaves its draft `Saving` for ever or takes its text.
 @test
-fn denied_author_op_never_runs(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = rd_sweep(c, r, 400, RD_SEEDS, RD_TURNS, false)?
+fn denied_author_op_never_runs(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    let t = rd_sweep(c, r, tasks, net, telemetry, 400, RD_SEEDS, RD_TURNS, false)?
     rd_reached(t.denied_claim, "denied_author_op_never_runs")?
     rd_reached(t.denied_done, "denied_author_op_never_runs, a 403 from GitHub")
 }
@@ -1709,8 +1876,9 @@ fn denied_author_op_never_runs(c: Clock, r: Random) -> Result[(), String] waits 
 /// still accepts a write or hands out an op; `Forget` leaves a draft, a visit or an op of the
 /// user, or a late completion writes one back.
 @test
-fn purge_leaves_nothing(c: Clock, r: Random) -> Result[(), String] waits {
-    let t = rd_sweep(c, r, 500, RD_SEEDS, 200, true)?
+fn purge_leaves_nothing(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    let t = rd_sweep(c, r, tasks, net, telemetry, 500, RD_SEEDS, 200, true)?
     rd_reached(t.forgot_rows, "purge_leaves_nothing, rows of the forgotten user")?
     rd_reached(t.forgot_live, "purge_leaves_nothing, ops of the forgotten user that were live")?
     rd_reached(t.purged_live, "purge_leaves_nothing, ops live at the purge")?
@@ -1725,11 +1893,174 @@ fn purge_leaves_nothing(c: Clock, r: Random) -> Result[(), String] waits {
 // is read back from the kernel.
 const RF_T: u64 = 5000000
 
-type RfEnv: send {
-    t: RdSimTables,
-    part: u64,
-    /// The signatures of `rf_next_keys(1)` and `rf_next_keys(2)` by the genesis key.
-    signed: (Bytes, Bytes)
+/// What one step of a case said: the fault it found (empty if none), and a number it hands on.
+type RfSaid: codec + send {
+    said: String,
+    n: u64
+}
+
+fn rf_said(said: String) -> RfSaid {
+    RfSaid(said: string.from(said), n: 0)
+}
+
+/// The steps a case takes as the Directory, each one commit of the Directory's session.
+type RfDirSeg: codec + send =
+    Genesis(Bytes, Bytes)
+    | MovePatch
+    | MoveLand(u64)
+    | FeedSetup
+    | Defined(u64, bool)
+    | FeedIngest
+    | ViewsSetup
+    | ReadsSetup
+    | Delegated
+    | Barring
+    | ListingsSetup
+    | Resynced
+
+/// The steps a case takes as a user, each one commit of that user's session.
+type RfUserSeg: codec + send =
+    MoveSubmit
+    | Started(u64, String, String, String, Option[String])
+    | Visited(u64, String, String)
+    | Typed(u64, String, String, Bytes)
+    | FeedActivity
+    | FeedRuns
+    | FeedStatuses
+    | StrangerRuns
+    | Siblings
+    | StrangerSiblings
+    | OverviewMine
+    | OverviewTheirs
+    | EntryMine
+    | EntryTheirs
+    | EntryTooLarge
+    | ShellMember
+    | ShellManager
+    | Abouts
+    | AboutDrafted
+    | StrangerAbout
+    | Barred
+    | Lists
+    | Cached
+
+/// A step and whose session takes it: user 0, user 1, or (2) the user who was never admitted.
+type RfStep: codec + send = ByDirectory(RfDirSeg) | ByUser(u64, RfUserSeg)
+
+fn rf_directory_entry(mut tx: store.Tx, t: RdSimTables, p: Principal, take s: RfDirSeg) -> Result[
+    RfSaid, RdErr] {
+    rd_wire(rf_directory_step(mut tx, t, p, s))
+}
+
+fn rf_directory_step(mut tx: store.Tx, t: RdSimTables, p: Principal, s: RfDirSeg) -> Result[RfSaid,
+    Fault] {
+    let d = directory(p) ?=> |why| Refused(why)
+    let said = match s {
+        Genesis(a, b) => rf_genesis(mut tx, t, d, (clone(a), clone(b)))?,
+        MovePatch => rf_move_patch(mut tx, t, d)?,
+        MoveLand(op) => rf_move_land(mut tx, t, d, op)?,
+        FeedSetup => rf_feed_setup(mut tx, t, d)?,
+        Defined(n, retired) => {
+            rf_define(mut tx, t, d, n, retired)?
+            string.new()
+        },
+        FeedIngest => rf_feed_ingest(mut tx, t, d)?,
+        ViewsSetup => rf_views_setup(mut tx, t, d)?,
+        ReadsSetup => rf_reads_setup(mut tx, t, d)?,
+        Delegated => rf_delegated(mut tx, t, d)?,
+        Barring => rf_barring(mut tx, t, d)?,
+        ListingsSetup => rf_listings_setup(mut tx, t, d)?,
+        Resynced => rf_resynced(mut tx, t, d)?,
+    }
+    Ok(RfSaid(said: take said, n: 0))
+}
+
+fn rf_user_entry(mut tx: store.Tx, t: RdSimTables, p: Principal, take s: RfUserSeg) -> Result[
+    RfSaid, RdErr] {
+    rd_wire(rf_user_step(mut tx, t, p, s))
+}
+
+fn rf_user_step(mut tx: store.Tx, t: RdSimTables, up: Principal, s: RfUserSeg) -> Result[RfSaid,
+    Fault] {
+    let said = match s {
+        MoveSubmit => return rf_move_submit(mut tx, t, up),
+        Started(now, key, action, workflow, on) => {
+            rf_run(mut tx, t, up, now, key, action, workflow, clone(on))?
+            string.new()
+        },
+        Visited(now, path, title) => {
+            visit_put(mut tx, t.k, now, up, rd_branch(), rf_entry(path), title)?
+            string.new()
+        },
+        Typed(now, name, path, text) => {
+            let _ = draft_put(mut tx, t.k, now, up, DraftAt(branch: rd_branch(), entry: Entry(
+                string.from(name), string.from(path)), path: None), 0, Whole(clone(text)))?
+            string.new()
+        },
+        FeedActivity => rf_feed_activity(tx, t, up)?,
+        FeedRuns => rf_feed_runs(tx, t, up)?,
+        FeedStatuses => rf_feed_statuses(tx, t, up)?,
+        StrangerRuns => rf_stranger_runs(tx, t, up)?,
+        Siblings => rf_siblings(tx, t, up)?,
+        StrangerSiblings => rf_stranger_siblings(tx, t, up)?,
+        OverviewMine => rf_overview_mine(tx, t, up)?,
+        OverviewTheirs => rf_overview_theirs(tx, t, up)?,
+        EntryMine => rf_entry_mine(tx, t, up)?,
+        EntryTheirs => rf_entry_theirs(tx, t, up)?,
+        EntryTooLarge => rf_entry_too_large(tx, t, up)?,
+        ShellMember => rf_shell_member(tx, t, up)?,
+        ShellManager => rf_shell_manager(tx, t, up)?,
+        Abouts => rf_abouts(tx, t, up)?,
+        AboutDrafted => rf_about_drafted(tx, t, up)?,
+        StrangerAbout => rf_stranger_about(tx, t, up)?,
+        Barred => rf_barred(tx, t, up)?,
+        Lists => rf_lists(tx, t, up)?,
+        Cached => rf_cached(tx, t, up)?,
+    }
+    Ok(RfSaid(said: take said, n: 0))
+}
+
+/// One step, in its own session.
+fn rf_step(mut pl: RdPlace, take s: RfStep) -> Result[RfSaid, RdErr] waits {
+    match take s {
+        ByDirectory(take seg) => lp_call(mut pl.dir, code.describe(rf_directory_entry), take seg),
+        ByUser(who, take seg) => if who == 0 {
+            lp_call(mut pl.u0, code.describe(rf_user_entry), take seg)
+        } else if who == 1 {
+            lp_call(mut pl.u1, code.describe(rf_user_entry), take seg)
+        } else {
+            lp_call(mut pl.stranger, code.describe(rf_user_entry), take seg)
+        },
+    }
+}
+
+/// Takes `steps` in order, up to the first that names a fault; what the last step taken said.
+fn rf_steps(mut pl: RdPlace, take steps: List[RfStep]) -> Result[RfSaid, RdErr] waits {
+    let mut last = rf_said("")
+    for take s in take steps {
+        last = rf_step(mut pl, take s)?
+        if string.byte_len(last.said) > 0 {
+            return Ok(take last)
+        }
+    }
+    Ok(take last)
+}
+
+/// Genesis and media grants as the Directory, then a media move user 0 submits.
+fn rf_grants(mut pl: RdPlace, take signed: (Bytes, Bytes)) -> Result[String, RdErr] waits {
+    let (take a, take b) = take signed
+    let mut steps: List[RfStep] = list.new()
+    list.push(mut steps, ByDirectory(Genesis(take a, take b)))
+    list.push(mut steps, ByDirectory(MovePatch))
+    list.push(mut steps, ByUser(0, MoveSubmit))
+    let mut got = rf_steps(mut pl, take steps)?
+    if string.byte_len(got.said) > 0 {
+        return Ok(replace(mut got.said, string.new()))
+    }
+    let mut landing: List[RfStep] = list.new()
+    list.push(mut landing, ByDirectory(MoveLand(got.n)))
+    let mut landed = rf_steps(mut pl, take landing)?
+    Ok(replace(mut landed.said, string.new()))
 }
 
 /// RFC 8032 §7.1 TEST 1: the private key (its seed in an RFC 8410 PKCS#8 envelope) and the
@@ -1905,11 +2236,6 @@ fn rf_stranger() -> iface.Uid {
     iface.Uid(ulid: string.from("01HZZZZZZZZZZZZZZZZZZZZZZC"))
 }
 
-/// The call of a user who was never admitted.
-fn rf_stranger_as(o: Owner) -> Principal in o {
-    principal(o, ra_user(rf_stranger().ulid))
-}
-
 /// A media request names the repository path, as upstream's media routes do.
 fn rf_ask(take uid: iface.Uid, path: String, take verb: iface.MediaVerb) -> iface.MediaAsk {
     let mut full = string.from("static/uploads/")
@@ -1961,11 +2287,9 @@ fn rf_queues(effects: List[iface.RepoEffect]) -> (u64, u64, u64) {
     (syncs, lists, other)
 }
 
-/// Genesis, `identify`, `keys` and `authorize_media`.
-fn rf_grants(mut tx: store.Tx, t: RdSimTables, o: Owner, signed: (Bytes, Bytes)) -> Result[String,
-    Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+/// Genesis, `identify`, `keys` and `authorize_media`, as the Directory.
+fn rf_genesis(mut tx: store.Tx, t: RdSimTables, d: Directory, signed: (Bytes, Bytes)) -> Result[
+    String, Fault] {
     let first = rf_setup(mut tx, t, d)?
     let q = rf_queues(first)
     if q.0 != 1 || q.1 != 1 || q.2 != 0 {
@@ -2078,23 +2402,24 @@ fn rf_grants(mut tx: store.Tx, t: RdSimTables, o: Owner, signed: (Bytes, Bytes))
         Error(Refused(PermissionDenied(_))) => {},
         _ => return Ok("a key the Repo rotated away still signed the next key set"),
     }
-    rf_media_move(mut tx, t, o)
+    Ok(string.new())
 }
 
 /// A committed media move: the mirror holds the image as a node with no text, and the node
 /// moves to the new path with its blob. As in Git's tree, the folder it lands in is listed and
 /// the folder it emptied is not.
-fn rf_media_move(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] {
-    // Hirsel gap: a proof anchored to a temporary Principal checks but fails emit (dropped while used).
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+fn rf_move_patch(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let mut items: List[iface.MirrorItem] = list.new()
     list.push(mut items, rf_node("static/uploads/old/a.png", 60, 4096))
     rf_patch(mut tx, t, d, RF_T, 60, None, take items)?
+    Ok(string.new())
+}
+
+/// User 0 submits the move; a change to a path the proof was not decided for is refused.
+fn rf_move_submit(mut tx: store.Tx, t: RdSimTables, up: Principal) -> Result[RfSaid, Fault] {
     let mut files: List[NewFile] = list.new()
     list.push(mut files, NewFile(path: "static/uploads/new/b.png", base: Some(rd_sha_n(60)),
         change: MoveFrom("static/uploads/old/a.png")))
-    let up = rd_as(o, 0)
     let g = rd_allowed(tx, t, up, RF_T, MediaMove("uploads", "static/uploads/old/a.png",
         "static/uploads/new/b.png"))?
     // A proof names the paths it was decided for: a change to any other path is refused.
@@ -2104,10 +2429,15 @@ fn rf_media_move(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, F
     match submit(mut tx, t.k, RF_T, g, NewOp(kind: MediaMove, message: string.from("Move"),
         files: take stray)) {
         Error(Refused(PermissionDenied(_))) => {},
-        _ => return Ok("a change to a path its proof was not decided for was submitted"),
+        _ => return Ok(rf_said("a change to a path its proof was not decided for was submitted")),
     }
     let op = submit(mut tx, t.k, RF_T, g, NewOp(kind: MediaMove, message: string.from("Move"),
         files: take files))?
+    Ok(RfSaid(said: string.new(), n: op.reply.n))
+}
+
+/// The executor hands out the move `op` and lands it.
+fn rf_move_land(mut tx: store.Tx, t: RdSimTables, d: Directory, op: u64) -> Result[String, Fault] {
     let mut tries: u64 = 0
     while tries < 8 {
         tries += 1
@@ -2125,7 +2455,7 @@ fn rf_media_move(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, F
             complete(mut tx, t.k, d, RF_T, take lease, Done, json_fields)?
             continue
         }
-        if id.n != op.reply.n {
+        if id.n != op {
             return Ok("a claim handed out another op than the media move")
         }
         let mut landed: List[iface.FileSha] = list.new()
@@ -2196,13 +2526,12 @@ fn rf_keys(runs: List[ActionRunItem]) -> String {
     take out
 }
 
-fn rf_run(mut tx: store.Tx, t: RdSimTables, o: Owner, now: u64, key: String, action: String,
+fn rf_run(mut tx: store.Tx, t: RdSimTables, up: Principal, now: u64, key: String, action: String,
     workflow: String, on: Option[String]) -> Result[(), Fault] {
     let kind: iface.ContextKind = match on {
         Some(_) => Collection,
         None => Repository,
     }
-    let up = rd_as(o, 0)
     let g = rd_allowed(tx, t, up, now, Run(string.from(action)))?
     let _ = action_run(mut tx, t.k, now, g, iface.ActionAsk(run_key: string.from(key),
         workflow: string.from(workflow), ref_name: rd_branch(), context: iface.ActionContext(
@@ -2284,22 +2613,39 @@ fn rf_run_is(tx: store.Tx, t: RdSimTables, key: String, id: Option[u64], status:
 
 /// The feed: an uploaded media file once, the runs of configured actions, one cursor over both;
 /// the intake of `workflow_run`; an entry's `commit_ms`.
-fn rf_feed(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+fn rf_feed(mut pl: RdPlace) -> Result[String, RdErr] waits {
+    let mut steps: List[RfStep] = list.new()
+    list.push(mut steps, ByDirectory(FeedSetup))
+    list.push(mut steps, ByUser(0, Started(RF_T + 20, "r1", "deploy", "deploy.yml", None)))
+    list.push(mut steps, ByUser(0, Started(RF_T + 30, "r2", "rebuild", "rebuild.yml", Some(
+        "posts"))))
+    list.push(mut steps, ByDirectory(Defined(23, true)))
+    list.push(mut steps, ByUser(0, Started(RF_T + 40, "r3", "retired", "retired.yml", None)))
+    list.push(mut steps, ByDirectory(Defined(24, false)))
+    list.push(mut steps, ByUser(0, FeedActivity))
+    list.push(mut steps, ByUser(1, FeedRuns))
+    list.push(mut steps, ByUser(0, Started(RF_T + 45, "r4", "deploy", "deploy.yml", None)))
+    list.push(mut steps, ByUser(1, FeedStatuses))
+    list.push(mut steps, ByUser(2, StrangerRuns))
+    list.push(mut steps, ByDirectory(FeedIngest))
+    let mut got = rf_steps(mut pl, take steps)?
+    Ok(replace(mut got.said, string.new()))
+}
+
+fn rf_feed_setup(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let _ = rf_setup(mut tx, t, d)?
     for _ in 0u64 .. 2 {
         let mut items: List[iface.MirrorItem] = list.new()
         list.push(mut items, rf_node("static/uploads/ete-photo.png", 32, 3))
         rf_patch(mut tx, t, d, RF_T + 10, 31, Some(rd_uid_of(0)), take items)?
     }
-    rf_run(mut tx, t, o, RF_T + 20, "r1", "deploy", "deploy.yml", None)?
-    rf_run(mut tx, t, o, RF_T + 30, "r2", "rebuild", "rebuild.yml", Some("posts"))?
-    rf_define(mut tx, t, d, 23, true)?
-    rf_run(mut tx, t, o, RF_T + 40, "r3", "retired", "retired.yml", None)?
-    rf_define(mut tx, t, d, 24, false)?
+    Ok(string.new())
+}
+
+/// The feed and its pages, as user 0.
+fn rf_feed_activity(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
     let image: u64 = 65536
-    let all = activity_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), None, 50)?
+    let all = activity_view(tx, t.k, image, RF_T + 50, up, rd_branch(), None, 50)?
     let mut tags: List[u64] = list.new()
     for item in all {
         let tag = rf_row_tag(item)
@@ -2319,7 +2665,7 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] 
     let mut before: Option[(u64, u64)] = None
     let mut paged: List[u64] = list.new()
     for _ in 0u64 .. 8 {
-        let page = activity_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), before, 1)?
+        let page = activity_view(tx, t.k, image, RF_T + 50, up, rd_branch(), before, 1)?
         if list.len(page) != 1 {
             break
         }
@@ -2332,10 +2678,15 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] 
     if list.len(paged) != 3 || paged[0] != 2 || paged[1] != 3 || paged[2] != 1 {
         return Ok("paging the feed one row at a time skipped or repeated a run or the upload")
     }
+    Ok(string.new())
+}
+
+/// The runs views, as user 1.
+fn rf_feed_runs(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
     // The runs views: every run of the branch for the repository, a collection's own for the
     // collection, and the newest run of each action the config still defines.
-    let every = action_runs_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(), rf_context(
-        None))?
+    let every = action_runs_view(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_context(None))?
     if rf_keys(every) != "r3 r2 r1" {
         return Ok("the repository's runs are not all three, newest first")
     }
@@ -2345,21 +2696,33 @@ fn rf_feed(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] 
     if !t_named {
         return Ok("a run does not carry who started it and the inputs they gave")
     }
-    let of_posts = action_runs_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(), rf_context(
-        Some("posts")))?
+    let of_posts = action_runs_view(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_context(Some(
+        "posts")))?
     if rf_keys(of_posts) != "r2" {
         return Ok("a collection's runs are not the one run started on it")
     }
-    rf_run(mut tx, t, o, RF_T + 45, "r4", "deploy", "deploy.yml", None)?
-    let latest = action_statuses(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(), rf_context(
-        None))?
+    Ok(string.new())
+}
+
+fn rf_feed_statuses(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    let latest = action_statuses(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_context(None))?
     if rf_keys(latest) != "r4 r2" {
         return Ok("the statuses are not the newest run of each action the config defines")
     }
-    if let Ok(_) = action_runs_view(tx, t.k, image, RF_T + 50, rf_stranger_as(o), rd_branch(),
-        rf_context(None)) {
+    Ok(string.new())
+}
+
+fn rf_stranger_runs(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    if let Ok(_) = action_runs_view(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_context(None)) {
         return Ok("a user who was never admitted read the runs")
     }
+    Ok(string.new())
+}
+
+/// The intake of `workflow_run` and of a push, as the Directory.
+fn rf_feed_ingest(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     // A run event binds the waiting run of its own workflow, and an older event changes nothing.
     let _ = ingest_event(mut tx, t.k, d, RF_T + 60, "d1", rf_run_event(900, "deploy.yml",
         InProgress, None, RF_T + 60))?
@@ -2394,13 +2757,32 @@ fn rf_entry(path: String) -> iface.EntryId {
 }
 
 /// `translations` and `overview`.
-fn rf_views(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+fn rf_views(mut pl: RdPlace) -> Result[String, RdErr] waits {
+    let mut steps: List[RfStep] = list.new()
+    list.push(mut steps, ByDirectory(ViewsSetup))
+    list.push(mut steps, ByUser(1, Siblings))
+    list.push(mut steps, ByUser(2, StrangerSiblings))
+    // The caller's own draft, titled from what they typed, and their own visits, newest first.
+    list.push(mut steps, ByUser(0, Typed(RF_T + 10, "posts", "posts/hello.json", rf_text(
+        "{\"title\":\"Typed\"}"))))
+    list.push(mut steps, ByUser(0, Visited(RF_T + 20, "posts/hello.fr.json", "Bonjour")))
+    list.push(mut steps, ByUser(0, Visited(RF_T + 30, "posts/hello.json", "Hello")))
+    list.push(mut steps, ByUser(1, Visited(RF_T + 40, "posts/hello.json", "Theirs")))
+    list.push(mut steps, ByUser(0, OverviewMine))
+    list.push(mut steps, ByUser(1, OverviewTheirs))
+    let mut got = rf_steps(mut pl, take steps)?
+    Ok(replace(mut got.said, string.new()))
+}
+
+fn rf_views_setup(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let _ = rf_setup(mut tx, t, d)?
-    let reader = rd_as(o, 1)
-    let w = rd_who(tx, t, reader)?
     rf_file(mut tx, t, d, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
+    Ok(string.new())
+}
+
+/// A post's siblings asked from either file, and refused when they do not fit, as user 1.
+fn rf_siblings(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let _ = rd_who(tx, t, up)?
     let image: u64 = 65536
     for asked in 0u64 .. 2 {
         let from = if asked == 0 {
@@ -2408,7 +2790,7 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
         } else {
             "posts/hello.fr.json"
         }
-        let got = translations(tx, t.k, image, RF_T, rd_as(o, 1), rd_branch(), rf_entry(from))?
+        let got = translations(tx, t.k, image, RF_T, up, rd_branch(), rf_entry(from))?
         if list.len(got) != 2 || got[0].locale != "en" || got[0].path != "posts/hello.json" ||
             !rf_sha_is(Some(clone(got[0].sha)), 21) || got[1].locale != "fr" || got[1].path !=
             "posts/hello.fr.json" || !rf_sha_is(Some(clone(got[1].sha)), 22) {
@@ -2416,25 +2798,24 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
                 "the siblings of a post are not its English and French files, asked from either")
         }
     }
-    if let Ok(_) = translations(tx, t.k, image, RF_T, rf_stranger_as(o), rd_branch(), rf_entry(
+    if let Ok(_) = translations(tx, t.k, 80, RF_T, up, rd_branch(), rf_entry("posts/hello.json")) {
+        return Ok("siblings that do not fit the frame were answered instead of refused")
+    }
+    Ok(string.new())
+}
+
+fn rf_stranger_siblings(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    if let Ok(_) = translations(tx, t.k, image, RF_T, up, rd_branch(), rf_entry(
         "posts/hello.json")) {
         return Ok("a user who was never admitted read an entry's siblings")
     }
-    if let Ok(_) = translations(tx, t.k, 80, RF_T, rd_as(o, 1), rd_branch(), rf_entry(
-        "posts/hello.json")) {
-        return Ok("siblings that do not fit the frame were answered instead of refused")
-    }
-    // The caller's own draft, titled from what they typed, and their own visits, newest first.
-    let _ = draft_put(mut tx, t.k, RF_T + 10, rd_as(o, 0), DraftAt(branch: rd_branch(),
-        entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
-        "{\"title\":\"Typed\"}")))?
-    visit_put(mut tx, t.k, RF_T + 20, rd_as(o, 0), rd_branch(), rf_entry("posts/hello.fr.json"),
-        "Bonjour")?
-    visit_put(mut tx, t.k, RF_T + 30, rd_as(o, 0), rd_branch(), rf_entry("posts/hello.json"),
-        "Hello")?
-    visit_put(mut tx, t.k, RF_T + 40, rd_as(o, 1), rd_branch(), rf_entry("posts/hello.json"),
-        "Theirs")?
-    let mine = overview(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), json_fields)?
+    Ok(string.new())
+}
+
+fn rf_overview_mine(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    let mine = overview(tx, t.k, image, RF_T + 50, up, rd_branch(), json_fields)?
     let drafted = list.len(mine.drafts) == 1 && mine.drafts[0].title == Some(string.from(
         "Typed")) && mine.drafts[0].updated_ms == RF_T + 10
     if !drafted {
@@ -2444,7 +2825,12 @@ fn rf_views(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
         mine.visits[1].title != Some(string.from("Bonjour")) {
         return Ok("the overview's visits are not the caller's own, newest first")
     }
-    let theirs = overview(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(), json_fields)?
+    Ok(string.new())
+}
+
+fn rf_overview_theirs(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    let theirs = overview(tx, t.k, image, RF_T + 50, up, rd_branch(), json_fields)?
     if list.len(theirs.drafts) != 0 || list.len(theirs.visits) != 1 {
         return Ok("the overview showed one user another user's draft or visits")
     }
@@ -2457,20 +2843,51 @@ fn rf_about(tx: store.Tx, t: RdSimTables, p: Principal, name: String, tongue: Op
 }
 
 /// `entry.read`, `file` and `shell`.
-fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+fn rf_reads(mut pl: RdPlace) -> Result[String, RdErr] waits {
+    let mut steps: List[RfStep] = list.new()
+    list.push(mut steps, ByDirectory(ReadsSetup))
+    // An entry is the mirror's file and the caller's own draft of it.
+    list.push(mut steps, ByUser(0, Typed(RF_T + 10, "posts", "posts/hello.json", rf_text(
+        "{\"title\":\"Typed\"}"))))
+    list.push(mut steps, ByUser(0, EntryMine))
+    list.push(mut steps, ByUser(1, EntryTheirs))
+    // 4000 typed bytes beside a 19-byte file do not fit an image of 2000.
+    let mut long = string.new()
+    for _ in 0u64 .. 400 {
+        string.push(mut long, "0123456789")
+    }
+    list.push(mut steps, ByUser(1, Typed(RF_T + 20, "posts", "posts/hello.fr.json", rf_text(long))))
+    list.push(mut steps, ByUser(1, EntryTooLarge))
+    // User 1 becomes a member who may only upload new files and run `rebuild`.
+    list.push(mut steps, ByDirectory(Delegated))
+    list.push(mut steps, ByUser(1, ShellMember))
+    list.push(mut steps, ByUser(0, ShellManager))
+    // Reading is not a role's to withhold. A fixed file is read in the locale asked.
+    list.push(mut steps, ByUser(1, Abouts))
+    // A translation of a fixed file is drafted as the entry at its own path, never as the file.
+    list.push(mut steps, ByUser(1, Typed(RF_T + 30, "about", "about.fr.json", rf_text(
+        "{\"title\":\"Tape\"}"))))
+    list.push(mut steps, ByUser(1, AboutDrafted))
+    list.push(mut steps, ByUser(2, StrangerAbout))
+    // Without `create`, a file the mirror does not hold is refused as upstream's editor refused
+    // it, not opened empty to be created on save; a file it holds still reads.
+    list.push(mut steps, ByDirectory(Barring))
+    list.push(mut steps, ByUser(1, Barred))
+    let mut got = rf_steps(mut pl, take steps)?
+    Ok(replace(mut got.said, string.new()))
+}
+
+fn rf_reads_setup(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let _ = rf_setup(mut tx, t, d)?
     rf_file(mut tx, t, d, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
     rf_file(mut tx, t, d, RF_T, "about.json", 30, "{\"title\":\"About\"}")?
     rf_file(mut tx, t, d, RF_T, "about.fr.json", 31, "{\"title\":\"A propos\"}")?
+    Ok(string.new())
+}
+
+fn rf_entry_mine(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
     let image: u64 = 65536
-    // An entry is the mirror's file and the caller's own draft of it.
-    let _ = draft_put(mut tx, t.k, RF_T + 10, rd_as(o, 0), DraftAt(branch: rd_branch(),
-        entry: rf_entry("posts/hello.json"), path: None), 0, Whole(rf_text(
-        "{\"title\":\"Typed\"}")))?
-    let mine = entry_view(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch(), rf_entry(
-        "posts/hello.json"))?
+    let mine = entry_view(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_entry("posts/hello.json"))?
     let typed = match view mine.draft {
         Some(held) => rd_joined(held.local) == rf_text("{\"title\":\"Typed\"}"),
         None => false,
@@ -2479,24 +2896,28 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
         rf_text("{\"title\":\"Hello\"}") || !typed {
         return Ok("an entry is not read as its mirrored file with the text the caller typed")
     }
-    let theirs = entry_view(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch(), rf_entry(
+    Ok(string.new())
+}
+
+fn rf_entry_theirs(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let image: u64 = 65536
+    let theirs = entry_view(tx, t.k, image, RF_T + 50, up, rd_branch(), rf_entry(
         "posts/hello.json"))?
     if let Some(_) = view theirs.draft {
         return Ok("an entry was read with another user's draft")
     }
-    // 4000 typed bytes beside a 19-byte file do not fit an image of 2000.
-    let mut long = string.new()
-    for _ in 0u64 .. 400 {
-        string.push(mut long, "0123456789")
-    }
-    let _ = draft_put(mut tx, t.k, RF_T + 20, rd_as(o, 1), DraftAt(branch: rd_branch(),
-        entry: rf_entry("posts/hello.fr.json"), path: None), 0, Whole(rf_text(long)))?
-    match entry_view(tx, t.k, 2000, RF_T + 50, rd_as(o, 1), rd_branch(), rf_entry(
-        "posts/hello.fr.json")) {
+    Ok(string.new())
+}
+
+fn rf_entry_too_large(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    match entry_view(tx, t.k, 2000, RF_T + 50, up, rd_branch(), rf_entry("posts/hello.fr.json")) {
         Error(Refused(TooLarge(_))) => {},
         _ => return Ok("an entry whose draft does not fit the frame was not refused as too large"),
     }
-    // User 1 becomes a member who may only upload new files and run `rebuild`.
+    Ok(string.new())
+}
+
+fn rf_delegated(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let mut delegated: List[String] = list.new()
     list.push(mut delegated, "rebuild")
     let _ = rd_sto(collab_remove(mut tx, t.k, d, iface.DirOp(ulid: "reads-out"), rd_email_of(1),
@@ -2508,20 +2929,36 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
         media: iface.MediaOps(write: true, replace: false, rename: false, delete: false),
         actions: take delegated)))
     let _ = rd_sto(collab_put(mut tx, t.k, d, iface.DirOp(ulid: "reads-in"), take items, RF_T))?
-    let member = shell(tx, t.k, image, RF_T + 50, rd_as(o, 1), rd_branch())?
-    let manager = shell(tx, t.k, image, RF_T + 50, rd_as(o, 0), rd_branch())?
+    Ok(string.new())
+}
+
+/// The shell of user 1, a member who may only upload new files and run `rebuild`.
+fn rf_shell_member(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let member = shell(tx, t.k, 65536, RF_T + 50, up, rd_branch())?
     let uploads_only = !member.permissions.manage && member.permissions.media.write &&
         !member.permissions.media.replace && !member.permissions.entry.update && rd_join(
         member.permissions.runnable, " ") == "rebuild"
+    if !uploads_only {
+        return Ok("the shell does not report the capability set of the caller's own role")
+    }
+    Ok(string.new())
+}
+
+/// The shell of user 0, who manages the repository.
+fn rf_shell_manager(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let manager = shell(tx, t.k, 65536, RF_T + 50, up, rd_branch())?
     let everything = manager.permissions.manage && manager.permissions.media.replace &&
         manager.permissions.entry.update && rd_join(manager.permissions.runnable, " ") ==
         "deploy rebuild"
-    if !uploads_only || !everything {
+    if !everything {
         return Ok("the shell does not report the capability set of the caller's own role")
     }
-    // Reading is not a role's to withhold. A fixed file is read in the locale asked.
-    let about = rf_about(tx, t, rd_as(o, 1), "about", None)?
-    let french = rf_about(tx, t, rd_as(o, 1), "about", Some("fr"))?
+    Ok(string.new())
+}
+
+fn rf_abouts(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let about = rf_about(tx, t, up, "about", None)?
+    let french = rf_about(tx, t, up, "about", Some("fr"))?
     if about.path != "about.json" || !rf_sha_is(clone(about.sha), 30) || french.path !=
         "about.fr.json" || !rf_sha_is(clone(french.sha), 31) || rd_joined(french.text) != rf_text(
         "{\"title\":\"A propos\"}") {
@@ -2538,12 +2975,12 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
     if !default_id || !locale_id {
         return Ok("a fixed file's view does not name the id its locale is drafted under")
     }
-    // A translation of a fixed file is drafted as the entry at its own path, never as the file.
-    let _ = draft_put(mut tx, t.k, RF_T + 30, rd_as(o, 1), DraftAt(branch: rd_branch(),
-        entry: Entry("about", "about.fr.json"), path: None), 0, Whole(rf_text(
-        "{\"title\":\"Tape\"}")))?
-    let drafted = rf_about(tx, t, rd_as(o, 1), "about", Some("fr"))?
-    let plain = rf_about(tx, t, rd_as(o, 1), "about", None)?
+    Ok(string.new())
+}
+
+fn rf_about_drafted(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let drafted = rf_about(tx, t, up, "about", Some("fr"))?
+    let plain = rf_about(tx, t, up, "about", None)?
     let in_french = match view drafted.draft {
         Some(held) => rd_joined(held.local) == rf_text("{\"title\":\"Tape\"}"),
         None => false,
@@ -2555,7 +2992,7 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
     if !in_french || in_default {
         return Ok("the draft of one locale of a fixed file is not that locale's alone")
     }
-    let german = rf_about(tx, t, rd_as(o, 1), "about", Some("de"))?
+    let german = rf_about(tx, t, up, "about", Some("de"))?
     let absent = match view german.sha {
         Some(_) => false,
         None => list.len(german.text) == 0,
@@ -2563,26 +3000,36 @@ fn rf_reads(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault]
     if german.path != "about.de.json" || !absent {
         return Ok("a locale with no file yet was read as another locale's file")
     }
-    if let Ok(_) = rf_about(tx, t, rd_as(o, 1), "about", Some("xx")) {
+    if let Ok(_) = rf_about(tx, t, up, "about", Some("xx")) {
         return Ok("a fixed file was read in a locale it does not configure")
     }
-    if let Ok(_) = rf_about(tx, t, rd_as(o, 1), "posts", None) {
+    if let Ok(_) = rf_about(tx, t, up, "posts", None) {
         return Ok("a collection was read as a fixed file")
     }
-    if let Ok(_) = rf_about(tx, t, rf_stranger_as(o), "about", None) {
+    Ok(string.new())
+}
+
+fn rf_stranger_about(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    if let Ok(_) = rf_about(tx, t, up, "about", None) {
         return Ok("a user who was never admitted read a fixed file")
     }
-    // Without `create`, a file the mirror does not hold is refused as upstream's editor refused
-    // it, not opened empty to be created on save; a file it holds still reads.
+    Ok(string.new())
+}
+
+fn rf_barring(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     rf_file(mut tx, t, d, RF_T + 40, ".pages.yml", 40, "content: [about]")?
     let _ = config_put(mut tx, t.k, d, RF_T + 40, iface.ConfigPut(branch: rd_branch(),
         sha: rd_sha_n(40), config: Some(rf_config_of(false)), errors: list.new()), json_fields)?
-    let barred = match rf_about(tx, t, rd_as(o, 1), "about", Some("de")) {
+    Ok(string.new())
+}
+
+fn rf_barred(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let barred = match rf_about(tx, t, up, "about", Some("de")) {
         Error(Refused(Invalid(why))) => why ==
             "This file does not exist and creating it is disabled",
         _ => false,
     }
-    if !barred || !rf_sha_is(clone(rf_about(tx, t, rd_as(o, 1), "about", None)?.sha), 30) {
+    if !barred || !rf_sha_is(clone(rf_about(tx, t, up, "about", None)?.sha), 30) {
         return Ok("a fixed file that may not be created was not refused only while it is absent")
     }
     Ok(string.new())
@@ -2645,9 +3092,8 @@ fn rf_media_of(tx: store.Tx, t: RdSimTables, w: Who, search: String, sort: Strin
     Ok(take out)
 }
 
-fn rf_plan(tx: store.Tx, t: RdSimTables, o: Owner, to: String) -> Result[String, Fault] {
-    let steps = rename_plan(tx, t.k, RF_T, rd_as(o, 1), rd_branch(), "posts", "posts/hello.json",
-        to)?
+fn rf_plan(tx: store.Tx, t: RdSimTables, up: Principal, to: String) -> Result[String, Fault] {
+    let steps = rename_plan(tx, t.k, RF_T, up, rd_branch(), "posts", "posts/hello.json", to)?
     let mut out = string.new()
     for step in steps {
         if string.byte_len(out) > 0 {
@@ -2660,12 +3106,18 @@ fn rf_plan(tx: store.Tx, t: RdSimTables, o: Owner, to: String) -> Result[String,
     Ok(take out)
 }
 
-fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fault] {
-    let dp = principal(o, ra_directory())
-    let d = ra_dir(dp)
+fn rf_listings(mut pl: RdPlace) -> Result[String, RdErr] waits {
+    let mut steps: List[RfStep] = list.new()
+    list.push(mut steps, ByDirectory(ListingsSetup))
+    list.push(mut steps, ByUser(1, Lists))
+    list.push(mut steps, ByDirectory(Resynced))
+    list.push(mut steps, ByUser(1, Cached))
+    let mut got = rf_steps(mut pl, take steps)?
+    Ok(replace(mut got.said, string.new()))
+}
+
+fn rf_listings_setup(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     let _ = rf_setup(mut tx, t, d)?
-    let reader = rd_as(o, 1)
-    let w = rd_who(tx, t, reader)?
     rf_file(mut tx, t, d, RF_T, "posts/hello.fr.json", 22, "{\"title\":\"Bonjour\"}")?
     rf_file(mut tx, t, d, RF_T, "posts/other.json", 23, "{\"title\":\"Other\"}")?
     let mut pics: List[iface.MirrorItem] = list.new()
@@ -2673,6 +3125,12 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fau
     list.push(mut pics, rf_node("static/uploads/b-small.png", 25, 10))
     list.push(mut pics, rf_node("static/uploads/notes.txt", 27, 5))
     rf_patch(mut tx, t, d, RF_T, 26, None, take pics)?
+    Ok(string.new())
+}
+
+/// Listings, rename plans, references and the cache status, as user 1.
+fn rf_lists(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let w = rd_who(tx, t, up)?
     // One locale to a listing: the unmarked files are the default's.
     if rf_posts(tx, t, w, None)? != "posts/hello.json posts/other.json" {
         return Ok("the default listing of a translated collection is not its unmarked files")
@@ -2684,26 +3142,28 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fau
         return Ok("a locale with no files listed another locale's")
     }
     // A rename takes the existing translations along and stays in its locale.
-    if rf_plan(tx, t, o, "posts/hi.json")? !=
+    if rf_plan(tx, t, up, "posts/hi.json")? !=
         "posts/hello.json>posts/hi.json posts/hello.fr.json>posts/hi.fr.json" {
         return Ok("a rename plan is not the entry and then its French file under the new name")
     }
-    if let Ok(_) = rf_plan(tx, t, o, "posts/hi.fr.json") {
+    if let Ok(_) = rf_plan(tx, t, up, "posts/hi.fr.json") {
         return Ok("a rename plan moved the English file onto a French path")
     }
     // Media by size and by name, and a search by name whatever the letter case.
     let small = "static/uploads/b-small.png"
     let big = "static/uploads/a-big.png"
-    let mut up = string.from(small)
-    string.push(mut up, " ")
-    string.push(mut up, big)
+    let mut smallest = string.from(small)
+    string.push(mut smallest, " ")
+    string.push(mut smallest, big)
     let mut down = string.from(big)
     string.push(mut down, " ")
     string.push(mut down, small)
-    if rf_media(tx, t, w, "", "size", Asc)? != up || rf_media(tx, t, w, "", "size", Desc)? != down {
+    if rf_media(tx, t, w, "", "size", Asc)? != smallest || rf_media(tx, t, w, "", "size", Desc)? !=
+        down {
         return Ok("media sorted by size is not smallest first, or largest first when descending")
     }
-    if rf_media(tx, t, w, "", "", Asc)? != down || rf_media(tx, t, w, "", "name", Desc)? != up {
+    if rf_media(tx, t, w, "", "", Asc)? != down || rf_media(tx, t, w, "", "name", Desc)? !=
+        smallest {
         return Ok("media sorted by name is not in path order, or its reverse when descending")
     }
     if rf_media(tx, t, w, "BIG", "", Asc)? != big {
@@ -2747,6 +3207,10 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fau
         held.items[1].sha)), 21) {
         return Ok("a cache search did not list exactly the two files whose path contains it")
     }
+    Ok(string.new())
+}
+
+fn rf_resynced(mut tx: store.Tx, t: RdSimTables, d: Directory) -> Result[String, Fault] {
     // A sync of the same six files sealed at commit 27: each cached file names it.
     let mut same: List[iface.MirrorItem] = list.new()
     list.push(mut same, rf_node(".pages.yml", 20, string.byte_len("content: []")))
@@ -2759,6 +3223,11 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fau
     let _ = apply_batch(mut tx, t.k, d, RF_T, iface.MirrorBatch(branch: rd_branch(),
         target: rd_sha_n(27), seq: 0, mode: Stage, by: None, items: take same), json_fields)?
     let _ = mirror_seal(mut tx, t.k, d, RF_T, rd_branch(), rd_sha_n(27), json_fields)?
+    Ok(string.new())
+}
+
+fn rf_cached(tx: store.Tx, t: RdSimTables, up: Principal) -> Result[String, Fault] {
+    let w = rd_who(tx, t, up)?
     let read = cache_status(tx, t.k, w, 131072, rd_branch(), "", 0, 10)?
     if read.files != 6 || list.len(read.items) != 6 {
         return Ok("a sync of the files the mirror held changed what it holds")
@@ -2771,57 +3240,49 @@ fn rf_listings(mut tx: store.Tx, t: RdSimTables, o: Owner) -> Result[String, Fau
     Ok(string.new())
 }
 
-fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] waits {
-    let mut db = store.memory(c, r, store.writer_opening(Memory, 67108864,
-        store.default_settings())) ?=> |_| string.from("harness: no memory store")
-    let t = store.bind_declaration(mut db, Migrate, rd_schema) ?=> |_| string.from(
-        "harness: schema refused")
+fn rf_case(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry, part: u64,
+    law: String) -> Result[(), String] waits {
     let signed = if part == 0 {
         (rf_sign_keys(r, 1), rf_sign_keys(r, 2))
     } else {
         (list.new(), list.new())
     }
-    let env = RfEnv(t: take t, part: part, signed: take signed)
-    let outcome = as_owner(mut db, None, take env, fn(mut tx: store.Tx, o: Owner, e: RfEnv) ->
-        Result[String, Fault] {
-        if e.part == 0 {
-            rf_grants(mut tx, e.t, o, clone(e.signed))
-        } else if e.part == 1 {
-            rf_feed(mut tx, e.t, o)
-        } else if e.part == 3 {
-            rf_listings(mut tx, e.t, o)
-        } else if e.part == 4 {
-            rf_reads(mut tx, e.t, o)
-        } else {
-            rf_views(mut tx, e.t, o)
-        }
-    }) ?=> |_| string.from("harness: store.run failed")
-    match take outcome {
-        Committed(t_done) => if string.byte_len(t_done.value) == 0 {
+    let mut pl = rd_open(c, r, tasks, net, telemetry)
+    let got = if part == 0 {
+        rf_grants(mut pl, take signed)
+    } else if part == 1 {
+        rf_feed(mut pl)
+    } else if part == 3 {
+        rf_listings(mut pl)
+    } else if part == 4 {
+        rf_reads(mut pl)
+    } else {
+        rf_views(mut pl)
+    }
+    rd_close(take pl)
+    match take got {
+        Ok(said) => if string.byte_len(said) == 0 {
             Ok(())
         } else {
             let mut m = string.from(law)
             string.push(mut m, ": ")
-            string.push(mut m, t_done.value)
+            string.push(mut m, said)
             Error(take m)
         },
-        Aborted(undone) => match undone.value {
-            Refused(why) => {
-                let mut m = string.from(law)
-                string.push(mut m, ": the kernel refused a call the model allows: ")
-                match why {
-                    PermissionDenied(text) => string.push(mut m, text),
-                    NotFound(text) => string.push(mut m, text),
-                    Invalid(text) => string.push(mut m, text),
-                    Conflict(text) => string.push(mut m, text),
-                    Unavailable(text) => string.push(mut m, text),
-                    _ => string.push_u64(mut m, int.widen(rd_code_of(why))),
-                }
-                Error(take m)
-            },
-            Store(_) => Error(rd_fault(law, "a Store error aborted the case", 0)),
+        Error(Refused(why)) => {
+            let mut m = string.from(law)
+            string.push(mut m, ": the kernel refused a call the model allows: ")
+            match why {
+                PermissionDenied(text) => string.push(mut m, text),
+                NotFound(text) => string.push(mut m, text),
+                Invalid(text) => string.push(mut m, text),
+                Conflict(text) => string.push(mut m, text),
+                Unavailable(text) => string.push(mut m, text),
+                _ => string.push_u64(mut m, int.widen(rd_code_of(why))),
+            }
+            Error(take m)
         },
-        _ => Error(string.from("harness: the store refused a commit")),
+        Error(Store) => Error(rd_fault(law, "a Store error aborted a call of the case", 0)),
     }
 }
 
@@ -2834,8 +3295,9 @@ fn rf_case(c: Clock, r: Random, part: u64, law: String) -> Result[(), String] wa
 /// no current Directory key signed; `submit` takes a change to a path the caller's proof was
 /// not decided for.
 @test
-fn media_grant_follows_policy(c: Clock, r: Random) -> Result[(), String] waits {
-    rf_case(c, r, 0, "media_grant_follows_policy")
+fn media_grant_follows_policy(c: Clock, r: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    Result[(), String] waits {
+    rf_case(c, r, tasks, net, telemetry, 0, "media_grant_follows_policy")
 }
 
 /// Bug: an action run never reaches the feed, or stays in it after its action left the config;
@@ -2843,16 +3305,18 @@ fn media_grant_follows_policy(c: Clock, r: Random) -> Result[(), String] waits {
 /// row; a `workflow_run` event binds another workflow's run or an older event undoes a newer
 /// one; an entry a push changed keeps no commit time.
 @test
-fn feed_shows_runs_and_uploads_once(c: Clock, r: Random) -> Result[(), String] waits {
-    rf_case(c, r, 1, "feed_shows_runs_and_uploads_once")
+fn feed_shows_runs_and_uploads_once(c: Clock, r: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    rf_case(c, r, tasks, net, telemetry, 1, "feed_shows_runs_and_uploads_once")
 }
 
 /// Bug: an entry's siblings depend on which locale's file was asked, miss the unmarked default
 /// file, or are answered to a stranger or cut short by the frame; the overview titles a draft
 /// from the mirror instead of the typed text, or shows one user another's visits.
 @test
-fn siblings_and_overview_are_the_callers(c: Clock, r: Random) -> Result[(), String] waits {
-    rf_case(c, r, 2, "siblings_and_overview_are_the_callers")
+fn siblings_and_overview_are_the_callers(c: Clock, r: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    rf_case(c, r, tasks, net, telemetry, 2, "siblings_and_overview_are_the_callers")
 }
 
 /// Bug: a translated collection lists every locale's files as separate entries; a rename plan
@@ -2860,8 +3324,9 @@ fn siblings_and_overview_are_the_callers(c: Clock, r: Random) -> Result[(), Stri
 /// a reference value finds no entry or the wrong one; the cache status miscounts the mirror or
 /// its search lists files it does not name.
 @test
-fn listings_keep_to_what_was_asked(c: Clock, r: Random) -> Result[(), String] waits {
-    rf_case(c, r, 3, "listings_keep_to_what_was_asked")
+fn listings_keep_to_what_was_asked(c: Clock, r: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    rf_case(c, r, tasks, net, telemetry, 3, "listings_keep_to_what_was_asked")
 }
 
 /// Bug: a fixed file read in its default locale whatever locale was asked, or in a locale it
@@ -2869,8 +3334,9 @@ fn listings_keep_to_what_was_asked(c: Clock, r: Random) -> Result[(), String] wa
 /// because the bound left the draft out; a shell that reports a manager's permissions to a
 /// member, or a member's role that stops them reading.
 @test
-fn editor_reads_keep_to_locale_role_and_frame(c: Clock, r: Random) -> Result[(), String] waits {
-    rf_case(c, r, 4, "editor_reads_keep_to_locale_role_and_frame")
+fn editor_reads_keep_to_locale_role_and_frame(c: Clock, r: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    rf_case(c, r, tasks, net, telemetry, 4, "editor_reads_keep_to_locale_role_and_frame")
 }
 
 fn ai_field(name: String, take input: iface.ActionInput, required: bool, take default: Option[

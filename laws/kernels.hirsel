@@ -403,20 +403,12 @@ fn rk_browser(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, now_ms:
     }
 }
 
-/// The Caller the runner binds for `input`: the Browser's user, else the Directory.
-/// One transaction of a Repo's `db` run as the call of `who`, the way the runner runs a Repo entry.
-pub fn repo_run_as[E: inert, R, A](mut db: store.Db, take who: store.Caller, take env: E, body: fn(
-    mut store.Tx, repo_kernel.Principal, E) -> Result[R, A]) -> Result[store.Outcome[R, A],
-    store.Error] waits {
-    repo_kernel.as_runner(mut db, None, take who, take env, body)
-}
-
-pub fn repo_caller(input: RepoIn) -> store.Caller {
-    let subject = match input {
-        Browser(uid, _) => string.into_bytes(string.from(uid.ulid)),
-        _ => string.into_bytes(string.from(repo_kernel.DIRECTORY)),
+/// The subject of the session `input` is called in: the Browser's user, else the Directory.
+pub fn repo_subject(input: RepoIn) -> String {
+    match input {
+        Browser(uid, _) => string.from(uid.ulid),
+        _ => string.from(repo_kernel.DIRECTORY),
     }
-    store.Caller(issuer: 3u8, subject: take subject)
 }
 
 /// One kernel input under the Caller `p` of `repo_caller(input)`.

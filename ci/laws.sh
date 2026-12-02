@@ -16,7 +16,9 @@ done
 for m in $members; do
     if grep -q 'tests:' "$m/hirsel.hcfg"; then
         echo "== test $m"
-        "$hirsel" test "$m" --locked --test-timeout 300
+        # Hirsel gap: building the laws member's tests needs more than the default 4 GiB
+        # memory guard (HIRSEL_MEMORY_LIMIT; ~6.5 GiB resident at 32 jobs on 09ef229a)
+        HIRSEL_MEMORY_LIMIT=${HIRSEL_MEMORY_LIMIT:-32G} "$hirsel" test "$m" --locked --test-timeout 300
     fi
 done
 

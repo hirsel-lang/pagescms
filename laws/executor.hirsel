@@ -31,9 +31,28 @@ pub type ExecAsk = ToRepo(iface.RepoCall) | ToGitHub(iface.GitHubRequest)
 /// lease runs out.
 pub type ExecStep = Ask(ExecAsk) | Over(bool)
 
-type ExecPhase = OpRow | OpFiles | OpPart | OpHead | OpTree | OpLatest | OpPatch | OpBlob
-    | OpNewTree | OpCommit | OpMove | SyHead | SyTree | SyNodes(u64, u64) | SyBlob | SyText | SySeal
-    | BrPage | BrPut | CfPut | Ending
+type ExecPhase =
+    OpRow
+    | OpFiles
+    | OpPart
+    | OpHead
+    | OpTree
+    | OpLatest
+    | OpPatch
+    | OpBlob
+    | OpNewTree
+    | OpCommit
+    | OpMove
+    | SyHead
+    | SyTree
+    | SyNodes(u64, u64)
+    | SyBlob
+    | SyText
+    | SySeal
+    | BrPage
+    | BrPut
+    | CfPut
+    | Ending
 
 /// A signed-in user's GitHub token, as the Directory holds it.
 pub type ExecUser {

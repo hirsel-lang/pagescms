@@ -100,7 +100,7 @@ fn history(mut tx: store.Tx, t: main.Tables, p: main.Principal, take _a: History
 /// runner's session ceiling; an allowance above that refuses every subscription (`Budget`).
 const VIEW_BYTES: u64 = 1048576u64
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     main.query_as(mut r, code.describe(me), runner.slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
     main.query_as(mut r, code.describe(dashboard), runner.slots(), VIEW_BYTES,

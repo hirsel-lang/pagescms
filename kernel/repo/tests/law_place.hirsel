@@ -1,0 +1,102 @@
+// The laws' Place: a memory Store served by the Runner and reached through `runner.fixture` over
+// the wire, as a browser reaches a Repo. The laws register their bodies with this module's own
+// `transact_unrecovered`, so every Principal a body sees is the one the Place's adapter made from
+// the session's bound Caller; no law can name a Caller it did not sign in as.
+//
+// A credential is the subject itself: a client opened with `DIRECTORY` calls as the Directory and
+// one opened with a uid calls as that user (issuer 3, as the Directory's tokens bind).
+/// What one law's call may spend: the Place's allowance for each registered body.
+const LP_CALL_BYTES: u64 = 8388608
+
+const LP_WITHIN_MS: u64 = 10000
+
+const LP_CALL_MS: u32 = 60000u32
+
+fn lp_bind(_seed: (), credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller],
+    runner.BindRefusal] {
+    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: 3u8, subject: clone(credential)),
+        expires_at_ms: None)))
+}
+
+fn lp_unit[H: shareable + inert + send](_seed: (), _h: H, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn lp_grants[H: shareable + inert + send]() -> runner.Grants[(), H, ()] {
+    let mint: fn((), H, ()) -> Result[(), Capacity] = lp_unit
+    runner.Grants(attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: (),
+        mint: mint, mint_bytes: 4096u64, mint_steps: runner.DEFAULT_STEPS)))
+}
+
+/// The Place of `place` over the tables `schema` declares, on a memory Store.
+fn lp_config[H: shareable + inert + send](place: StaticFn[fn(mut runner.Registry[(), H]) -> Result[
+    (), runner.RegisterError]], schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    clock: Clock, random: Random, tasks: Tasks, net: Net, telemetry: Telemetry) ->
+    runner.PlaceConfig[(), H, ()] {
+    let mut session = runner.wire_defaults(LP_CALL_BYTES, std.http_origin.native_origin())
+    session.n_pool = 67108864u64
+    runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
+        sizes: store.default_settings(), selection: Current(0u64), place: place,
+        n_place: 1048576u64, schema: schema, session: take session, max_sessions: 8u64,
+        proxies: list.new(), publisher_bytes: Some(1048576u64), listen: Network(std.net.localhost(
+        0u16)), net: net, tasks: tasks, clock: clock, random: random, telemetry: telemetry,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(runner.wire(code.describe(
+        lp_bind), 4096u64, runner.DEFAULT_STEPS)), grants: Some(lp_grants()), triggers: None,
+        idle: None, http: None, members: None)
+}
+
+fn lp_start[H: shareable + inert + send](take config: runner.PlaceConfig[(), H, ()]) ->
+    runner.fixture.Fixture waits {
+    match runner.fixture.start(take config, LP_WITHIN_MS) {
+        Ok(take f) => take f,
+        Error(Start(e)) => fail(runner.start_text(e)),
+        Error(Deadline(_)) => fail("harness: start deadline"),
+        Error(Full(_)) => fail("harness: start full"),
+    }
+}
+
+/// A session of the Caller whose subject is `who`.
+fn lp_client(f: runner.fixture.Fixture, who: String) -> runner.fixture.Client waits {
+    match runner.fixture.client(f, runner.client.worker_cost(SocketWorkers), Some(string.into_bytes(
+        string.from(who))), LP_WITHIN_MS) {
+        Ok(take c) => take c,
+        Error(_) => fail("harness: a session of the laws' Place did not open"),
+    }
+}
+
+fn lp_end(take f: runner.fixture.Fixture) waits {
+    let _ = runner.fixture.end(take f, LP_WITHIN_MS)
+}
+
+/// The value one call returned, or the refusal it committed nothing under. A call the Place did
+/// not run to its body's return stops the law.
+fn lp_answer[R, E](take replied: Result[runner.fixture.Replied[Result[R, E]],
+    runner.fixture.CallError]) -> Result[R, E] {
+    let Ok(take delivered) = take replied else {
+        fail("harness: a call to the laws' Place was not delivered")
+    }
+    let mut r = take delivered
+    let abandoned: runner.fixture.Answer[Result[R, E]] = Abandoned
+    match replace(mut r.answer, take abandoned) {
+        Returned(take v) => take v,
+        Failed(Raised(k)) => fail("harness: a law's body raised \(k) in the Place"),
+        Failed(OutOfBytes(_)) => fail("harness: a law's body ran out of bytes in the Place"),
+        Failed(OutOfTime(_)) => fail("harness: a law's body ran out of time in the Place"),
+        Failed(Gone) => fail("harness: the Place went away under a law's body"),
+        Failed(Conflict(why)) => fail("harness: a law's body conflicted in the Place: \(why)"),
+        Failed(ReplyMax(o)) => fail(
+            "harness: a law's reply of \(o.size) bytes exceeded its entry's reply_max, \(o.reply_max)"),
+        Refused(_) => fail("harness: the laws' Place refused a call"),
+        Abandoned => fail("harness: the laws' Place abandoned a call"),
+    }
+}
+
+/// One call of `body`, registered through `transact_unrecovered`, as the client's Caller.
+fn lp_call[H, A: codec, R: codec, E: codec](mut c: runner.fixture.Client, body: StaticFn[fn(
+    mut store.Tx, H, Principal, take A) -> Result[R, E]], take a: A) -> Result[R, E] waits {
+    // Hirsel gap: generic via adapter needs a type-fixing wrapper (LANG-12, Compiler)
+    let run: fn(mut store.Tx, H, store.Caller, take A, StaticFn[fn(mut store.Tx, H, Principal,
+        take A) -> Result[R, E]]) -> Result[R, E] = adapt_transact
+    let callee = runner.fixture.unrecovered_via_entry(body, run)
+    lp_answer(runner.fixture.call(mut c, callee, take a, LP_CALL_MS))
+}

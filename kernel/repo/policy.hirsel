@@ -14,10 +14,17 @@
 /// is the collection's root. `EntryMove(name, from, to)` is a rename or a move.
 /// `Folder(name, parent, folder)` and `MediaFolder(name, parent, folder)` create a folder.
 /// `Run(name)` runs or cancels the configured action `name`.
-pub type Ask: codec + send = Open | Manage | Listing(String, String) | Entry(EntryVerb, String,
-    String) | EntryMove(String, String, String) | Folder(String, String, String) | Media(
-    iface.MediaVerb, String, String) | MediaMove(String, String, String) | MediaFolder(String,
-    String, String) | Run(String)
+pub type Ask: codec + send =
+    Open
+    | Manage
+    | Listing(String, String)
+    | Entry(EntryVerb, String, String)
+    | EntryMove(String, String, String)
+    | Folder(String, String, String)
+    | Media(iface.MediaVerb, String, String)
+    | MediaMove(String, String, String)
+    | MediaFolder(String, String, String)
+    | Run(String)
 
 pub type EntryVerb: codec + send = Look | Create | Update | Delete | History
 
@@ -40,8 +47,17 @@ pub type Can: codec + send = Manager | Member(iface.Role)
 
 /// One thing a capability set holds or lacks. `Manage` is saving `.pages.yml`, the cache and
 /// the collaborators; `Run(name)` is running the configured action `name`.
-pub type Operation: codec + send = Manage | EntryCreate | EntryUpdate | EntryRename | EntryDelete
-    | MediaWrite | MediaReplace | MediaRename | MediaDelete | Run(String)
+pub type Operation: codec + send =
+    Manage
+    | EntryCreate
+    | EntryUpdate
+    | EntryRename
+    | EntryDelete
+    | MediaWrite
+    | MediaReplace
+    | MediaRename
+    | MediaDelete
+    | Run(String)
 
 /// Whether the set holds `op`. Every decision of `decide` and every permission a view reports
 /// is this function's answer.

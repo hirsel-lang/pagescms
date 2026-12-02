@@ -135,12 +135,12 @@ fn tick(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Tick
     Ok(())
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     // The outbox reads answer a whole row, file list or 32 KiB part (iface `RepoReply`), past the
     // runner's 8 KiB default reply bound. 40 KiB fits a part; a bound near `runner.REPLY_CEILING`
     // leaves the session too little room and every view subscription ends.
-    runner.with_reply_max(mut r, 40960u64, scoped fn(mut reg: runner.Registry[jwtbind.Grant,
+    runner.with_reply_max(mut r, 40960u64, scoped fn(mut reg: runner.Registry[jwtbind.PublicGrant,
         main.Tables]) -> Result[(), runner.RegisterError] {
         repo_kernel.transact_unrecovered(mut reg, code.describe(call), 4194304u64,
             runner.DEFAULT_STEPS)

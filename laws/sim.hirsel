@@ -135,7 +135,6 @@ type Place {
     seed: Bytes,
     repo: iface.RepoId,
     key: iface.PlaceKey,
-    t: RepoTables,
     wake_ms: Option[u64],
     /// Until then no call of the Directory reaches this Repo; browsers still do.
     dark_until_ms: u64,
@@ -228,8 +227,10 @@ fn exec_run_of(t: iface.Ticket) -> Option[u64] {
     Some(id)
 }
 
-type Wire = Outward(iface.DirectoryEffect) | Homeward(iface.Ticket, iface.Answer) | Hooked(
-    iface.Event)
+type Wire =
+    Outward(iface.DirectoryEffect)
+    | Homeward(iface.Ticket, iface.Answer)
+    | Hooked(iface.Event)
 
 type Flight {
     at_ms: u64,
@@ -373,8 +374,16 @@ type World {
 /// `Invite(repo, account)`: the repository's owner invites the account's email. `End(repo,
 /// how)`: the owner removes the App (0) or takes the repository out of the installation (1),
 /// or the repository moves to account 0 (2).
-type Act = SignIn(u64) | Open(u64, u64) | AskToken(u64, u64) | Call(u64, u64, bool) | Revoke(u64)
-    | Push(u64) | Dark(u64, u64) | Invite(u64, u64) | End(u64, u64)
+type Act =
+    SignIn(u64)
+    | Open(u64, u64)
+    | AskToken(u64, u64)
+    | Call(u64, u64, bool)
+    | Revoke(u64)
+    | Push(u64)
+    | Dark(u64, u64)
+    | Invite(u64, u64)
+    | End(u64, u64)
 
 type Beat {
     at_ms: u64,
@@ -464,20 +473,147 @@ fn dir_tx(mut tx: store.Tx, e: DirEnv) -> Result[DirOut, PortError] {
     dir_step(mut tx, e.t, e.now_ms, e.input)
 }
 
-type RepoEnv: send {
-    t: RepoTables,
+// ---- The Repo children: each a Place the sim calls in the session of the step's Caller ---------
+/// One Repo step as it crosses the wire: the step and the sim's time.
+type SimIn: codec + send {
     now_ms: u64,
     input: RepoIn
 }
 
-fn repo_tx(mut tx: store.Tx, p: repo_kernel.Principal, e: RepoEnv) -> Result[RepoOut, PortError] {
-    repo_step(mut tx, e.t, p, e.now_ms, e.input)
+/// Why a Repo step committed nothing, as the wire carries it.
+type SimErr: codec + send = Refused(iface.Refusal) | Store | Unlanded(String)
+
+/// The Repo entry of every child, registered with the kernel's own `transact_unrecovered`, so the
+/// Principal each step runs as is the one the Place made from its session's Caller.
+fn sim_repo(mut tx: store.Tx, t: RepoTables, p: repo_kernel.Principal, take e: SimIn) -> Result[
+    RepoOut, SimErr] {
+    Ok(repo_step(mut tx, t, p, e.now_ms, e.input) ?=> sim_err)
 }
 
-fn refusal_of(mut w: World, take why: PortError) -> iface.Refusal {
+/// A kernel step's error as it crosses the wire: a store error is only that one happened.
+fn sim_err(take why: PortError) -> SimErr {
+    match take why {
+        Refused(take r) => Refused(take r),
+        Store(_) => Store,
+        Unlanded(take what) => Unlanded(take what),
+    }
+}
+
+/// A Repo step's reply carries whole files and mirror listings.
+fn sim_place(mut r: runner.Registry[(), RepoTables]) -> Result[(), runner.RegisterError] {
+    runner.with_reply_max(mut r, runner.REPLY_CEILING, sim_entries)
+}
+
+fn sim_entries(mut r: runner.Registry[(), RepoTables]) -> Result[(), runner.RegisterError] {
+    repo_kernel.transact_unrecovered(mut r, code.describe(sim_repo), SIM_CALL_BYTES,
+        runner.DEFAULT_STEPS)
+}
+
+/// The type of the adapter `transact_unrecovered` registers `sim_repo` with. The fixture takes
+/// the adapter only for its types and runs the registration's own, so this is never run.
+// Hirsel gap: generic via adapter needs a type-fixing wrapper (LANG-12, Compiler)
+fn sim_adapter(mut _tx: store.Tx, _t: RepoTables, _c: store.Caller, take _e: SimIn, _f: StaticFn[fn(
+    mut store.Tx, RepoTables, repo_kernel.Principal, take SimIn) -> Result[RepoOut, SimErr]]) ->
+    Result[RepoOut, SimErr] {
+    fail("the type of an adapter is never run")
+}
+
+const SIM_CALL_BYTES: u64 = 8388608
+
+const SIM_WITHIN_MS: u64 = 10000
+
+const SIM_CALL_MS: u32 = 60000u32
+
+/// What the laws grant the sim, for its Repo children's Places.
+pub type SimCaps {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry
+}
+
+/// A Repo child: its Place and a session of each subject that has called it.
+type SimRepo {
+    f: runner.fixture.Fixture,
+    subjects: List[String],
+    sessions: List[runner.fixture.Client]
+}
+
+/// The Repo children, `places[at]` the Place of `w.places[at]`.
+type Repos {
+    caps: SimCaps,
+    places: List[SimRepo]
+}
+
+/// A session's credential is its subject; the Directory's tokens bind issuer 3.
+fn sim_bind(_seed: (), credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller],
+    runner.BindRefusal] {
+    Ok(Named(runner.BoundCaller(caller: store.Caller(issuer: 3u8, subject: clone(credential)),
+        expires_at_ms: None)))
+}
+
+fn sim_unit(_seed: (), _h: RepoTables, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn sim_child(caps: SimCaps) -> SimRepo waits {
+    let mut session = runner.wire_defaults(SIM_CALL_BYTES, std.http_origin.native_origin())
+    session.n_pool = 16777216u64
+    let mint: fn((), RepoTables, ()) -> Result[(), Capacity] = sim_unit
+    let grants: runner.Grants[(), RepoTables, ()] = runner.Grants(attempt: None, call: None,
+        claim: None, bind: Some(runner.Mint(seed: (), mint: mint, mint_bytes: 4096u64,
+        mint_steps: runner.DEFAULT_STEPS)))
+    let config = runner.PlaceConfig(startup: None, backing: runner.memory_backing(),
+        sizes: store.default_settings(), selection: Current(0u64), place: code.describe(sim_place),
+        n_place: 1048576u64, schema: code.describe(repo_declare), session: take session,
+        max_sessions: 8u64, proxies: list.new(), publisher_bytes: Some(1048576u64), listen: Network(
+        std.net.localhost(0u16)), net: caps.net, tasks: caps.tasks, clock: caps.clock,
+        random: caps.random, telemetry: caps.telemetry, stop: runner.Stop(lag_ms: 0u64,
+        grace_ms: 1000u64), wire: Some(runner.wire(code.describe(sim_bind), 4096u64,
+        runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None, idle: None, http: None,
+        members: None)
+    match runner.fixture.start(take config, SIM_WITHIN_MS) {
+        Ok(take f) => SimRepo(f: take f, subjects: list.new(), sessions: list.new()),
+        Error(Start(e)) => fail(runner.start_text(e)),
+        Error(Deadline(_)) => fail("a Repo child's Place did not start in time"),
+        Error(Full(_)) => fail("a Repo child's Place had no room to start"),
+    }
+}
+
+/// The session of `subject` on `child`, opened on its first call.
+fn sim_session(mut child: SimRepo, subject: String) -> u64 waits {
+    let mut i: u64 = 0
+    while i < list.len(child.subjects) {
+        if child.subjects[i] == subject {
+            return i
+        }
+        i += 1
+    }
+    let Ok(take c) = runner.fixture.client(child.f, runner.client.worker_cost(SocketWorkers), Some(
+        string.into_bytes(string.from(subject))), SIM_WITHIN_MS) else {
+        fail("a session of a Repo child did not open")
+    }
+    list.push(mut child.subjects, string.from(subject))
+    list.push(mut child.sessions, take c)
+    i
+}
+
+fn sim_end(take repos: Repos) waits {
+    let Repos(places: take places, ..) = take repos
+    for take child in take places {
+        let SimRepo(f: take f, sessions: take sessions, ..) = take child
+        for take c in take sessions {
+            runner.fixture.close(take c)
+        }
+        let _ = runner.fixture.end(take f, SIM_WITHIN_MS)
+    }
+}
+
+fn refusal_of(mut w: World, take why: SimErr) -> iface.Refusal {
     match take why {
         Refused(take r) => take r,
-        Store(_) => fail("a kernel step failed in its store"),
+        Store => fail("a kernel step failed in its store"),
         Unlanded(what) => {
             breach(mut w.report.unlanded, what)
             Unavailable("unlanded")
@@ -608,7 +744,7 @@ fn dir_run(mut w: World, mut g: Rng, mut db: store.Db, take input: DirIn) -> Opt
         },
         Aborted(take undone) => {
             let store.Undone(value: take why, ..) = take undone
-            Some(refusal_of(mut w, take why))
+            Some(refusal_of(mut w, sim_err(take why)))
         },
         take other => fail(stopped("Directory", other)),
     }
@@ -634,24 +770,26 @@ fn repo_route(mut w: World, at: u64, effects: List[iface.RepoEffect]) {
     }
 }
 
-/// One step of the Repo at `at`, whose store is `dbs[at]`.
-fn repo_run(mut w: World, mut dbs: List[store.Db], at: u64, take input: RepoIn) -> Result[Option[
+/// One step of the Repo at `at`, in its Place's session of the step's Caller.
+fn repo_run(mut w: World, mut dbs: Repos, at: u64, take input: RepoIn) -> Result[Option[
     iface.RepoReply], iface.Refusal] waits {
-    let caller = repo_caller(input)
-    let env = RepoEnv(t: clone(w.places[at].t), now_ms: w.now_ms, input: take input)
-    match result.unwrap(repo_run_as(mut dbs[at], take caller, take env, repo_tx)) {
-        Committed(take done) => {
-            let store.Done(value: take out, ..) = take done
+    let who = sim_session(mut dbs.places[at], repo_subject(input))
+    let callee = runner.fixture.unrecovered_via_entry(code.describe(sim_repo), sim_adapter)
+    let Ok(take delivered) = runner.fixture.call(mut dbs.places[at].sessions[who], callee, SimIn(
+        now_ms: w.now_ms, input: take input), SIM_CALL_MS) else {
+        fail("a Repo step was not delivered to its Place")
+    }
+    let mut replied = take delivered
+    let abandoned: runner.fixture.Answer[Result[RepoOut, SimErr]] = Abandoned
+    match replace(mut replied.answer, take abandoned) {
+        Returned(Ok(take out)) => {
             let RepoOut(reply: take reply, effects: take effects, hold: hold) = take out
             repo_route(mut w, at, effects)
             w.hold = hold
             Ok(take reply)
         },
-        Aborted(take undone) => {
-            let store.Undone(value: take why, ..) = take undone
-            Error(refusal_of(mut w, take why))
-        },
-        take other => fail(stopped("Repo", other)),
+        Returned(Error(take why)) => Error(refusal_of(mut w, take why)),
+        _ => fail("a Repo step did not run to its return in its Place"),
     }
 }
 
@@ -677,8 +815,8 @@ fn reach_of(p: Place) -> iface.Reach {
 
 /// One transaction of the host's catalog. The application key is `"r-" ‖ decimal(repo_id) ‖
 /// "." ‖ decimal(epoch)` (§2.5); the `PlaceKey` is 33 bytes the Hub cannot compute.
-fn ensure(mut w: World, mut g: Rng, mut dbs: List[store.Db], seed: iface.Seed) -> Result[
-    iface.Ensured, iface.EnsureRefused] waits {
+fn ensure(mut w: World, mut g: Rng, mut dbs: Repos, seed: iface.Seed) -> Result[iface.Ensured,
+    iface.EnsureRefused] waits {
     let mut app_key = text_of("r-", seed.repo_id.id)
     string.push(mut app_key, ".")
     string.push_u64(mut app_key, int.widen(seed.epoch))
@@ -705,15 +843,12 @@ fn ensure(mut w: World, mut g: Rng, mut dbs: List[store.Db], seed: iface.Seed) -
     }
     let mut text = string.from("c")
     string.push(mut text, drawn_text(mut g, "abcdefghijklmnopqrstuvwxyz234567", 32))
-    let mut db = open_store()
-    let mut d = result.unwrap(store.declare(db, Migrate))
-    let t = result.unwrap(repo_declare(mut d))
-    let _ = result.unwrap(store.seal(mut db, take d))
+    let child = sim_child(dbs.caps)
     let p = Place(app_key: take app_key, seed: take raw, repo: seed.repo_id, key: iface.PlaceKey(
-        text: take text), t: take t, wake_ms: None, dark_until_ms: 0, kept: None, stirred: false)
+        text: take text), wake_ms: None, dark_until_ms: 0, kept: None, stirred: false)
     let reach = reach_of(p)
     list.push(mut w.places, take p)
-    list.push(mut dbs, take db)
+    list.push(mut dbs.places, take child)
     // Genesis is the child's first serving start, on its empty store.
     let _ = repo_run(mut w, mut dbs, list.len(w.places) - 1, Start(clone(seed)))
     Ok(Created(take reach))
@@ -973,7 +1108,7 @@ fn revoke_applied(w: World, browser: u64, at: u64) -> bool {
 
 /// A browser calls the Repo at `at`. The Runner binds it only with a token whose audience is
 /// that Place and that has not expired (§2.6 step 3): the Caller is the token's subject.
-fn browse(mut w: World, mut dbs: List[store.Db], browser: u64, at: u64, work: bool) waits {
+fn browse(mut w: World, mut dbs: Repos, browser: u64, at: u64, work: bool) waits {
     let b: Browser = clone(w.browsers[browser])
     let mut holder: Option[iface.Uid] = None
     let mut holds = false
@@ -1110,7 +1245,7 @@ fn answer_home(mut w: World, mut g: Rng, effect: iface.DirectoryEffect, sent: u6
 }
 
 /// An effect arrives where it was sent.
-fn arrive(mut w: World, mut g: Rng, mut dbs: List[store.Db], effect: iface.DirectoryEffect,
+fn arrive(mut w: World, mut g: Rng, mut dbs: Repos, effect: iface.DirectoryEffect,
     sent: u64) waits {
     match effect {
         EnsureRepo(_, seed) => {
@@ -1155,7 +1290,7 @@ fn arrive(mut w: World, mut g: Rng, mut dbs: List[store.Db], effect: iface.Direc
 
 /// The Repo at `at` runs a call of the Directory and answers it, or keeps a `claim` that has a
 /// hold. `Some(work)` when it answered, and whether with `Work`.
-fn enter(mut w: World, mut g: Rng, mut dbs: List[store.Db], at: u64, effect: iface.DirectoryEffect,
+fn enter(mut w: World, mut g: Rng, mut dbs: Repos, at: u64, effect: iface.DirectoryEffect,
     sent: u64) -> Option[bool] waits {
     let call: iface.RepoCall = match effect {
         CallRepo(_, _, c) => clone(c),
@@ -1190,7 +1325,7 @@ fn enter(mut w: World, mut g: Rng, mut dbs: List[store.Db], at: u64, effect: ifa
 }
 
 /// The Repo at `at` runs the claim it kept again: an item was queued or its time came.
-fn rouse(mut w: World, mut g: Rng, mut dbs: List[store.Db], at: u64) waits {
+fn rouse(mut w: World, mut g: Rng, mut dbs: Repos, at: u64) waits {
     let mut p: Place = clone(w.places[at])
     let Some(k) = replace(mut p.kept, None) else {
         return
@@ -1323,7 +1458,7 @@ fn crash_directory(mut w: World, mut g: Rng, mut db: store.Db) waits {
 
 /// A Repo process dies and the host starts it again with its seed. The claim it kept dies
 /// with it, and the Directory's shell reports the closed connection.
-fn crash_repo(mut w: World, mut dbs: List[store.Db], at: u64) waits {
+fn crash_repo(mut w: World, mut dbs: Repos, at: u64) waits {
     let mut p: Place = clone(w.places[at])
     p.wake_ms = None
     if let Some(k) = replace(mut p.kept, None) {
@@ -1347,7 +1482,7 @@ fn asking(mut w: World, browser: u64, take asked: Asked) -> u64 {
     req
 }
 
-fn act(mut w: World, mut g: Rng, mut db: store.Db, mut dbs: List[store.Db], a: Act) waits {
+fn act(mut w: World, mut g: Rng, mut db: store.Db, mut dbs: Repos, a: Act) waits {
     match a {
         SignIn(browser) => {
             let req = asking(mut w, browser, AskSignIn)
@@ -1594,7 +1729,7 @@ fn draw_script(mut g: Rng, shape: Shape, truth: Truth) -> List[Beat] {
 }
 
 /// Runs one seeded schedule to `shape.end_ms` and reports what the laws watch.
-pub fn play(seed: u64, shape: Shape) -> Report waits {
+pub fn play(seed: u64, shape: Shape, caps: SimCaps) -> Report waits {
     let mut g = Rng(s: seed)
     let mut gh = gh_new()
     let truth = draw_world(mut g, shape, mut gh)
@@ -1603,7 +1738,7 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
     let mut d = result.unwrap(store.declare(db, Migrate))
     let dir_t = result.unwrap(dir_declare(mut d))
     let _ = result.unwrap(store.seal(mut db, take d))
-    let mut dbs: List[store.Db] = list.new()
+    let mut dbs = Repos(caps: caps, places: list.new())
     let mut admins: List[String] = list.new()
     list.push(mut admins, "u0@example.com")
     let mut browsers: List[Browser] = list.new()
@@ -1786,6 +1921,7 @@ pub fn play(seed: u64, shape: Shape) -> Report waits {
         }
         ri += 1
     }
+    sim_end(take dbs)
     let World(report: take report, ..) = take w
     take report
 }

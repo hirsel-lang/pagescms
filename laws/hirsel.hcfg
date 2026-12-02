@@ -7,10 +7,11 @@ pkg_v1.Package(
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
         ("iface", Path(package: "hirsel.ai/pagescms/iface", major: 1, path: "../iface", authority: [])),
-        ("repo_kernel", Path(package: "hirsel.ai/pagescms/repo_kernel", major: 1, path: "../kernel/repo", authority: [Dir, Clock, Random])),
+        ("repo_kernel", Path(package: "hirsel.ai/pagescms/repo_kernel", major: 1, path: "../kernel/repo", authority: [Dir, Clock, Random, Telemetry])),
         ("github", Path(package: "hirsel.ai/pagescms/github", major: 1, path: "../github", authority: [])),
         ("directory_kernel", Path(package: "hirsel.ai/pagescms/directory_kernel", major: 1, path: "../kernel/directory", authority: [])),
     ],
-    tests: Some(Tests(sources: [("cross_laws.hirsel", "laws"), ("directory_repos_laws.hirsel", "directory_repos_laws"), ("directory_identity_laws.hirsel", "laws")], root_limit: Some(268435456), grants: [Tasks, Clock, Random], runs: [])),
+    tests: Some(Tests(sources: [("cross_laws.hirsel", "laws"), ("directory_repos_laws.hirsel", "directory_repos_laws"), ("directory_identity_laws.hirsel", "laws")], root_limit: Some(2147483648), grants: [Tasks, Clock, Random, Telemetry, Net(Listen(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)), Net(Connect(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535))], runs: [])),
 )

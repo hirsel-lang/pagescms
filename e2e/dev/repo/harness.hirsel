@@ -39,7 +39,7 @@ fn reset(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take _unit:
     Ok(())
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     repo_kernel.transact_unrecovered(mut r, code.describe(activity), 1048576u64,
         runner.DEFAULT_STEPS)?

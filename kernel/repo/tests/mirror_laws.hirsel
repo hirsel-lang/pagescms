@@ -546,8 +546,13 @@ fn entry_line(branch: String, coll: String, path: String, sha: String, cells: Li
 }
 
 // ---- The harness -----------------------------------------------------------------------------
-type Call: send = Apply(iface.MirrorBatch) | Seal(String, iface.Sha) | Config(iface.ConfigPut)
-    | Ingest(String, iface.RepoEvent) | Look | Page(CollectionArgs, u64)
+type Call: send =
+    Apply(iface.MirrorBatch)
+    | Seal(String, iface.Sha)
+    | Config(iface.ConfigPut)
+    | Ingest(String, iface.RepoEvent)
+    | Look
+    | Page(CollectionArgs, u64)
 
 type Reply: send {
     reply: iface.RepoReply,

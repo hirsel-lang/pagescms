@@ -239,8 +239,15 @@ pub type Turn: send {
 
 /// What a ticket of this lane names. `OpStep(op, 0)` is the op's own Repo call, and
 /// `OpStep(op, 1 + i)` the `collab_remove` that undoes item `i` of an invite.
-type Tag: codec = Ensure(iface.RepoId) | Told(iface.RepoId, u64) | Deliver(String) | Claim(
-    iface.RepoId, u64) | OpStep(iface.DirOp, u32) | MailOut(String) | Admitted(iface.RepoId) | Fire
+type Tag: codec =
+    Ensure(iface.RepoId)
+    | Told(iface.RepoId, u64)
+    | Deliver(String)
+    | Claim(iface.RepoId, u64)
+    | OpStep(iface.DirOp, u32)
+    | MailOut(String)
+    | Admitted(iface.RepoId)
+    | Fire
 
 /// The first byte of every ticket of this lane.
 const TICKET_K2: u8 = 0x32
@@ -422,8 +429,9 @@ pub type Open: codec + send {
 }
 
 /// `Provisioning`: the `EnsureRepo` effect is out; the caller answers it and opens again.
-pub type Opened: codec + send = Ready(iface.RepoId, iface.PlaceKey, iface.Source) | Provisioning(
-    iface.RepoId)
+pub type Opened: codec + send =
+    Ready(iface.RepoId, iface.PlaceKey, iface.Source)
+    | Provisioning(iface.RepoId)
 
 fn denied(owner: String, name: String) -> Fault {
     Refused(PermissionDenied("You do not have permission to access \"\(owner)/\(name)\""))
@@ -1511,8 +1519,12 @@ fn purge(mut tx: store.Tx, t: RepoTables, now_ms: u64, id: iface.RepoId, op_id: 
 }
 
 /// An op's body, reduced to what its answer needs.
-type OpKind = Inviting | Removing(iface.RepoId, iface.Email) | Purging(iface.RepoId) | Revoking(
-    List[iface.RepoId]) | Foreign
+type OpKind =
+    Inviting
+    | Removing(iface.RepoId, iface.Email)
+    | Purging(iface.RepoId)
+    | Revoking(List[iface.RepoId])
+    | Foreign
 
 fn op_kind(op_row: iface.OpRow) -> OpKind {
     match op_row.body {

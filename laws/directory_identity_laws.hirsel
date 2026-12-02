@@ -82,21 +82,46 @@ fn k1_provider(tag: u8) -> iface.Provider {
 }
 
 // ---- The Directory under test ----------------------------------------------------------------
-type K1Call: send = Settings(iface.Deployment) | Send(directory_kernel.OtpSend) | Guess(String,
-    Bytes, iface.Uid, directory_kernel.SessionAsk) | OAuth(directory_kernel.OAuthProfile) | Begin(
-    directory_kernel.OAuthBegin) | Unlink(String, directory_kernel.Unlink) | AllowAdd(String,
-    directory_kernel.AllowAdd) | AllowRemove(String, String) | ProfileUpdate(String,
-    directory_kernel.ProfileUpdate) | PreferencesUpdate(String, iface.Preferences) | LanguageUpdate(
-    String, String) | CompleteOnboarding(String) | AccountSettings(String) | AdminAllowlist(String)
-    | AdminUsers(String) | AdminRevokeUser(String, iface.Uid) | AdminRevokeAll(String) | SignOut(
-    String) | PutUser(iface.Uid, iface.UserRow) | Member(iface.RepoId, iface.Email,
-    iface.MembershipRow) | DeleteBegin(String, directory_kernel.DeleteAsk) | DeleteAnswer(
-    directory_kernel.DeleteAnswer) | DeleteResume | Live(String) | Sessions | Users | Identities
-    | UserOf(iface.Uid) | Naming(iface.Uid, iface.Email)
+type K1Call: send =
+    Settings(iface.Deployment)
+    | Send(directory_kernel.OtpSend)
+    | Guess(String, Bytes, iface.Uid, directory_kernel.SessionAsk)
+    | OAuth(directory_kernel.OAuthProfile)
+    | Begin(directory_kernel.OAuthBegin)
+    | Unlink(String, directory_kernel.Unlink)
+    | AllowAdd(String, directory_kernel.AllowAdd)
+    | AllowRemove(String, String)
+    | ProfileUpdate(String, directory_kernel.ProfileUpdate)
+    | PreferencesUpdate(String, iface.Preferences)
+    | LanguageUpdate(String, String)
+    | CompleteOnboarding(String)
+    | AccountSettings(String)
+    | AdminAllowlist(String)
+    | AdminUsers(String)
+    | AdminRevokeUser(String, iface.Uid)
+    | AdminRevokeAll(String)
+    | SignOut(String)
+    | PutUser(iface.Uid, iface.UserRow)
+    | Member(iface.RepoId, iface.Email, iface.MembershipRow)
+    | DeleteBegin(String, directory_kernel.DeleteAsk)
+    | DeleteAnswer(directory_kernel.DeleteAnswer)
+    | DeleteResume
+    | Live(String)
+    | Sessions
+    | Users
+    | Identities
+    | UserOf(iface.Uid)
+    | Naming(iface.Uid, iface.Email)
 
-type K1Out: send = Effects(List[iface.DirectoryEffect]) | Signed(directory_kernel.SignIn) | Started(
-    directory_kernel.DeleteStarted) | Flag(bool) | Number(u64) | Owned(List[(u8, String,
-    iface.Uid)]) | User(Option[iface.UserRow]) | SettingsOut(directory_kernel.AccountSettings)
+type K1Out: send =
+    Effects(List[iface.DirectoryEffect])
+    | Signed(directory_kernel.SignIn)
+    | Started(directory_kernel.DeleteStarted)
+    | Flag(bool)
+    | Number(u64)
+    | Owned(List[(u8, String, iface.Uid)])
+    | User(Option[iface.UserRow])
+    | SettingsOut(directory_kernel.AccountSettings)
 
 type K1Env: send {
     t: directory_kernel.IdentityTables,

@@ -72,9 +72,12 @@ pub type InviteItem: codec + send {
 /// What an `ops` row is doing and what is left of it (§3.6, §3.7, D12). `DeleteAccount` and
 /// `PurgeRepo` list the repositories still to call. `RevokeCollaborators` lists every
 /// repository it calls, in order; its `Running(step)` counts the ones that answered.
-pub type OpBody: codec + send = Invite(RepoId, List[InviteItem]) | RemoveCollaborator(RepoId, Email)
-    | DeleteAccount(Uid, Email, List[RepoId]) | PurgeRepo(RepoId) | RevokeCollaborators(CollabMatch,
-    List[RepoId])
+pub type OpBody: codec + send =
+    Invite(RepoId, List[InviteItem])
+    | RemoveCollaborator(RepoId, Email)
+    | DeleteAccount(Uid, Email, List[RepoId])
+    | PurgeRepo(RepoId)
+    | RevokeCollaborators(CollabMatch, List[RepoId])
 
 pub type OpPhase: codec + send = Running(u32) | Succeeded | Failed(String)
 
@@ -151,8 +154,13 @@ pub type TreeRow: codec + send {
     parts: u32
 }
 
-pub type Value: codec + send = Null | Bool(bool) | Int(i64) | Float(f64) | Text(String) | Many(List[
-    Value])
+pub type Value: codec + send =
+    Null
+    | Bool(bool)
+    | Int(i64)
+    | Float(f64)
+    | Text(String)
+    | Many(List[Value])
 
 pub type FieldCell: codec + send {
     name: String,
@@ -206,11 +214,25 @@ pub type VisitRow: codec + send {
     title: String
 }
 
-pub type ActivityKind: codec + send = Added | Edited | Uploaded | Deleted | Renamed | Invited
-    | Removed | Updated | Run
+pub type ActivityKind: codec + send =
+    Added
+    | Edited
+    | Uploaded
+    | Deleted
+    | Renamed
+    | Invited
+    | Removed
+    | Updated
+    | Run
 
-pub type ActivityArea: codec + send = Collection | File | Media | Configuration | Collaborator
-    | Permissions | Action
+pub type ActivityArea: codec + send =
+    Collection
+    | File
+    | Media
+    | Configuration
+    | Collaborator
+    | Permissions
+    | Action
 
 /// Whether the CMS made the change or a push webhook reported it.
 pub type Origin: codec + send = Cms | GitHub
@@ -255,5 +277,12 @@ pub type ActionRunRow: codec + send {
 }
 
 /// The first part of a `seen` key `(kind, key)`; the value is the `RepoReply` a retry returns.
-pub type SeenKind: codec + key + send = Delivery | Admission | Facts | Mirror | Config | Op | Lease
+pub type SeenKind: codec + key + send =
+    Delivery
+    | Admission
+    | Facts
+    | Mirror
+    | Config
+    | Op
+    | Lease
     | Keys

@@ -1,5 +1,5 @@
 Shared Hirsel toolchain bundle for HIRSEL-PIN on the lane host (Buck2 on Kiln RE):
-  /workspace/code/pagescms-toolchain/cf492d28/
+  /workspace/code/pagescms-toolchain/09ef229a/
 Built as `buck2 build //:hirsel-toolchain` (the full toolchain, with libexec helpers) and copied
 out unchanged.
 /workspace/code/pagescms-toolchain/CURRENT holds the path of its `hirsel` binary:

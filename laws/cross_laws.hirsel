@@ -30,13 +30,15 @@ fn sized(revokes: bool, hooks: bool, members: bool) -> Shape {
 /// `collab_revoke` and each webhook, the tokens the sim's Runner model holds, and the calls
 /// that committed.
 @test
-fn revocation_is_bounded() -> Result[(), String] waits {
+fn revocation_is_bounded(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut late: u64 = 0
     let mut before: u64 = 0
     let mut member_late: u64 = 0
     let mut member_before: u64 = 0
     for seed in 1000u64 .. 1000 + SEEDS {
-        let r = play(seed, sized(true, false, true))
+        let r = play(seed, sized(true, false, true), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.revocation)?
         late += r.after_revoke
@@ -59,13 +61,15 @@ fn revocation_is_bounded() -> Result[(), String] waits {
 /// Oracle: the GitHub model's push lists, the `PlaceKey` the host model gave each repository,
 /// and the credential the GitHub model recorded for each commit.
 @test
-fn token_audience_is_one_repo() -> Result[(), String] waits {
+fn token_audience_is_one_repo(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut denied: u64 = 0
     let mut strayed: u64 = 0
     let mut commits: u64 = 0
     let mut authored: u64 = 0
     for seed in 2000u64 .. 2000 + SEEDS {
-        let r = play(seed, sized(false, false, true))
+        let r = play(seed, sized(false, false, true), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.audience)?
         denied += r.denied
@@ -85,11 +89,13 @@ fn token_audience_is_one_repo() -> Result[(), String] waits {
 /// answers its `claim` entry gave. The sim's executor runs each claimed job against the GitHub
 /// model, so the schedules include leases completed, released and left to run out.
 @test
-fn work_is_never_stranded() -> Result[(), String] waits {
+fn work_is_never_stranded(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut queued: u64 = 0
     let mut completed: u64 = 0
     for seed in 3000u64 .. 3000 + SEEDS {
-        let r = play(seed, sized(false, true, false))
+        let r = play(seed, sized(false, true, false), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.stranded)?
         queued += r.queued
@@ -106,10 +112,12 @@ fn work_is_never_stranded() -> Result[(), String] waits {
 /// asks again (§2.6 step 1). Oracle: the transport failures the sim's wire delivered, against
 /// the opens that ended in the same Directory step.
 @test
-fn open_waits_for_github() -> Result[(), String] waits {
+fn open_waits_for_github(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut unanswered: u64 = 0
     for seed in 4000u64 .. 4000 + SEEDS {
-        let r = play(seed, sized(false, false, false))
+        let r = play(seed, sized(false, false, false), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.open)?
         unanswered += r.unanswered
@@ -123,11 +131,13 @@ fn open_waits_for_github() -> Result[(), String] waits {
 /// have queued an item (§2.7); or it sends a second claim while one is open. Oracle: the sim's
 /// record of what the Directory sent each Repo and heard back.
 @test
-fn idle_queue_is_not_polled() -> Result[(), String] waits {
+fn idle_queue_is_not_polled(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut rested: u64 = 0
     let mut roused: u64 = 0
     for seed in 5000u64 .. 5000 + SEEDS {
-        let r = play(seed, sized(false, true, false))
+        let r = play(seed, sized(false, true, false), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.polled)?
         rested += r.rested
@@ -146,11 +156,13 @@ fn idle_queue_is_not_polled() -> Result[(), String] waits {
 /// Oracle: the webhook deliveries the sim's wire handed the Directory, against the tokens it
 /// minted and refused long after.
 @test
-fn grant_end_ends_its_members() -> Result[(), String] waits {
+fn grant_end_ends_its_members(clock: Clock, random: Random, tasks: Tasks, net: Net,
+    telemetry: Telemetry) -> Result[(), String] waits {
+    let caps = SimCaps(clock: clock, random: random, tasks: tasks, net: net, telemetry: telemetry)
     let mut ousted: u64 = 0
     let mut kept: u64 = 0
     for seed in 6000u64 .. 6000 + SEEDS {
-        let r = play(seed, sized(false, true, true))
+        let r = play(seed, sized(false, true, true), caps)
         seeded_breach(seed, r.unlanded)?
         seeded_breach(seed, r.members)?
         ousted += r.ousted

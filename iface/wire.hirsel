@@ -19,7 +19,11 @@ pub type RepoRef: codec + send {
 
 pub type Selection: codec + send = All | Selected
 
-pub type InstallationAction: codec + send = Created | Deleted | Suspended | Unsuspended
+pub type InstallationAction: codec + send =
+    Created
+    | Deleted
+    | Suspended
+    | Unsuspended
     | PermissionsAccepted
 
 /// `installation`: `repos` are the repositories named by a `Created` delivery.
@@ -78,7 +82,12 @@ pub type BranchDeleteEvent: codec + send {
     branch: String
 }
 
-pub type RunStatus: codec + send = Dispatching | Requested | Queued | InProgress | Completed
+pub type RunStatus: codec + send =
+    Dispatching
+    | Requested
+    | Queued
+    | InProgress
+    | Completed
     | Failed
 
 /// `workflow_run`: `workflow` is the workflow file's path, `head_branch` its ref.
@@ -95,10 +104,15 @@ pub type WorkflowRunEvent: codec + send {
 }
 
 /// `Other` is a verified delivery of an event or action nothing uses; it is stored `Dropped`.
-pub type EventBody: codec + send = Installation(InstallationEvent) | InstallationRepos(
-    InstallationReposEvent) | InstallationTarget(InstallationTargetEvent) | Repository(
-    RepositoryEvent) | Push(PushEvent) | BranchDelete(BranchDeleteEvent) | WorkflowRun(
-    WorkflowRunEvent) | Other(String)
+pub type EventBody: codec + send =
+    Installation(InstallationEvent)
+    | InstallationRepos(InstallationReposEvent)
+    | InstallationTarget(InstallationTargetEvent)
+    | Repository(RepositoryEvent)
+    | Push(PushEvent)
+    | BranchDelete(BranchDeleteEvent)
+    | WorkflowRun(WorkflowRunEvent)
+    | Other(String)
 
 /// One verified GitHub delivery after normalization. `delivery` is `X-GitHub-Delivery`.
 pub type Event: codec + send {
@@ -109,8 +123,10 @@ pub type Event: codec + send {
 
 /// The deliveries a Repo applies. The Directory's `fanout` routes only these to `ingest`; a
 /// rename, transfer or default-branch change reaches the Repo as `Identify`.
-pub type RepoEvent: codec + send = Push(PushEvent) | BranchDelete(BranchDeleteEvent) | WorkflowRun(
-    WorkflowRunEvent)
+pub type RepoEvent: codec + send =
+    Push(PushEvent)
+    | BranchDelete(BranchDeleteEvent)
+    | WorkflowRun(WorkflowRunEvent)
 
 // ---- Outbox ops (§2.5 `outbox`, §2.7, §5.5) -------------------------------------------------
 /// What one commit does to one path. `Put` is new text in `outbox_parts`; `MoveFrom(old)` gives
@@ -151,9 +167,20 @@ pub type ActionAsk: codec + send {
 }
 
 /// The call that enqueued the op. Every kind but the last two is one commit of `files`.
-pub type OpKind: codec + send = EntrySave | EntryCreate | EntryDelete | EntryRename | EntryMove
-    | FolderCreate | MediaFolder | MediaRename | MediaMove | MediaDelete | ConfigSave | ActionRun(
-    ActionAsk) | ActionCancel(u64)
+pub type OpKind: codec + send =
+    EntrySave
+    | EntryCreate
+    | EntryDelete
+    | EntryRename
+    | EntryMove
+    | FolderCreate
+    | MediaFolder
+    | MediaRename
+    | MediaMove
+    | MediaDelete
+    | ConfigSave
+    | ActionRun(ActionAsk)
+    | ActionCancel(u64)
 
 pub type Author: codec + send = App | Person(String, Email)
 
@@ -169,8 +196,13 @@ pub type Committed: codec + send {
 
 /// How the executor ends an op (§2.7). `Conflict(path, latest_sha)` follows a `mirror_apply` of
 /// the latest text. `Rejected` is a failure no retry can fix; a retryable one is `Release`.
-pub type OpResult: codec + send = Committed(Committed) | Dispatched(Option[u64]) | Cancelled
-    | Conflict(String, Sha) | Denied | Rejected(String)
+pub type OpResult: codec + send =
+    Committed(Committed)
+    | Dispatched(Option[u64])
+    | Cancelled
+    | Conflict(String, Sha)
+    | Denied
+    | Rejected(String)
 
 pub type DeadReason: codec + send = Denied | Rejected(String) | Purged
 
@@ -207,8 +239,13 @@ pub type MembershipNote: codec + send {
 /// One item of a Repo's queue `"directory"`. `Sync(branch, reason)` asks for the branch's tree
 /// and text; `Branches` for the branch list; `ParseConfig(branch, sha)` for a typed `Config` of
 /// the `.pages.yml` blob `sha`; `Touched(last_opened_ms)` updates `repos.last_opened_at`.
-pub type DirectoryItem: codec + send = GitHubOp(OpId) | Sync(String, SyncReason) | Branches
-    | ParseConfig(String, Sha) | Membership(MembershipNote) | Touched(u64)
+pub type DirectoryItem: codec + send =
+    GitHubOp(OpId)
+    | Sync(String, SyncReason)
+    | Branches
+    | ParseConfig(String, Sha)
+    | Membership(MembershipNote)
+    | Touched(u64)
 
 /// The right to finish one claimed item. `grant` changes at every claim, so a holder whose
 /// lease expired and was claimed again is refused `Stale`.
@@ -340,20 +377,44 @@ pub type MediaGrant: codec + send {
 /// files from `file_no = from`, as many as fit one reply; `OutboxPart(op, file_no, n)`;
 /// `Keys(keyset, signature)` is signed by a key of the current set; `CollabRevoke(op, which)`
 /// removes every member `which` names, when the installation that granted their access ended.
-pub type RepoCall: codec + send = Identify(RepoFacts) | Admit(Admission) | Revoke(Uid, u64)
-    | CollabPut(DirOp, List[CollabItem]) | CollabRemove(DirOp, Email) | Forget(Uid, Email) | Ingest(
-    String, RepoEvent) | MirrorApply(MirrorBatch) | MirrorSeal(String, Sha) | BranchesPut(List[
-    BranchHead], u64) | ConfigPut(ConfigPut) | Claim(u64) | Complete(Lease, ItemResult) | Release(
-    Lease, u64) | OutboxOp(OpId) | OutboxFiles(OpId, u32) | OutboxPart(OpId, u32, u32)
-    | AuthorizeMedia(MediaAsk) | CacheReset(CacheScope) | Keys(KeySet, Bytes) | Purge(DirOp)
+pub type RepoCall: codec + send =
+    Identify(RepoFacts)
+    | Admit(Admission)
+    | Revoke(Uid, u64)
+    | CollabPut(DirOp, List[CollabItem])
+    | CollabRemove(DirOp, Email)
+    | Forget(Uid, Email)
+    | Ingest(String, RepoEvent)
+    | MirrorApply(MirrorBatch)
+    | MirrorSeal(String, Sha)
+    | BranchesPut(List[BranchHead], u64)
+    | ConfigPut(ConfigPut)
+    | Claim(u64)
+    | Complete(Lease, ItemResult)
+    | Release(Lease, u64)
+    | OutboxOp(OpId)
+    | OutboxFiles(OpId, u32)
+    | OutboxPart(OpId, u32, u32)
+    | AuthorizeMedia(MediaAsk)
+    | CacheReset(CacheScope)
+    | Keys(KeySet, Bytes)
+    | Purge(DirOp)
     | CollabRevoke(DirOp, CollabMatch)
 
 /// `Superseded` answers a call whose `version` is not newer than the row's: nothing changed.
 /// `Want` answers `MirrorApply`; `Op`, `Files` and `Part` the three outbox reads; `Media`
 /// `AuthorizeMedia`; everything else that commits answers `Done`. Every reply fits one call
 /// reply (`runner.REPLY_CEILING`, 52,376 bytes), which is why `PART_MAX` is 32 KiB.
-pub type RepoReply: codec + send = Done | Superseded | Collab(List[CollabResult]) | Want(List[u32])
-    | Claimed(Claimed) | Op(OutboxRow) | Files(List[OpFile]) | Part(Bytes) | Media(MediaGrant)
+pub type RepoReply: codec + send =
+    Done
+    | Superseded
+    | Collab(List[CollabResult])
+    | Want(List[u32])
+    | Claimed(Claimed)
+    | Op(OutboxRow)
+    | Files(List[OpFile])
+    | Part(Bytes)
+    | Media(MediaGrant)
 
 // ---- GitHub and mail, as data (§2.9) ---------------------------------------------------------
 pub type GitHubHost: codec + send = Api | Web
@@ -403,8 +464,10 @@ pub type TokenGrant: codec + send {
 
 /// `Invite` and `Added` name the repository and the inviter (§3.7); `SignInCode` carries the
 /// sealed code, opened only by the mail worker.
-pub type MailTemplate: codec + send = SignInCode(Bytes) | Invite(String, String, String) | Added(
-    String, String, String)
+pub type MailTemplate: codec + send =
+    SignInCode(Bytes)
+    | Invite(String, String, String)
+    | Added(String, String, String)
 
 pub type Mail: codec + send {
     to: Email,
@@ -422,8 +485,12 @@ pub type Ticket: codec + key + send {
 
 /// What a Directory kernel returns besides its rows. Every variant but `Wake` is answered once
 /// by an `Answer` under the same `Ticket`.
-pub type DirectoryEffect: codec + send = EnsureRepo(Ticket, Seed) | CallRepo(Ticket, RepoId,
-    RepoCall) | GitHub(Ticket, GitHubRequest) | Token(Ticket, TokenAsk) | SendMail(Ticket, Mail)
+pub type DirectoryEffect: codec + send =
+    EnsureRepo(Ticket, Seed)
+    | CallRepo(Ticket, RepoId, RepoCall)
+    | GitHub(Ticket, GitHubRequest)
+    | Token(Ticket, TokenAsk)
+    | SendMail(Ticket, Mail)
     | Wake(u64)
 
 /// A Repo call that got no reply (`Unreachable`) or the entry's own refusal.
@@ -431,6 +498,9 @@ pub type RepoFault: codec + send = Unreachable(String) | Refused(Refusal)
 
 /// The result of one `DirectoryEffect`. The `String` errors are transport failures: no
 /// response was read.
-pub type Answer: codec + send = Ensured(Result[Ensured, EnsureRefused]) | Repo(Result[RepoReply,
-    RepoFault]) | GitHub(Result[GitHubResponse, String]) | Token(Result[TokenGrant, String])
+pub type Answer: codec + send =
+    Ensured(Result[Ensured, EnsureRefused])
+    | Repo(Result[RepoReply, RepoFault])
+    | GitHub(Result[GitHubResponse, String])
+    | Token(Result[TokenGrant, String])
     | Mailed(MailOutcome)

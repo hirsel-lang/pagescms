@@ -1379,8 +1379,11 @@ fn memberships_naming(tx: store.Tx, t: IdentityTables, uid: iface.Uid, email: if
 
 // ---- Account deletion (§3.6, deviation P2) --------------------------------------------------
 /// The ticket of an effect this file asked for. A ticket's first byte is `I`.
-pub type IdentityTicket: codec + send = Forget(iface.DirOp, iface.RepoId) | Exchange(u64) | Profile(
-    u64) | Emails(u64)
+pub type IdentityTicket: codec + send =
+    Forget(iface.DirOp, iface.RepoId)
+    | Exchange(u64)
+    | Profile(u64)
+    | Emails(u64)
 
 pub fn ticket_of(body: IdentityTicket) -> iface.Ticket {
     let mut raw: Bytes = list.new()

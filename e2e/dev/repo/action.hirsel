@@ -71,7 +71,7 @@ fn cancel(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Ca
     repo.op_out(take got)
 }
 
-pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[jwtbind.PublicGrant, main.Tables]) -> Result[(),
     runner.RegisterError] {
     repo_kernel.transact_unrecovered(mut r, code.describe(run), repo.CALL_BYTES,
         runner.DEFAULT_STEPS)?
