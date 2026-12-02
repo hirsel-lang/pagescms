@@ -76,14 +76,20 @@ pub type SeenInstallation: codec + send {
     selection: iface.Selection
 }
 
-/// Whose view it is. `email` is the user's address when it is verified: an invitation by email
-/// counts only then. `seen` is empty for a user with no GitHub token.
+/// What the shell knows about the caller's GitHub view. The caller's uid and verified email
+/// come from the `Session` proof. `seen` is empty for a user with no GitHub token.
 pub type Viewer: codec + send {
-    uid: iface.Uid,
-    email: Option[iface.Email],
     seen: List[SeenInstallation],
     github_connected: bool,
     app_install_available: bool
+}
+
+fn verified_email(s: Session) -> Option[iface.Email] {
+    if s.user.email_verified {
+        Some(clone(s.user.email))
+    } else {
+        None
+    }
 }
 
 /// The `dashboard` view.
@@ -146,11 +152,11 @@ fn member_repos(tx: store.Tx, t: RepoTables, uid: iface.Uid, email: Option[iface
 }
 
 /// The user's shared projects, by repository id (`account_settings`, `dashboard`).
-pub fn shared_projects(tx: store.Tx, t: RepoTables, image_max: u64, uid: iface.Uid, email: Option[
-    iface.Email]) -> Result[List[SharedProject], Fault] {
+pub fn shared_projects(tx: store.Tx, t: RepoTables, image_max: u64, s: Session) -> Result[List[
+    SharedProject], Fault] {
     let room = view_rows_max(image_max, SHARED_ITEM_MAX)
     let mut out: List[SharedProject] = list.new()
-    for pair in member_repos(tx, t, uid, email)? {
+    for pair in member_repos(tx, t, s.uid, verified_email(s))? {
         if list.len(out) == room {
             break
         }
@@ -163,19 +169,19 @@ pub fn shared_projects(tx: store.Tx, t: RepoTables, image_max: u64, uid: iface.U
 /// The accounts of `repos.installations`, by login: every installation GitHub showed, then
 /// the owner of each shared project no installation covers. An owner's kind comes from its
 /// installation row when the Directory has one.
-pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> Result[List[
-    RepoAccount], Fault] {
+pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, s: Session, viewer: Viewer) -> Result[
+    List[RepoAccount], Fault] {
     let mut all: List[RepoAccount] = list.new()
     let mut keys: List[(String, u64)] = list.new()
-    for s in viewer.seen {
-        if !short(s.account.login, LOGIN_MAX) {
+    for seen in viewer.seen {
+        if !short(seen.account.login, LOGIN_MAX) {
             continue
         }
-        list.push(mut keys, (lowercase(s.account.login), list.len(all)))
-        list.push(mut all, RepoAccount(login: clone(s.account.login), kind: s.account.kind,
-            selection: s.selection, installation_id: s.id, collaborator_only: false))
+        list.push(mut keys, (lowercase(seen.account.login), list.len(all)))
+        list.push(mut all, RepoAccount(login: clone(seen.account.login), kind: seen.account.kind,
+            selection: seen.selection, installation_id: seen.id, collaborator_only: false))
     }
-    for pair in member_repos(tx, t, viewer.uid, viewer.email)? {
+    for pair in member_repos(tx, t, s.uid, verified_email(s))? {
         let lower = lowercase(pair.1 .owner)
         let mut known = false
         for k in keys {
@@ -212,9 +218,9 @@ pub fn accounts(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> 
 }
 
 /// The `dashboard` view. It holds the first accounts by login that fit one image.
-pub fn dashboard(tx: store.Tx, t: RepoTables, image_max: u64, viewer: Viewer) -> Result[Dashboard,
-    Fault] {
-    Ok(Dashboard(accounts: accounts(tx, t, image_max, viewer)?,
+pub fn dashboard(tx: store.Tx, t: RepoTables, image_max: u64, s: Session, viewer: Viewer) -> Result[
+    Dashboard, Fault] {
+    Ok(Dashboard(accounts: accounts(tx, t, image_max, s, viewer)?,
         github_connected: viewer.github_connected,
         app_install_available: viewer.app_install_available))
 }
@@ -240,8 +246,8 @@ pub type AdminRepos: codec + send {
 /// regard to case, last opened first, with the size of each one's membership index. A page
 /// has `ADMIN_PAGE_SIZE` rows, or fewer when the frame holds fewer; a purged repository is
 /// not listed. Reads every repository row: the instance admin is its only caller.
-pub fn admin_repos(tx: store.Tx, t: RepoTables, image_max: u64, filter: String, page: u64) ->
-    Result[AdminRepos, Fault] {
+pub fn admin_repos(tx: store.Tx, t: RepoTables, _a: Admin, image_max: u64, filter: String,
+    page: u64) -> Result[AdminRepos, Fault] {
     let mut size: u64 = int.widen(ADMIN_PAGE_SIZE)
     let room = view_rows_max(image_max, ADMIN_REPO_ITEM_MAX)
     if room < size {
@@ -360,8 +366,6 @@ pub fn search_via(account: RepoAccount, seen: List[SeenInstallation]) -> SearchV
 
 /// `repos.search(account, query)` once GitHub answered.
 pub type Search: codec + send {
-    uid: iface.Uid,
-    email: Option[iface.Email],
     account: RepoAccount,
     query: String,
     via: SearchVia,
@@ -372,8 +376,8 @@ pub type Search: codec + send {
 /// (the first `SEARCH_KEPT` of a search; every one of an installation's own list) and the
 /// user's shared projects in the account whose name contains the query. A repository both
 /// name appears once, as GitHub listed it. Most recently updated first, then by name.
-pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Result[List[
-    RepoSummary], Fault] {
+pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, s: Session, input: Search) -> Result[
+    List[RepoSummary], Fault] {
     let mut all: List[RepoSummary] = list.new()
     let mut keys: List[(u64, String, u64)] = list.new()
     let mut names: List[String] = list.new()
@@ -408,7 +412,7 @@ pub fn search(tx: store.Tx, t: RepoTables, image_max: u64, input: Search) -> Res
     }
     let needle = lowercase(std.string.trim(input.query))
     let owner = lowercase(input.account.login)
-    for pair in member_repos(tx, t, input.uid, input.email)? {
+    for pair in member_repos(tx, t, s.uid, verified_email(s))? {
         if lowercase(pair.1 .owner) != owner {
             continue
         }

@@ -1,35 +1,20 @@
 // The Directory views a repository page reads, and `history`.
-fn subject_of(caller: runner.Caller) -> String {
-    match string.from_utf8(clone(caller.subject)) {
-        Ok(text) => text,
-        Error(_) => string.new(),
-    }
-}
-
-pub fn user_of(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[Option[
-    iface.AuthUser], iface.Refusal] {
-    match store.fetch(tx, t.users, subject_of(caller)) {
-        Ok(found) => Ok(found),
-        Error(_) => Error(Unavailable(string.from("The directory store is unavailable"))),
-    }
-}
-
 fn answer[R](take value: Result[R, iface.Refusal]) -> Result[runner.Answer[Result[R,
     iface.Refusal]], Capacity] {
     Ok(runner.Answer(value: take value, covers: runner.covers()))
 }
 
-fn me_value(tx: store.Tx, t: main.Tables, caller: runner.Caller) -> Result[iface.AuthState,
+fn me_value(tx: store.Tx, t: main.Tables, p: main.Principal) -> Result[iface.AuthState,
     iface.Refusal] {
-    let user = user_of(tx, t, caller)?
+    let user = main.user_of(tx, t, p)?
     Ok(iface.AuthState(user: take user, is_admin: true, profile_completed: true,
         methods: iface.Methods(github: true, google: false, email: true), locale: string.from("en"),
         local_data_receipt: None))
 }
 
-fn me(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[runner.Answer[
-    Result[iface.AuthState, iface.Refusal]], Capacity] {
-    answer(me_value(tx, t, caller))
+fn me(tx: store.Tx, t: main.Tables, p: main.Principal, take _a: ()) -> Result[runner.Answer[Result[
+    iface.AuthState, iface.Refusal]], Capacity] {
+    answer(me_value(tx, t, p))
 }
 
 pub type RepoAccount: codec + send {
@@ -53,9 +38,9 @@ fn accounts() -> List[RepoAccount] {
     take out
 }
 
-fn dashboard(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
-    runner.Answer[Result[Dashboard, iface.Refusal]], Capacity] {
-    if let Error(take why) = user_of(tx, t, caller) {
+fn dashboard(tx: store.Tx, t: main.Tables, p: main.Principal, take _a: ()) -> Result[runner.Answer[
+    Result[Dashboard, iface.Refusal]], Capacity] {
+    if let Error(take why) = main.user_of(tx, t, p) {
         return answer(Error(take why))
     }
     answer(Ok(Dashboard(accounts: accounts(), github_connected: true,
@@ -79,9 +64,9 @@ pub type AccountSettings: codec + send {
     shared: List[SharedProject]
 }
 
-fn account_settings(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: ()) -> Result[
+fn account_settings(tx: store.Tx, t: main.Tables, p: main.Principal, take _a: ()) -> Result[
     runner.Answer[Result[AccountSettings, iface.Refusal]], Capacity] {
-    if let Error(take why) = user_of(tx, t, caller) {
+    if let Error(take why) = main.user_of(tx, t, p) {
         return answer(Error(take why))
     }
     answer(Ok(AccountSettings(preferences: iface.Preferences(new_translations: Ask), language: None,
@@ -105,9 +90,9 @@ pub type HistoryCommit: codec + send {
 }
 
 /// The file history GitHub would list; the dev Directory knows none.
-fn history(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take _a: HistoryArgs) -> Result[
+fn history(mut tx: store.Tx, t: main.Tables, p: main.Principal, take _a: HistoryArgs) -> Result[
     List[HistoryCommit], iface.Refusal] {
-    let _ = user_of(tx, t, caller)?
+    let _ = main.user_of(tx, t, p)?
     Ok(list.new())
 }
 
@@ -117,12 +102,12 @@ const VIEW_BYTES: u64 = 1048576u64
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.query_as(mut r, code.describe(me), runner.slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(dashboard), runner.slots(), VIEW_BYTES,
+    main.query_as(mut r, code.describe(me), runner.slots(), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    main.query_as(mut r, code.describe(dashboard), runner.slots(), VIEW_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.query_as(mut r, code.describe(account_settings), runner.slots(), VIEW_BYTES,
+    main.query_as(mut r, code.describe(account_settings), runner.slots(), VIEW_BYTES,
         runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(history), VIEW_BYTES, runner.DEFAULT_STEPS)?
+    main.transact_unrecovered(mut r, code.describe(history), VIEW_BYTES, runner.DEFAULT_STEPS)?
     directory.repos.register(mut r)?
     directory.harness.register(mut r)
 }

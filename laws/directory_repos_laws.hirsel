@@ -70,46 +70,75 @@ fn open_store() -> store.Db {
         store.default_settings())))
 }
 
-fn declare_repos(mut db: store.Db) -> directory_kernel.RepoTables waits {
+fn seed_actors(mut tx: store.Tx, t: directory_kernel.IdentityTables) -> Result[(), store.Error] {
+    for n in 1u64 .. 5 {
+        let uid = iface.Uid(ulid: "u\(n)")
+        let email = iface.Email(lower: "user\(n)@example.com")
+        let sid = "s\(n)"
+        store.put(mut tx, t.users, clone(uid), iface.UserRow(name: "User \(n)", email: clone(email),
+            email_verified: true, image: string.new(), github_login: Some("user\(n)"),
+            onboarding_completed_ms: None, preferences: iface.Preferences(new_translations: Ask),
+            language: None, state: Active, created_ms: START_MS, updated_ms: START_MS))?
+        store.put(mut tx, t.users_by_email, take email, clone(uid))?
+        store.put(mut tx, t.session_meta, clone(sid), directory_kernel.SessionMeta(uid: take uid,
+            created_ms: START_MS, renewed_ms: START_MS, expires_ms: START_MS + 365 * DAY, ip: "",
+            user_agent: ""))?
+    }
+    Ok(())
+}
+
+fn declare_repos(mut db: store.Db) -> directory_kernel.DirectoryTables waits {
     let mut d = result.unwrap(store.declare(db, Migrate))
-    // `email_rate` is lane K1's table; the laws declare it as §2.4 gives it.
-    let rate_decl = result.unwrap(store.declare_table(mut d, "email_rate",
-        (std.codec.key_of() : std.codec.Key[(Bytes, u64)]), (std.codec.of() : std.codec.Codec[
-        u32])))
-    let rate = result.unwrap(store.finish(mut d, take rate_decl))
-    let t = result.unwrap(directory_kernel.repos_schema(mut d, rate))
+    let t = result.unwrap(directory_kernel.directory_schema(mut d))
     let _ = result.unwrap(store.seal(mut db, take d))
+    let _ = result.unwrap(store.run(mut db, None, clone(t.identity), seed_actors))
     take t
 }
 
-type Call: send = DoOpen(directory_kernel.Open) | DoAccept(directory_kernel.Accept) | DoInvite(
-    directory_kernel.Invite) | DoTick | DoAnswer(directory_kernel.Answered)
+type Call: send = DoOpen(u64, directory_kernel.Open) | DoAccept(directory_kernel.Accept) | DoInvite(
+    u64, directory_kernel.Invite) | DoTick | DoAnswer(directory_kernel.Answered)
 
 type Out: send = Effects(List[iface.DirectoryEffect]) | Opening(directory_kernel.Opened, List[
     iface.DirectoryEffect]) | Turned(directory_kernel.Turn)
 
 type Env: send {
-    t: directory_kernel.RepoTables,
+    t: directory_kernel.DirectoryTables,
     now_ms: u64,
     call: Call
 }
 
+fn id_to_fault(take f: directory_kernel.IdentityFault) -> directory_kernel.Fault {
+    match take f {
+        Store(take e) => Store(take e),
+        Refused(take r) => Refused(take r),
+        Auth(_) => Refused(Unauthenticated),
+        Stale => Refused(Stale(0)),
+    }
+}
+
 fn call_tx(mut tx: store.Tx, e: Env) -> Result[Out, directory_kernel.Fault] {
     match e.call {
-        DoOpen(input) => {
-            let (opened, effects) = directory_kernel.open(mut tx, e.t, e.now_ms, input)?
+        DoOpen(who, input) => {
+            let sid = "s\(who)"
+            let s = directory_kernel.session(tx, e.t.identity, e.now_ms, sid) ?=> id_to_fault
+            let (opened, effects) = directory_kernel.open(mut tx, e.t.repos, e.now_ms, s, input)?
             Ok(Opening(take opened, take effects))
         },
-        DoAccept(input) => Ok(Effects(directory_kernel.accept(mut tx, e.t, e.now_ms, input)?)),
-        DoInvite(input) => Ok(Effects(directory_kernel.invite(mut tx, e.t, e.now_ms, input)?)),
-        DoTick => Ok(Effects(directory_kernel.tick(mut tx, e.t, e.now_ms, ())?)),
-        DoAnswer(input) => Ok(Turned(directory_kernel.answer(mut tx, e.t, e.now_ms, input)?)),
+        DoAccept(input) => Ok(Effects(directory_kernel.accept(mut tx, e.t.repos, e.now_ms,
+            input)?)),
+        DoInvite(who, input) => {
+            let sid = "s\(who)"
+            let s = directory_kernel.session(tx, e.t.identity, e.now_ms, sid) ?=> id_to_fault
+            Ok(Effects(directory_kernel.invite(mut tx, e.t.repos, e.now_ms, s, input)?))
+        },
+        DoTick => Ok(Effects(directory_kernel.tick(mut tx, e.t.repos, e.now_ms, ())?)),
+        DoAnswer(input) => Ok(Turned(directory_kernel.answer(mut tx, e.t.repos, e.now_ms, input)?)),
     }
 }
 
 /// One kernel transition in its own transaction: what it returned, or why it refused.
-fn transition(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64, take what: Call) ->
-    Result[Out, iface.Refusal] waits {
+fn transition(mut db: store.Db, t: directory_kernel.DirectoryTables, now_ms: u64,
+    take what: Call) -> Result[Out, iface.Refusal] waits {
     let env = Env(t: clone(t), now_ms: now_ms, call: take what)
     match result.unwrap(store.run(mut db, None, env, call_tx)) {
         Committed(take done) => {
@@ -135,8 +164,8 @@ type Look: send {
     b: String
 }
 
-fn looking(t: directory_kernel.RepoTables, n: u64, m: u64, a: String, b: String) -> Look {
-    Look(t: clone(t), n: n, m: m, a: clone(a), b: clone(b))
+fn looking(t: directory_kernel.DirectoryTables, n: u64, m: u64, a: String, b: String) -> Look {
+    Look(t: clone(t.repos), n: n, m: m, a: clone(a), b: clone(b))
 }
 
 fn look[R](mut db: store.Db, take env: Look, body: fn(mut store.Tx, Look) -> Result[R,
@@ -555,8 +584,8 @@ fn keep(mut w: World, effects: List[iface.DirectoryEffect]) {
 }
 
 /// A transition whose effects go in flight. Answers the transition's own result.
-fn feed(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, take what: Call) -> Result[
-    Out, iface.Refusal] waits {
+fn feed(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, take what: Call) ->
+    Result[Out, iface.Refusal] waits {
     let out = transition(mut db, t, w.now, take what)?
     match out {
         Effects(effects) => keep(mut w, effects),
@@ -568,7 +597,7 @@ fn feed(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, take wha
 
 /// One scheduler round: the clock moves by up to `step_ms`, the workers tick, and each effect
 /// in flight is delivered, delayed, lost on the way out or lost on the way back.
-fn round(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, step_ms: u64) waits {
+fn round(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, step_ms: u64) waits {
     w.now += 1 + under(mut w.g, step_ms)
     let _ = feed(mut db, t, mut w, DoTick)
     let batch: List[iface.DirectoryEffect] = replace(mut w.flight, list.new())
@@ -610,7 +639,7 @@ fn round(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, step_ms
     }
 }
 
-fn rounds(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, n: u64,
+fn rounds(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, n: u64,
     step_ms: u64) waits {
     for _ in 0u64 .. n {
         round(mut db, t, mut w, step_ms)
@@ -618,12 +647,6 @@ fn rounds(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, n: u64
 }
 
 // ---- People and repositories -----------------------------------------------------------------
-fn actor(n: u64) -> directory_kernel.Actor {
-    directory_kernel.Actor(uid: iface.Uid(ulid: "u\(n)"), name: "User \(n)", image: string.new(),
-        email: iface.Email(lower: "user\(n)@example.com"), email_verified: true, github_login: Some(
-        "user\(n)"))
-}
-
 fn seed_base() -> directory_kernel.SeedBase {
     directory_kernel.SeedBase(issuer: "https://cms.example", directory_store: list.new(),
         genesis_key: list.new(), origin: "https://cms.example")
@@ -631,17 +654,17 @@ fn seed_base() -> directory_kernel.SeedBase {
 
 fn opening(id: u64, owner: String, name: String, push: directory_kernel.Push) ->
     directory_kernel.Open {
-    directory_kernel.Open(actor: actor(1), owner: clone(owner), name: clone(name), seen: Some(
+    directory_kernel.Open(owner: clone(owner), name: clone(name), seen: Some(
         directory_kernel.RepoSeen(id: iface.RepoId(id: id), owner_id: 500, owner: clone(owner),
         name: clone(name), default_branch: "main", installation_id: Some(9))), push: push,
         seed: seed_base())
 }
 
 /// An admitted user opens the repository until its Place is ready.
-fn open_repo(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, id: u64, owner: String,
-    name: String) -> Result[(), String] waits {
+fn open_repo(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, id: u64,
+    owner: String, name: String) -> Result[(), String] waits {
     for _ in 0u64 .. 6 {
-        match feed(mut db, t, mut w, DoOpen(opening(id, owner, name, Granted))) {
+        match feed(mut db, t, mut w, DoOpen(1, opening(id, owner, name, Granted))) {
             Ok(Opening(Ready(_, _, _), _)) => return Ok(()),
             Ok(_) => {},
             Error(_) => return Error("an admitted open was refused"),
@@ -698,8 +721,8 @@ fn installation_target_json() -> String {
 }
 
 /// One verified delivery: normalized, then accepted.
-fn hook(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, event: String, id: String,
-    body: String) -> Result[(), String] waits {
+fn hook(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, event: String,
+    id: String, body: String) -> Result[(), String] waits {
     let normal = match directory_kernel.normalize(event, id, w.now, body) {
         Ok(take e) => take e,
         Error(_) => return Error("a well-formed \(event) payload was refused"),
@@ -749,9 +772,9 @@ fn ensure_effects(effects: List[iface.DirectoryEffect]) -> List[iface.Ticket] {
 }
 
 /// Opens repository 11 and expects the one `EnsureRepo` effect of a repository with no reach.
-fn ask_ensure(mut db: store.Db, t: directory_kernel.RepoTables, now_ms: u64) -> Result[iface.Ticket,
-    String] waits {
-    match transition(mut db, t, now_ms, DoOpen(opening(11, "acme", "site", Granted))) {
+fn ask_ensure(mut db: store.Db, t: directory_kernel.DirectoryTables, now_ms: u64) -> Result[
+    iface.Ticket, String] waits {
+    match transition(mut db, t, now_ms, DoOpen(1, opening(11, "acme", "site", Granted))) {
         Ok(Opening(Provisioning(_), effects)) => {
             let asks = ensure_effects(effects)
             if list.len(asks) != 1 {
@@ -820,7 +843,7 @@ fn ensure_answers() -> Result[(), String] waits {
                 if !identified {
                     return Error("case \(n): the new Place was not told its repository")
                 }
-                match transition(mut db, t, START_MS + 20, DoOpen(opening(11, "acme", "site",
+                match transition(mut db, t, START_MS + 20, DoOpen(1, opening(11, "acme", "site",
                     Granted))) {
                     Ok(Opening(Ready(id, place, User), effects)) => {
                         if id.id != 11 || place != want.place || list.len(ensure_effects(
@@ -850,7 +873,7 @@ fn ensure_answers() -> Result[(), String] waits {
                 let again = ask_ensure(mut db, t, START_MS + 30)?
                 let _ = transition(mut db, t, START_MS + 40, DoAnswer(directory_kernel.Answered(
                     ticket: take again, answer: Ensured(Ok(Created(reach_of(11)))))))
-                match transition(mut db, t, START_MS + 50, DoOpen(opening(11, "acme", "site",
+                match transition(mut db, t, START_MS + 50, DoOpen(1, opening(11, "acme", "site",
                     Granted))) {
                     Ok(Opening(Ready(_, _, _), _)) => {},
                     _ => return Error("case \(n): a refusal was not followed by a new attempt"),
@@ -899,7 +922,7 @@ fn webhook_never_creates_place() -> Result[(), String] waits {
         list.push(mut without_access, Denied)
         list.push(mut without_access, NoToken)
         for push in without_access {
-            match feed(mut db, t, mut w, DoOpen(opening(41, "acme", "ghost", push))) {
+            match feed(mut db, t, mut w, DoOpen(1, opening(41, "acme", "ghost", push))) {
                 Error(PermissionDenied(_)) => {},
                 _ => return Error(seeded(seed, "an open without access was not refused")),
             }
@@ -1191,7 +1214,7 @@ fn sync(mut m: Limits, w: World) {
 }
 
 /// One invitation, decided by the model and by the kernel; the two must agree.
-fn invite_both(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, mut m: Limits,
+fn invite_both(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, mut m: Limits,
     sender: u64, repo: u64, emails: List[String], people: List[directory_kernel.Person]) -> Result[
     (), String] waits {
     sync(mut m, w)
@@ -1220,8 +1243,8 @@ fn invite_both(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, m
     }
     m.next_op += 1
     let op: String = "op-\(m.next_op)"
-    let got: String = match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(
-        ulid: clone(op)), manage: directory_kernel.Manage(actor: actor(sender), push: Granted,
+    let got: String = match feed(mut db, t, mut w, DoInvite(sender, directory_kernel.Invite(
+        op: iface.DirOp(ulid: clone(op)), manage: directory_kernel.Manage(push: Granted,
         app: Installed(9, "acme")), repo_id: iface.RepoId(id: repo), emails: clone(emails),
         people: clone(people), mail: true, locale: "en"))) {
         Ok(_) => string.new(),
@@ -1397,8 +1420,8 @@ fn invite_mail_failure_removes_member() -> Result[(), String] waits {
         let mut people: List[directory_kernel.Person] = list.new()
         list.push(mut people, directory_kernel.Person(email: iface.Email(
             lower: "known@example.com"), uid: iface.Uid(ulid: "u9"), language: None))
-        match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(ulid: "op-a"),
-            manage: directory_kernel.Manage(actor: actor(1), push: Granted, app: Installed(9,
+        match feed(mut db, t, mut w, DoInvite(1, directory_kernel.Invite(op: iface.DirOp(
+            ulid: "op-a"), manage: directory_kernel.Manage(push: Granted, app: Installed(9,
             "acme")), repo_id: iface.RepoId(id: 31), emails: words(
             "good@example.com, Bounce@Example.com ,slow@example.com,known@example.com"),
             people: take people, mail: true, locale: "en"))) {
@@ -1442,12 +1465,12 @@ fn invite_mail_failure_removes_member() -> Result[(), String] waits {
     Ok(())
 }
 
-fn invite_some(mut db: store.Db, t: directory_kernel.RepoTables, mut w: World, op: String,
+fn invite_some(mut db: store.Db, t: directory_kernel.DirectoryTables, mut w: World, op: String,
     repo: u64, app_owner: String, emails: String) -> Result[(), String] waits {
-    match feed(mut db, t, mut w, DoInvite(directory_kernel.Invite(op: iface.DirOp(ulid: clone(op)),
-        manage: directory_kernel.Manage(actor: actor(1), push: Granted, app: Installed(9, clone(
-        app_owner))), repo_id: iface.RepoId(id: repo), emails: words(emails), people: list.new(),
-        mail: true, locale: "en"))) {
+    match feed(mut db, t, mut w, DoInvite(1, directory_kernel.Invite(op: iface.DirOp(ulid: clone(
+        op)), manage: directory_kernel.Manage(push: Granted, app: Installed(9, clone(app_owner))),
+        repo_id: iface.RepoId(id: repo), emails: words(emails), people: list.new(), mail: true,
+        locale: "en"))) {
         Ok(_) => Ok(()),
         Error(_) => Error("invitation \(op) was refused"),
     }

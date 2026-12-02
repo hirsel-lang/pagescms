@@ -56,7 +56,7 @@ fn run(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: RunAr
     let ask = iface.ActionAsk(run_key: string.from(run_key), workflow: string.from(action.workflow),
         ref_name: take ref_name, context: clone(a.context), inputs: take inputs)
     let got = repo_kernel.action_run(mut tx, t.k, now, ok, ask)
-    let op = repo.op_out(mut tx, t, now, take got)?
+    let op = repo.op_out(take got)?
     Ok(Started(run_key: take run_key, op: take op))
 }
 
@@ -68,7 +68,7 @@ fn cancel(mut tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, take a: Ca
     iface.OpId, iface.Refusal] {
     let now = repo.now_of(tx, t)?
     let got = repo_kernel.action_cancel(mut tx, t.k, now, p, a.run)
-    repo.op_out(mut tx, t, now, take got)
+    repo.op_out(take got)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),

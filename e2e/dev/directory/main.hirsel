@@ -10,8 +10,74 @@ const ISSUER: u8 = 3u8
 /// The token subject of the Directory-only entries.
 pub const DIRECTORY: String = "directory"
 
-pub type Tables: shareable + send {
+pub opaque type Tables: shareable + send {
     users: store.Table[String, iface.AuthUser]
+}
+
+/// The runner-given Caller of one entry call, minted only by this module's registration adapters.
+pub opaque scoped type Principal {
+    who: store.Caller
+}
+
+/// The caller of this entry call is the Directory harness.
+pub opaque scoped type Directory {
+    at: u8
+}
+
+fn subject_of(p: Principal) -> String {
+    if p.who.issuer == 1u8 {
+        return string.new()
+    }
+    match string.from_utf8(clone(p.who.subject)) {
+        Ok(text) => text,
+        Error(_) => string.new(),
+    }
+}
+
+pub fn directory(p: Principal) -> Result[Directory, iface.Refusal] in p {
+    if p.who.issuer == 1u8 || p.who.subject != string.as_bytes(DIRECTORY) {
+        return Error(PermissionDenied(string.from("Directory only")))
+    }
+    Ok(Directory(at: 0u8))
+}
+
+pub fn user_of(tx: store.Tx, t: Tables, p: Principal) -> Result[Option[iface.AuthUser],
+    iface.Refusal] {
+    match store.fetch(tx, t.users, subject_of(p)) {
+        Ok(found) => Ok(found),
+        Error(_) => Error(Unavailable(string.from("The directory store is unavailable"))),
+    }
+}
+
+pub fn user_put(mut tx: store.Tx, t: Tables, _d: Directory, take u: iface.AuthUser) -> Result[(),
+    iface.Refusal] {
+    match store.put(mut tx, t.users, string.from(u.id.ulid), u) {
+        Ok(_) => Ok(()),
+        Error(_) => Error(Unavailable(string.from("The directory store is unavailable"))),
+    }
+}
+
+fn adapt_transact[H, A, R, E](mut tx: store.Tx, h: H, c: store.Caller, take a: A, f: StaticFn[fn(
+    mut store.Tx, H, Principal, take A) -> Result[R, E]]) -> Result[R, E] {
+    (code.callable(f))(mut tx, h, Principal(who: clone(c)), take a)
+}
+
+fn adapt_query[H, A, R](tx: store.Tx, h: H, c: store.Caller, take a: A, f: StaticFn[fn(store.Tx, H,
+    Principal, take A) -> Result[runner.Answer[R], Capacity]]) -> Result[runner.Answer[R],
+    Capacity] {
+    (code.callable(f))(tx, h, Principal(who: clone(c)), take a)
+}
+
+pub fn transact_unrecovered[G: send, H: shareable + inert + send, A: codec, R: codec, E: codec](
+    mut r: runner.Registry[G, H], f: StaticFn[fn(mut store.Tx, H, Principal, take A) -> Result[R,
+    E]], n: u64, s: u64) -> Result[(), runner.RegisterError] {
+    runner.transact_via_unrecovered(mut r, f, f, adapt_transact, n, s)
+}
+
+pub fn query_as[G: send, H: shareable + inert + send, A: codec, R: codec](mut r: runner.Registry[G,
+    H], f: StaticFn[fn(store.Tx, H, Principal, take A) -> Result[runner.Answer[R], Capacity]],
+    take slots: runner.Slots[H], n: u64, s: u64) -> Result[(), runner.RegisterError] {
+    runner.query_as_via(mut r, f, f, adapt_query, take slots, n, s)
 }
 
 fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -92,38 +158,38 @@ fn verifier_of(keys_dir: Dir, a: Args, clock: Clock, random: Random, tasks: Task
     Ok(jwtbind.verifier(take issuer, Static(take keys), clock, random, tasks) ?=> |_e| invalid)
 }
 
-pub fn main(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+pub fn main(data: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, args: Args,
+    process: Process, errors: Stderr) -> Result[(), Exit] waits {
     let Some(_) = runner.launch_factory(clock, code.describe(register), code.describe(schema),
         code.describe(serve))? else {
         return Ok(())
     }
     runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
         runner.Ended, runner.MainError] waits {
-        let config = configuration(directory, keys, net, clock, random, tasks, args)?
+        let config = configuration(data, keys, net, clock, random, tasks, args)?
         Ok(runner.operate_report(take config, take stop, result.unwrap(runner.status_root()), None,
             errors) ?=> Start)
     })
 }
 
-fn serve(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
-    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+fn serve(data: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, args: Args,
+    process: Process, errors: Stderr) -> Result[(), Exit] waits {
     runner.serve_main(process, errors, tasks, scoped fn(take stop: Receiver[()]) -> Result[
         runner.Ended, runner.MainError] waits {
-        let config = configuration(directory, keys, net, clock, random, tasks, args)?
+        let config = configuration(data, keys, net, clock, random, tasks, args)?
         Ok(runner.serve_installed(args, take config, take stop, result.unwrap(runner.status_root()),
             errors) ?=> Start)
     })
 }
 
-fn configuration(directory: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
+fn configuration(data: Dir, keys: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
     args: Args) -> Result[runner.PlaceConfig[jwtbind.Grant, Tables, jwtbind.Grant],
     runner.MainError] waits {
     let selected = runner.launch_selection(args) ?=> Usage
     let origin = websocket_origin(args) ?=> Usage
     let verifier = verifier_of(keys, args, clock, random, tasks) ?=> Usage
     let session = runner.wire_defaults(65536u64, take origin)
-    Ok(runner.PlaceConfig(startup: None, backing: runner.disk_backing(directory),
+    Ok(runner.PlaceConfig(startup: None, backing: runner.disk_backing(data),
         sizes: store.default_settings(), selection: take selected, place: code.describe(register),
         n_place: PLACE_BYTES, schema: code.describe(schema), session: take session,
         max_sessions: 32u64, proxies: list.new(), publisher_bytes: Some(8388608u64), listen: Tcp(

@@ -23,10 +23,10 @@ pub fn now_of(tx: store.Tx, t: main.Tables) -> Result[u64, iface.Refusal] {
     })
 }
 
-/// Writes the effects of a kernel call as the queue rows `claim` hands out.
-pub fn effects(mut tx: store.Tx, t: main.Tables, now: u64, take out: List[iface.RepoEffect]) ->
-    Result[(), iface.Refusal] {
-    repo_kernel.queued(mut tx, t.k, now, out) ?=> fault
+/// Writes the effects of a Directory-only kernel call as the queue rows `claim` hands out.
+pub fn effects(mut tx: store.Tx, t: main.Tables, d: repo_kernel.Directory, now: u64, take out: List[
+    iface.RepoEffect]) -> Result[(), iface.Refusal] {
+    repo_kernel.queued(mut tx, t.k, d, now, out) ?=> fault
     Ok(())
 }
 
@@ -406,11 +406,10 @@ pub fn draft_ref(tx: store.Tx, t: main.Tables, p: repo_kernel.Principal, branch:
         path: take resolved))
 }
 
-/// The op id of a kernel call, its effects queued.
-pub fn op_out(mut tx: store.Tx, t: main.Tables, now: u64, take r: Result[repo_kernel.Out[
-    iface.OpId], repo_kernel.Fault]) -> Result[iface.OpId, iface.Refusal] {
-    let repo_kernel.Out(reply: take op, effects: take out) = r ?=> fault
-    effects(mut tx, t, now, take out)?
+/// The op id of a kernel call (`GitHubOp` is already its outbox row).
+pub fn op_out(take r: Result[repo_kernel.Out[iface.OpId], repo_kernel.Fault]) -> Result[iface.OpId,
+    iface.Refusal] {
+    let repo_kernel.Out(reply: take op, ..) = r ?=> fault
     Ok(take op)
 }
 
@@ -420,7 +419,7 @@ pub fn commit(mut tx: store.Tx, t: main.Tables, ok: repo_kernel.Allowed, take ki
     let now = now_of(tx, t)?
     let ask = repo_kernel.NewOp(kind: take kind, message: string.from(message), files: take files)
     let got = repo_kernel.submit(mut tx, t.k, now, ok, ask)
-    op_out(mut tx, t, now, take got)
+    op_out(take got)
 }
 
 pub fn one(take f: repo_kernel.NewFile) -> List[repo_kernel.NewFile] {

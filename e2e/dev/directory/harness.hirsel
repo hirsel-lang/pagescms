@@ -1,16 +1,11 @@
 // `harness.user`: the harness signs a user in by writing them here (token subject `directory`).
-fn user(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take u: iface.AuthUser) -> Result[
-    (), iface.Refusal] {
-    if caller.subject != string.as_bytes(main.DIRECTORY) {
-        return Error(PermissionDenied(string.from("Directory only")))
-    }
-    match store.put(mut tx, t.users, string.from(u.id.ulid), u) {
-        Ok(_) => Ok(()),
-        Error(_) => Error(Unavailable(string.from("The directory store is unavailable"))),
-    }
+fn user(mut tx: store.Tx, t: main.Tables, p: main.Principal, take u: iface.AuthUser) -> Result[(),
+    iface.Refusal] {
+    let d = main.directory(p)?
+    main.user_put(mut tx, t, d, take u)
 }
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(user), 1048576u64, runner.DEFAULT_STEPS)
+    main.transact_unrecovered(mut r, code.describe(user), 1048576u64, runner.DEFAULT_STEPS)
 }

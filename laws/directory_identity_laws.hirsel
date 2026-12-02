@@ -84,15 +84,19 @@ fn k1_provider(tag: u8) -> iface.Provider {
 // ---- The Directory under test ----------------------------------------------------------------
 type K1Call: send = Settings(iface.Deployment) | Send(directory_kernel.OtpSend) | Guess(String,
     Bytes, iface.Uid, directory_kernel.SessionAsk) | OAuth(directory_kernel.OAuthProfile) | Begin(
-    directory_kernel.OAuthBegin) | Unlink(directory_kernel.Unlink) | AllowAdd(
-    directory_kernel.AllowAdd) | AllowRemove(directory_kernel.AllowRemove) | PutUser(iface.Uid,
-    iface.UserRow) | Member(iface.RepoId, iface.Email, iface.MembershipRow) | DeleteBegin(
-    directory_kernel.DeleteAsk) | DeleteAnswer(directory_kernel.DeleteAnswer) | DeleteResume | Live(
-    String) | Sessions | Users | Identities | UserOf(iface.Uid) | Naming(iface.Uid, iface.Email)
+    directory_kernel.OAuthBegin) | Unlink(String, directory_kernel.Unlink) | AllowAdd(String,
+    directory_kernel.AllowAdd) | AllowRemove(String, String) | ProfileUpdate(String,
+    directory_kernel.ProfileUpdate) | PreferencesUpdate(String, iface.Preferences) | LanguageUpdate(
+    String, String) | CompleteOnboarding(String) | AccountSettings(String) | AdminAllowlist(String)
+    | AdminUsers(String) | AdminRevokeUser(String, iface.Uid) | AdminRevokeAll(String) | SignOut(
+    String) | PutUser(iface.Uid, iface.UserRow) | Member(iface.RepoId, iface.Email,
+    iface.MembershipRow) | DeleteBegin(String, directory_kernel.DeleteAsk) | DeleteAnswer(
+    directory_kernel.DeleteAnswer) | DeleteResume | Live(String) | Sessions | Users | Identities
+    | UserOf(iface.Uid) | Naming(iface.Uid, iface.Email)
 
 type K1Out: send = Effects(List[iface.DirectoryEffect]) | Signed(directory_kernel.SignIn) | Started(
     directory_kernel.DeleteStarted) | Flag(bool) | Number(u64) | Owned(List[(u8, String,
-    iface.Uid)]) | User(Option[iface.UserRow])
+    iface.Uid)]) | User(Option[iface.UserRow]) | SettingsOut(directory_kernel.AccountSettings)
 
 type K1Env: send {
     t: directory_kernel.IdentityTables,
@@ -241,9 +245,69 @@ fn k1_tx(mut tx: store.Tx, e: K1Env) -> Result[K1Out, directory_kernel.IdentityF
         OAuth(profile) => Ok(Signed(directory_kernel.oauth_sign_in(mut tx, e.t, e.now_ms,
             profile)?)),
         Begin(ask) => Ok(Effects(directory_kernel.oauth_begin(mut tx, e.t, e.now_ms, ask)?)),
-        Unlink(ask) => Ok(Effects(directory_kernel.unlink(mut tx, e.t, e.now_ms, ask)?)),
-        AllowAdd(ask) => Ok(Effects(directory_kernel.allow_add(mut tx, e.t, e.now_ms, ask)?)),
-        AllowRemove(ask) => Ok(Effects(directory_kernel.allow_remove(mut tx, e.t, e.now_ms, ask)?)),
+        Unlink(sid, ask) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Effects(directory_kernel.unlink(mut tx, e.t, e.now_ms, s, ask)?))
+        },
+        AllowAdd(sid, ask) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            Ok(Effects(directory_kernel.allow_add(mut tx, e.t, e.now_ms, a, ask)?))
+        },
+        AllowRemove(sid, id) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            Ok(Effects(directory_kernel.allow_remove(mut tx, e.t, e.now_ms, a, id)?))
+        },
+        ProfileUpdate(sid, ask) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Effects(directory_kernel.account_update(mut tx, e.t, e.now_ms, s, ask)?))
+        },
+        PreferencesUpdate(sid, prefs) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Effects(directory_kernel.account_preferences(mut tx, e.t, e.now_ms, s, prefs)?))
+        },
+        LanguageUpdate(sid, lang) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Effects(directory_kernel.account_language(mut tx, e.t, e.now_ms, s, lang)?))
+        },
+        CompleteOnboarding(sid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Effects(directory_kernel.account_complete_onboarding(mut tx, e.t, e.now_ms, s)?))
+        },
+        AccountSettings(sid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(SettingsOut(directory_kernel.account_settings(tx, e.t, s)?))
+        },
+        AdminAllowlist(sid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            let _ = directory_kernel.admin_allowlist(tx, e.t, a, "", 1)?
+            Ok(Flag(true))
+        },
+        AdminUsers(sid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            let _ = directory_kernel.admin_users(tx, e.t, e.now_ms, a,
+                directory_kernel.AdminUsersAsk(search: "", page: 1))?
+            Ok(Flag(true))
+        },
+        AdminRevokeUser(sid, uid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            let _ = directory_kernel.admin_revoke_user(mut tx, e.t, e.now_ms, a, uid)?
+            Ok(Flag(true))
+        },
+        AdminRevokeAll(sid) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            let a = directory_kernel.admin(tx, e.t, s)?
+            let _ = directory_kernel.admin_revoke_all(mut tx, e.t, e.now_ms, a)?
+            Ok(Flag(true))
+        },
+        SignOut(sid) => {
+            let _ = directory_kernel.sign_out(mut tx, e.t, e.now_ms, sid)?
+            Ok(Flag(true))
+        },
         PutUser(uid, row) => {
             store.put(mut tx, e.t.users, clone(uid), clone(row)) ?=> Store
             store.put(mut tx, e.t.users_by_email, clone(row.email), clone(uid)) ?=> Store
@@ -253,13 +317,17 @@ fn k1_tx(mut tx: store.Tx, e: K1Env) -> Result[K1Out, directory_kernel.IdentityF
             directory_kernel.membership_set(mut tx, e.t, repo, email, Some(clone(row)))?
             Ok(Flag(true))
         },
-        DeleteBegin(ask) => Ok(Started(directory_kernel.delete_begin(mut tx, e.t, e.now_ms, ask)?)),
+        DeleteBegin(sid, ask) => {
+            let s = directory_kernel.session(tx, e.t, e.now_ms, sid)?
+            Ok(Started(directory_kernel.delete_begin(mut tx, e.t, e.now_ms, s, ask)?))
+        },
         DeleteAnswer(answer) => Ok(Effects(directory_kernel.delete_answer(mut tx, e.t, e.now_ms,
             answer)?)),
         DeleteResume => Ok(Effects(directory_kernel.delete_resume(mut tx, e.t, e.now_ms, ())?)),
-        Live(sid) => match directory_kernel.session_check(tx, e.t, e.now_ms, sid)? {
-            Some(_) => Ok(Flag(true)),
-            None => Ok(Flag(false)),
+        Live(sid) => match directory_kernel.session(tx, e.t, e.now_ms, sid) {
+            Ok(_) => Ok(Flag(true)),
+            Error(Refused(Unauthenticated)) => Ok(Flag(false)),
+            Error(take err) => Error(take err),
         },
         Sessions => {
             let mut n = 0u64
@@ -607,15 +675,14 @@ fn k1_admitted(rules: u64, address: u64) -> bool {
     false
 }
 
-fn k1_toggle(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, rules: u64,
-    i: u64) -> u64 waits {
-    let root = k1_uid("root")
+fn k1_toggle(mut db: store.Db, t: directory_kernel.IdentityTables, now_ms: u64, root_sid: String,
+    rules: u64, i: u64) -> u64 waits {
     if (rules >> i) & 1 == 1 {
-        let _ = k1_effects(mut db, t, now_ms, AllowRemove(directory_kernel.AllowRemove(
-            by: take root, id: k1_numbered("rule-", i, 1))))
+        let _ = k1_effects(mut db, t, now_ms, AllowRemove(clone(root_sid), k1_numbered("rule-", i,
+            1)))
     } else {
         let rule = k1_rule(i)
-        let _ = k1_effects(mut db, t, now_ms, AllowAdd(directory_kernel.AllowAdd(by: take root,
+        let _ = k1_effects(mut db, t, now_ms, AllowAdd(clone(root_sid), directory_kernel.AllowAdd(
             kind: rule.0, value: clone(rule.1), id: k1_numbered("rule-", i, 1))))
     }
     rules ^ (1 << i)
@@ -648,9 +715,9 @@ fn k1_gate_run(seed: u64, mut tally: K1Gate) -> Result[(), String] waits {
     while step < 150 {
         step += 1
         now += 660000
-        rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+        rules = k1_toggle(mut db, t, now, root.2, rules, k1_under(mut g, 6))
         if k1_chance(mut g, 40) {
-            rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+            rules = k1_toggle(mut db, t, now, root.2, rules, k1_under(mut g, 6))
         }
         let a = k1_under(mut g, 7)
         let typed = k1_address(a)
@@ -673,7 +740,7 @@ fn k1_gate_run(seed: u64, mut tally: K1Gate) -> Result[(), String] waits {
                     return k1_want(false, seed, step, "an admitted address got no mail")
                 }
                 if k1_chance(mut g, 40) {
-                    rules = k1_toggle(mut db, t, now, rules, k1_under(mut g, 6))
+                    rules = k1_toggle(mut db, t, now, root.2, rules, k1_under(mut g, 6))
                 }
                 if !k1_admitted(rules, a) {
                     wanted = 5
@@ -958,8 +1025,8 @@ fn k1_unlink_run(seed: u64, mut tally: K1Unlinks) -> Result[(), String] waits {
                 tally.removed += 1
                 held = k1_without(held, account)
             }
-            let got: u8 = match k1_run(mut db, t, at, Unlink(directory_kernel.Unlink(sid: clone(
-                entered.2), provider: k1_provider(tag), account_id: clone(account)))) {
+            let got: u8 = match k1_run(mut db, t, at, Unlink(clone(entered.2),
+                directory_kernel.Unlink(provider: k1_provider(tag), account_id: clone(account)))) {
                 Ok(Effects(_)) => 0,
                 Error(Auth(SessionNotFresh)) => 1,
                 Error(Auth(FailedToUnlinkLastAccount)) => 2,
@@ -1175,8 +1242,8 @@ fn k1_delete_run(seed: u64, mut tally: K1Deletes) -> Result[(), String] waits {
         }
         id += 1
     }
-    let started = match k1_run(mut db, t, now, DeleteBegin(directory_kernel.DeleteAsk(sid: clone(
-        vic.2), uid: k1_uid("vic"), email: " Vic@X.example ", op: iface.DirOp(ulid: "op-1")))) {
+    let started = match k1_run(mut db, t, now, DeleteBegin(clone(vic.2), directory_kernel.DeleteAsk(
+        email: " Vic@X.example ", op: iface.DirOp(ulid: "op-1")))) {
         Ok(Started(take s)) => take s,
         _ => return k1_want(false, seed, 0, "the deletion was refused"),
     }
@@ -1274,4 +1341,102 @@ fn delete_account_resumes(c: Clock, r: Random) -> Result[(), String] waits {
     k1_reached(tally.purged, "a purged Repo")?
     k1_reached(tally.nowhere, "a user in no repository")?
     k1_reached(tally.ended, "a finished deletion")
+}
+
+/// Bug: a caller-supplied uid reaches another user's rows without a session proof for that user,
+/// a non-admin session reaches admin entries, or an expired/signed-out/unknown session mints one.
+@test
+fn session_gates_user_rows(c: Clock, r: Random) -> Result[(), String] waits {
+    let mut db = k1_open()
+    let t = k1_declare(mut db)
+    let mut next = 0u64
+    let now = 1000000u64
+    let mut admins: List[iface.Email] = list.new()
+    list.push(mut admins, k1_email("root@corp.example"))
+    let _ = k1_effects(mut db, t, now, Settings(iface.Deployment(default_language: "en",
+        admin_emails: take admins, methods: iface.Methods(github: true, google: true,
+        email: true))))
+    let root = k1_code_in(mut db, t, now, "root@corp.example", "root", mut next)
+    let ann = k1_code_in(mut db, t, now, "ann@x.example", "ann", mut next)
+    let bob = k1_code_in(mut db, t, now, "bob@x.example", "bob", mut next)
+    k1_want(root.0 == 1 && ann.0 == 1 && bob.0 == 1, 0, 1, "the users did not sign in")?
+    // Every user entry takes a Session proof minted from the caller's own session id (no raw uid
+    // parameter exists). Ann's updates only touch Ann's row and never Bob's.
+    let _ = k1_effects(mut db, t, now, ProfileUpdate(clone(ann.2), directory_kernel.ProfileUpdate(
+        name: "Ann", image: None)))
+    let _ = k1_effects(mut db, t, now, PreferencesUpdate(clone(ann.2), iface.Preferences(
+        new_translations: Copy)))
+    let _ = k1_effects(mut db, t, now, LanguageUpdate(clone(ann.2), "fr"))
+    let _ = k1_effects(mut db, t, now, CompleteOnboarding(clone(ann.2)))
+    let ann_updated = match k1_run(mut db, t, now, UserOf(k1_uid("ann"))) {
+        Ok(User(Some(row))) => row.name == "Ann" && row.language == Some("fr"),
+        _ => false,
+    }
+    let bob_intact = match k1_run(mut db, t, now, UserOf(k1_uid("bob"))) {
+        Ok(User(Some(row))) => row.name == "" && row.language == None &&
+            row.onboarding_completed_ms == None,
+        _ => false,
+    }
+    k1_want(ann_updated && bob_intact, 0, 2,
+        "a session-gated update did not stay on the session's own user")?
+    let ann_settings = match k1_run(mut db, t, now, AccountSettings(clone(ann.2))) {
+        Ok(SettingsOut(s)) => s.language == Some("fr"),
+        _ => false,
+    }
+    let bob_settings = match k1_run(mut db, t, now, AccountSettings(clone(bob.2))) {
+        Ok(SettingsOut(s)) => s.language == None,
+        _ => false,
+    }
+    k1_want(ann_settings && bob_settings, 0, 3, "account_settings leaked another user's settings")?
+    // Ann cannot delete Bob's account by typing Bob's email under Ann's session.
+    let del_other = match k1_run(mut db, t, now, DeleteBegin(clone(ann.2),
+        directory_kernel.DeleteAsk(email: "bob@x.example", op: iface.DirOp(ulid: "op-del-1")))) {
+        Error(Refused(Invalid(_))) => true,
+        _ => false,
+    }
+    k1_want(del_other && k1_live(mut db, t, now, bob.2), 0, 4,
+        "delete_begin touched another user's account")?
+    // Non-admin session cannot mint an Admin proof or reach any admin entry.
+    let denied_add = match k1_run(mut db, t, now, AllowAdd(clone(ann.2), directory_kernel.AllowAdd(
+        kind: Address, value: "x@y.example", id: "r1"))) {
+        Error(Refused(PermissionDenied(_))) => true,
+        _ => false,
+    }
+    let denied_list = match k1_run(mut db, t, now, AdminAllowlist(clone(ann.2))) {
+        Error(Refused(PermissionDenied(_))) => true,
+        _ => false,
+    }
+    let denied_users = match k1_run(mut db, t, now, AdminUsers(clone(ann.2))) {
+        Error(Refused(PermissionDenied(_))) => true,
+        _ => false,
+    }
+    let denied_revoke = match k1_run(mut db, t, now, AdminRevokeUser(clone(ann.2), k1_uid("bob"))) {
+        Error(Refused(PermissionDenied(_))) => true,
+        _ => false,
+    }
+    let denied_all = match k1_run(mut db, t, now, AdminRevokeAll(clone(ann.2))) {
+        Error(Refused(PermissionDenied(_))) => true,
+        _ => false,
+    }
+    k1_want(denied_add && denied_list && denied_users && denied_revoke && denied_all, 0, 5,
+        "a non-admin session reached an admin entry")?
+    // Unknown, signed-out, and expired sessions cannot mint a Session proof.
+    let unknown_refused = match k1_run(mut db, t, now, ProfileUpdate("s000000000000000000000",
+        directory_kernel.ProfileUpdate(name: "Ghost", image: None))) {
+        Error(Refused(Unauthenticated)) => true,
+        _ => false,
+    }
+    let expired_refused = match k1_run(mut db, t, now + directory_kernel.SESSION_MS, ProfileUpdate(
+        clone(ann.2), directory_kernel.ProfileUpdate(name: "Expired", image: None))) {
+        Error(Refused(Unauthenticated)) => true,
+        _ => false,
+    }
+    let _ = k1_run(mut db, t, now, SignOut(clone(ann.2)))
+    let signed_out_refused = match k1_run(mut db, t, now, ProfileUpdate(clone(ann.2),
+        directory_kernel.ProfileUpdate(name: "AfterSignOut", image: None))) {
+        Error(Refused(Unauthenticated)) => true,
+        _ => false,
+    }
+    k1_want(unknown_refused && expired_refused && signed_out_refused, 0, 6,
+        "an invalid, expired or signed-out session minted a Session proof")
 }

@@ -765,8 +765,8 @@ fn ob_number(s: String) -> Option[u64] {
 /// Where `entry.create` writes, as upstream's create chose: `path` when it is free, else the copy
 /// one above the highest numbered sibling in the mirror, its `-n` at byte `number_at` of `path`
 /// (`hello-1.fr.md`, or `post-1/index.md` for a bundle).
-pub fn create_path(tx: store.Tx, t: DraftTables, branch: String, path: String, number_at: u32) ->
-    Result[String, Fault] {
+pub fn create_path(tx: store.Tx, t: DraftTables, _w: Who, branch: String, path: String,
+    number_at: u32) -> Result[String, Fault] {
     if !ob_path_taken(tx, t, branch, path)? {
         return Ok(string.from(path))
     }
@@ -1796,9 +1796,9 @@ pub fn wake(mut tx: store.Tx, t: DraftTables, d: Directory, now: u64, budget: u6
 }
 
 /// Writes the row behind every `Queue` effect another part of the kernel returned, so `claim`
-/// hands the item out.
-pub fn queued(mut tx: store.Tx, t: DraftTables, now: u64, effects: List[iface.RepoEffect]) ->
-    Result[(), Fault] {
+/// hands the item out. Directory only.
+pub fn queued(mut tx: store.Tx, t: DraftTables, _d: Directory, now: u64, effects: List[
+    iface.RepoEffect]) -> Result[(), Fault] {
     for e in effects {
         if let Queue(item) = e {
             enqueue(mut tx, t, now, item)?
@@ -1816,7 +1816,7 @@ pub fn ingest_event(mut tx: store.Tx, t: DraftTables, d: Directory, now: u64, de
     if let Some(run) = got.run {
         workflow_run(mut tx, t, now, clone(run))?
     }
-    queued(mut tx, t, now, got.effects)?
+    queued(mut tx, t, d, now, got.effects)?
     Ok(Out(reply: clone(got.reply), effects: clone(got.effects)))
 }
 

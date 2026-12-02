@@ -90,12 +90,10 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             session: directory_kernel.SessionAsk(sid: clone(ask.sid), ip: "",
             user_agent: ""))) ?=> dir_fault)),
         RevokeUser(_, sid, uid) => {
-            let Some(meta) = directory_kernel.session_check(tx, t.identity, now_ms,
-                sid) ?=> dir_fault else {
-                return Error(Refused(Unauthenticated))
-            }
-            let _ = directory_kernel.admin_revoke_user(mut tx, t.identity, now_ms,
-                directory_kernel.RevokeUser(by: clone(meta.uid), uid: clone(uid))) ?=> dir_fault
+            let s = directory_kernel.session(tx, t.identity, now_ms, sid) ?=> dir_fault
+            let a = directory_kernel.admin(tx, t.identity, s) ?=> dir_fault
+            let _ = directory_kernel.admin_revoke_user(mut tx, t.identity, now_ms, a, clone(
+                uid)) ?=> dir_fault
             Ok(dir_effects(directory_kernel.revoke(mut tx, t.repos, now_ms, clone(
                 uid)) ?=> dir_repos_fault))
         },
@@ -152,19 +150,10 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             now_ms, directory_kernel.GrantedAsk(req: req, sid: clone(sid), want: WantToken(
             repo))) ?=> dir_fault)),
         Invite(ask) => {
-            let Some(meta) = directory_kernel.session_check(tx, t.identity, now_ms,
-                ask.sid) ?=> dir_fault else {
-                return Error(Refused(Unauthenticated))
-            }
-            let Some(user) = store.fetch(tx, t.identity.users, clone(meta.uid)) ?=> Store else {
-                return Error(Refused(Unauthenticated))
-            }
+            let s = directory_kernel.session(tx, t.identity, now_ms, ask.sid) ?=> dir_fault
             let Some((installation, login)) = ask.app else {
                 return Error(Refused(Unavailable("The GitHub App is not installed here")))
             }
-            let actor = directory_kernel.Actor(uid: clone(meta.uid), name: clone(user.name),
-                image: clone(user.image), email: clone(user.email),
-                email_verified: user.email_verified, github_login: clone(user.github_login))
             let push: directory_kernel.Push = if ask.push {
                 Granted
             } else {
@@ -172,10 +161,11 @@ pub fn dir_step(mut tx: store.Tx, t: DirTables, now_ms: u64, input: DirIn) -> Re
             }
             let mut emails: List[String] = list.new()
             list.push(mut emails, clone(ask.email))
-            Ok(dir_effects(directory_kernel.invite(mut tx, t.repos, now_ms, directory_kernel.Invite(
-                op: clone(ask.op), manage: directory_kernel.Manage(actor: take actor, push: push,
-                app: Installed(installation, clone(login))), repo_id: ask.repo, emails: take emails,
-                people: list.new(), mail: true, locale: "en")) ?=> dir_repos_fault))
+            Ok(dir_effects(directory_kernel.invite(mut tx, t.repos, now_ms, s,
+                directory_kernel.Invite(op: clone(ask.op), manage: directory_kernel.Manage(
+                push: push, app: Installed(installation, clone(login))), repo_id: ask.repo,
+                emails: take emails, people: list.new(), mail: true,
+                locale: "en")) ?=> dir_repos_fault))
         },
     }
 }
@@ -206,24 +196,25 @@ fn rk_sto[T](take r: Result[T, store.Error]) -> Result[T, PortError] {
 
 /// The reply of an access or mirror entry, with the queue row behind each `Queue` effect it
 /// returned, so `claim` hands the item out.
-fn rk_out(mut tx: store.Tx, t: RepoTables, now_ms: u64, take reply: iface.RepoReply,
-    take effects: List[iface.RepoEffect]) -> Result[RepoOut, PortError] {
-    rk(repo_kernel.queued(mut tx, t.k, now_ms, effects))?
+fn rk_out(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u64,
+    take reply: iface.RepoReply, take effects: List[iface.RepoEffect]) -> Result[RepoOut,
+    PortError] {
+    rk(repo_kernel.queued(mut tx, t.k, d, now_ms, effects))?
     Ok(RepoOut(reply: Some(take reply), effects: take effects, hold: None))
 }
 
-fn rk_pair(mut tx: store.Tx, t: RepoTables, now_ms: u64, take r: Result[(iface.RepoReply, List[
-    iface.RepoEffect]), store.Error]) -> Result[RepoOut, PortError] {
+fn rk_pair(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u64, take r: Result[(
+    iface.RepoReply, List[iface.RepoEffect]), store.Error]) -> Result[RepoOut, PortError] {
     match take r {
-        Ok((take reply, take effects)) => rk_out(mut tx, t, now_ms, take reply, take effects),
+        Ok((take reply, take effects)) => rk_out(mut tx, t, d, now_ms, take reply, take effects),
         Error(take e) => Error(Store(take e)),
     }
 }
 
-fn rk_mirror(mut tx: store.Tx, t: RepoTables, now_ms: u64, take r: Result[repo_kernel.Out[
-    iface.RepoReply], repo_kernel.Fault]) -> Result[RepoOut, PortError] {
+fn rk_mirror(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u64, take r: Result[
+    repo_kernel.Out[iface.RepoReply], repo_kernel.Fault]) -> Result[RepoOut, PortError] {
     let repo_kernel.Out(reply: take reply, effects: take effects) = rk(take r)?
-    rk_out(mut tx, t, now_ms, take reply, take effects)
+    rk_out(mut tx, t, d, now_ms, take reply, take effects)
 }
 
 fn rk_done(take effects: List[iface.RepoEffect]) -> RepoOut {
@@ -237,7 +228,7 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
     match call {
         Admit(a) => {
             let got = repo_kernel.admit(mut tx, t.k, d, a)
-            rk_pair(mut tx, t, now_ms, take got)
+            rk_pair(mut tx, t, d, now_ms, take got)
         },
         Revoke(uid, version) => {
             let reply = rk_sto(repo_kernel.revoke(mut tx, t.k, d, uid, version))?
@@ -245,15 +236,15 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
         },
         CollabPut(op, items) => {
             let got = repo_kernel.collab_put(mut tx, t.k, d, op, items, now_ms)
-            rk_pair(mut tx, t, now_ms, take got)
+            rk_pair(mut tx, t, d, now_ms, take got)
         },
         CollabRemove(op, email) => {
             let got = repo_kernel.collab_remove(mut tx, t.k, d, op, email, now_ms)
-            rk_pair(mut tx, t, now_ms, take got)
+            rk_pair(mut tx, t, d, now_ms, take got)
         },
         CollabRevoke(op, which) => {
             let got = repo_kernel.collab_revoke(mut tx, t.k, d, op, which, now_ms)
-            rk_pair(mut tx, t, now_ms, take got)
+            rk_pair(mut tx, t, d, now_ms, take got)
         },
         Forget(uid, email) => {
             let (take reply, take effects) = rk(repo_kernel.forget_user(mut tx, t.k, d, uid,
@@ -268,21 +259,21 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
         MirrorApply(batch) => {
             let got = repo_kernel.apply_batch(mut tx, t.k, d, now_ms, clone(batch),
                 repo_kernel.json_fields)
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         MirrorSeal(branch, target) => {
             let got = repo_kernel.mirror_seal(mut tx, t.k, d, now_ms, branch, clone(target),
                 repo_kernel.json_fields)
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         BranchesPut(heads, version) => {
             let got = repo_kernel.branches_put(mut tx, t.k, d, clone(heads), version)
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         ConfigPut(put) => {
             let got = repo_kernel.config_put(mut tx, t.k, d, now_ms, clone(put),
                 repo_kernel.json_fields)
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         Claim(within_ms) => {
             let repo_kernel.Out(reply: take got, effects: take effects) = rk(repo_kernel.claim(
@@ -318,7 +309,7 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
             repo_kernel.PURGE_ROWS))?)),
         Identify(facts) => {
             let got = repo_kernel.identify(mut tx, t.k, d, clone(facts))
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         AuthorizeMedia(ask) => {
             let reply: iface.RepoReply = Media(rk(repo_kernel.authorize_media(tx, t.k, d, now_ms,
@@ -327,7 +318,7 @@ fn rk_entry(mut tx: store.Tx, t: RepoTables, d: repo_kernel.Directory, now_ms: u
         },
         CacheReset(scope) => {
             let got = repo_kernel.cache_reset(mut tx, t.k, d, clone(scope))
-            rk_mirror(mut tx, t, now_ms, take got)
+            rk_mirror(mut tx, t, d, now_ms, take got)
         },
         Keys(keyset, signature) => {
             let reply = rk(repo_kernel.rotate_keys(mut tx, t.k, d, clone(keyset), signature))?

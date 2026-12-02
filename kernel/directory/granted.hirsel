@@ -129,20 +129,14 @@ fn granted_refusal(take why: Fault) -> Result[iface.Refusal, IdentityFault] {
 /// Runs the admission decision with what GitHub said. `open` and `mint` refuse before they
 /// write, so a refusal that ends the call commits nothing of theirs.
 fn granted_finish(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, req: u64, call: GrantedCall,
-    until_ms: u64, seen: Option[RepoSeen], push: Push) -> Result[GrantedStep, IdentityFault] {
-    let Some(user) = store.fetch(tx, t.identity.users, clone(call.uid)) ?=> Store else {
-        return Ok(granted_turned(req, Unauthenticated))
-    }
-    let actor = Actor(uid: clone(call.uid), name: clone(user.name), image: clone(user.image),
-        email: clone(user.email), email_verified: user.email_verified, github_login: clone(
-        user.github_login))
+    s: Session, seen: Option[RepoSeen], push: Push) -> Result[GrantedStep, IdentityFault] {
     match call.want {
         WantOpen(owner, name) => {
             let Some(take seed) = store.cell_fetch(tx, t.granted.seed) ?=> Store else {
                 return Ok(granted_turned(req, Unavailable("The Directory has not started")))
             }
-            match open(mut tx, t.repos, now_ms, Open(actor: take actor, owner: clone(owner),
-                name: clone(name), seen: clone(seen), push: push, seed: take seed)) {
+            match open(mut tx, t.repos, now_ms, s, Open(owner: clone(owner), name: clone(name),
+                seen: clone(seen), push: push, seed: take seed)) {
                 Ok(take done) => {
                     let (take how, take effects) = take done
                     let outcome: GrantedOutcome = match take how {
@@ -155,8 +149,7 @@ fn granted_finish(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, req: u64, c
                 Error(take why) => Ok(granted_turned(req, granted_refusal(take why)?)),
             }
         },
-        WantToken(id) => match mint(mut tx, t.repos, now_ms, Mint(actor: take actor, repo_id: id,
-            push: push, until_ms: until_ms)) {
+        WantToken(id) => match mint(mut tx, t.repos, now_ms, s, Mint(repo_id: id, push: push)) {
             Ok(take done) => {
                 let (take made, take effects) = take done
                 Ok(GrantedStep(effects: take effects, ended: Some(GrantedEnd(req: req,
@@ -172,16 +165,14 @@ fn granted_finish(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, req: u64, c
 /// decided at once, by membership alone; otherwise GitHub is asked about the repository.
 pub fn granted_begin(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: GrantedAsk) ->
     Result[GrantedStep, IdentityFault] {
-    let Some(meta) = session_check(tx, t.identity, now_ms, input.sid)? else {
-        return Error(Refused(Unauthenticated))
-    }
+    let s = session(tx, t.identity, now_ms, input.sid)?
     if let Some(_) = store.fetch(tx, t.granted.calls, input.req) ?=> Store {
         return Error(Refused(Conflict("call in flight")))
     }
-    let call = GrantedCall(sid: clone(input.sid), uid: clone(meta.uid), want: clone(input.want),
+    let call = GrantedCall(sid: clone(input.sid), uid: clone(s.uid), want: clone(input.want),
         held: None, expires_ms: now_ms + GRANTED_MS)
-    let Some(take wrapped) = github_token(tx, t.identity, now_ms, meta.uid)? else {
-        return granted_finish(mut tx, t, now_ms, input.req, call, meta.expires_ms, None, NoToken)
+    let Some(take wrapped) = github_token(tx, t.identity, now_ms, s.uid)? else {
+        return granted_finish(mut tx, t, now_ms, input.req, call, s, None, NoToken)
     }
     let target: github.Target = match input.want {
         WantOpen(owner, name) => Named(clone(owner), clone(name)),
@@ -245,10 +236,12 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
         return Ok(take nothing)
     }
     let _ = store.delete(mut tx, t.granted.calls, req) ?=> Store
-    let Some(meta) = session_check(tx, t.identity, now_ms, call.sid)? else {
-        return Ok(granted_turned(req, Unauthenticated))
+    let s = match session(tx, t.identity, now_ms, call.sid) {
+        Ok(take s) => take s,
+        Error(Refused(Unauthenticated)) => return Ok(granted_turned(req, Unauthenticated)),
+        Error(take other) => return Error(take other),
     }
-    if meta.uid != call.uid {
+    if s.uid != call.uid {
         return Ok(granted_turned(req, Unauthenticated))
     }
     if let Some(held) = call.held {
@@ -266,8 +259,7 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
             },
             Error(_) => return Ok(granted_turned(req, Unavailable("GitHub did not answer"))),
         }
-        return granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen),
-            held.push)
+        return granted_finish(mut tx, t, now_ms, req, call, s, Some(take seen), held.push)
     }
     let read = match input.answer {
         GitHub(Ok(resp)) => github.decode_repository(resp),
@@ -292,11 +284,11 @@ pub fn granted_answer(mut tx: store.Tx, t: DirectoryTables, now_ms: u64, input: 
                     github.repo_installation(seen.owner, seen.name)))
                 return Ok(GrantedStep(effects: take effects, ended: None))
             }
-            granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, Some(take seen), push)
+            granted_finish(mut tx, t, now_ms, req, call, s, Some(take seen), push)
         },
         Error(Status(status, _, _)) => {
             if status == 404 || status == 403 || status == 401 {
-                return granted_finish(mut tx, t, now_ms, req, call, meta.expires_ms, None, Denied)
+                return granted_finish(mut tx, t, now_ms, req, call, s, None, Denied)
             }
             Ok(granted_turned(req, Unavailable("GitHub did not answer")))
         },

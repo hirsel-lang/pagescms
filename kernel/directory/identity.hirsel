@@ -299,8 +299,63 @@ fn is_active(user: iface.UserRow) -> bool {
     }
 }
 
+/// The signed-in, active user of a verified session, minted only by `session` from
+/// `session_meta` and `users` in this transaction. Scoped to the call that checked the
+/// session: cannot be constructed, stored or carried into another transaction outside
+/// `directory_kernel`.
+pub opaque scoped type Session {
+    sid: String,
+    uid: iface.Uid,
+    created_ms: u64,
+    expires_ms: u64,
+    user: iface.UserRow
+}
+
+/// An active, verified instance administrator of this session, minted only by `admin`.
+pub opaque scoped type Admin {
+    uid: iface.Uid
+}
+
+/// The user id of a verified session (read-only; cannot mint a proof).
+pub fn session_uid(s: Session) -> iface.Uid {
+    clone(s.uid)
+}
+
+/// Verifies `sid` against `session_meta` and `users` and mints the call's `Session` proof,
+/// or refuses `Unauthenticated`.
+pub fn session(tx: store.Tx, t: IdentityTables, now_ms: u64, sid: String) -> Result[Session,
+    IdentityFault] in sid {
+    let Some(take meta) = store.fetch(tx, t.session_meta, clone(sid)) ?=> Store else {
+        return Error(Refused(Unauthenticated))
+    }
+    if now_ms >= meta.expires_ms {
+        return Error(Refused(Unauthenticated))
+    }
+    let Some(take user) = user_of(tx, t, meta.uid)? else {
+        return Error(Refused(Unauthenticated))
+    }
+    if !is_active(user) {
+        return Error(Refused(Unauthenticated))
+    }
+    Ok(Session(sid: clone(sid), uid: clone(meta.uid), created_ms: meta.created_ms,
+        expires_ms: meta.expires_ms, user: take user))
+}
+
+/// Checks that `s` is an active, verified instance administrator and mints an `Admin` proof,
+/// or refuses `PermissionDenied`.
+pub fn admin(tx: store.Tx, t: IdentityTables, s: Session) -> Result[Admin, IdentityFault] in s {
+    if !s.user.email_verified {
+        return Error(Refused(PermissionDenied("Administrator access is required.")))
+    }
+    let d = deployment(tx, t)?
+    if !list.contains(d.admin_emails, s.user.email) {
+        return Error(Refused(PermissionDenied("Administrator access is required.")))
+    }
+    Ok(Admin(uid: clone(s.uid)))
+}
+
 /// Instance admin: an active user whose verified email is in `admin_emails` (§2.4).
-pub fn is_admin(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[bool, IdentityFault] {
+fn is_admin(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[bool, IdentityFault] {
     let Some(user) = user_of(tx, t, uid)? else {
         return Ok(false)
     }
@@ -309,13 +364,6 @@ pub fn is_admin(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[bool,
     }
     let d = deployment(tx, t)?
     Ok(list.contains(d.admin_emails, user.email))
-}
-
-fn require_admin(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[(), IdentityFault] {
-    if is_admin(tx, t, uid)? {
-        return Ok(())
-    }
-    Error(Refused(PermissionDenied("Administrator access is required.")))
 }
 
 // ---- Rate tables (§3.5, §3.9) ---------------------------------------------------------------
@@ -465,7 +513,7 @@ fn session_start(mut tx: store.Tx, t: IdentityTables, now_ms: u64, uid: iface.Ui
 }
 
 /// The live session `sid`: its row exists, has not expired, and its user is active.
-pub fn session_check(tx: store.Tx, t: IdentityTables, now_ms: u64, sid: String) -> Result[Option[
+fn session_check(tx: store.Tx, t: IdentityTables, now_ms: u64, sid: String) -> Result[Option[
     SessionMeta], IdentityFault] {
     let Some(take meta) = store.fetch(tx, t.session_meta, clone(sid)) ?=> Store else {
         return Ok(None)
@@ -888,7 +936,7 @@ pub fn oauth_sign_in(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: OA
 }
 
 /// The identities of a user as `(provider_tag, account id)`, for the settings page.
-pub fn identities_of(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[List[(u8, String)],
+fn identities_of(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[List[(u8, String)],
     IdentityFault] {
     let mut out: List[(u8, String)] = list.new()
     let mut rows = store.range_prefix(tx, t.identities_by_user, clone(uid),
@@ -908,12 +956,12 @@ pub type AccountSettings: codec + send {
     github_available: bool
 }
 
-pub fn account_settings(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[AccountSettings,
+pub fn account_settings(tx: store.Tx, t: IdentityTables, s: Session) -> Result[AccountSettings,
     IdentityFault] {
-    let user = user_edit(tx, t, uid)?
+    let user = user_edit(tx, t, s.uid)?
     let d = deployment(tx, t)?
     let mut github = false
-    for held in identities_of(tx, t, uid)? {
+    for held in identities_of(tx, t, s.uid)? {
         if held.0 == provider_tag(GitHub) {
             github = true
         }
@@ -923,7 +971,6 @@ pub fn account_settings(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Resu
 }
 
 pub type Unlink: codec + send {
-    sid: String,
     provider: iface.Provider,
     account_id: String
 }
@@ -931,15 +978,12 @@ pub type Unlink: codec + send {
 /// `POST /api/auth/unlink-account`, upstream's three checks in its order (§3.2): the session
 /// is younger than 24 h, the user has more than one identity, the identity is theirs. Email
 /// codes are not an identity, so the last one stays even for a user who can sign in by code.
-pub fn unlink(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Unlink) -> Result[List[
-    iface.DirectoryEffect], IdentityFault] {
-    let Some(meta) = session_check(tx, t, now_ms, input.sid)? else {
-        return Error(Refused(Unauthenticated))
-    }
-    if now_ms - meta.created_ms >= FRESH_MS {
+pub fn unlink(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session, input: Unlink) ->
+    Result[List[iface.DirectoryEffect], IdentityFault] {
+    if now_ms - s.created_ms >= FRESH_MS {
         return Error(Auth(SessionNotFresh))
     }
-    let held = identities_of(tx, t, meta.uid)?
+    let held = identities_of(tx, t, s.uid)?
     if list.len(held) == 1 {
         return Error(Auth(FailedToUnlinkLastAccount))
     }
@@ -948,7 +992,7 @@ pub fn unlink(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Unlink) -
         return Error(Auth(AccountNotFound))
     }
     let _ = store.delete(mut tx, t.identities, clone(key)) ?=> Store
-    let _ = store.delete(mut tx, t.identities_by_user, (clone(meta.uid), key.0, clone(
+    let _ = store.delete(mut tx, t.identities_by_user, (clone(s.uid), key.0, clone(
         input.account_id))) ?=> Store
     Ok(list.new())
 }
@@ -968,14 +1012,13 @@ fn user_edit(tx: store.Tx, t: IdentityTables, uid: iface.Uid) -> Result[iface.Us
 /// `image` `None` keeps the picture. A picture is a data URL of at most 100 KB or an https
 /// URL. The first update completes onboarding.
 pub type ProfileUpdate: codec + send {
-    uid: iface.Uid,
     name: String,
     image: Option[String]
 }
 
-pub fn account_update(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: ProfileUpdate) ->
-    Result[List[iface.DirectoryEffect], IdentityFault] {
-    let mut user = user_edit(tx, t, input.uid)?
+pub fn account_update(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session,
+    input: ProfileUpdate) -> Result[List[iface.DirectoryEffect], IdentityFault] {
+    let mut user = user_edit(tx, t, s.uid)?
     let name: String = clone(string.trim(input.name))
     if string.byte_len(name) == 0 || string.byte_len(name) > NAME_MAX * 4 {
         return Error(Refused(Invalid("Invalid name")))
@@ -993,45 +1036,35 @@ pub fn account_update(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: P
     if let None = user.onboarding_completed_ms {
         user.onboarding_completed_ms = Some(now_ms)
     }
-    store.put(mut tx, t.users, clone(input.uid), take user) ?=> Store
+    store.put(mut tx, t.users, clone(s.uid), take user) ?=> Store
     Ok(list.new())
 }
 
-pub type PreferencesUpdate: codec + send {
-    uid: iface.Uid,
-    preferences: iface.Preferences
-}
-
-pub fn account_preferences(mut tx: store.Tx, t: IdentityTables, now_ms: u64,
-    input: PreferencesUpdate) -> Result[List[iface.DirectoryEffect], IdentityFault] {
-    let mut user = user_edit(tx, t, input.uid)?
-    user.preferences = clone(input.preferences)
+pub fn account_preferences(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session,
+    preferences: iface.Preferences) -> Result[List[iface.DirectoryEffect], IdentityFault] {
+    let mut user = user_edit(tx, t, s.uid)?
+    user.preferences = clone(preferences)
     user.updated_ms = now_ms
-    store.put(mut tx, t.users, clone(input.uid), take user) ?=> Store
+    store.put(mut tx, t.users, clone(s.uid), take user) ?=> Store
     Ok(list.new())
 }
 
-pub type LanguageUpdate: codec + send {
-    uid: iface.Uid,
-    language: String
+pub fn account_language(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session,
+    language: String) -> Result[List[iface.DirectoryEffect], IdentityFault] {
+    let mut user = user_edit(tx, t, s.uid)?
+    user.language = Some(clone(language))
+    user.updated_ms = now_ms
+    store.put(mut tx, t.users, clone(s.uid), take user) ?=> Store
+    Ok(list.new())
 }
 
-pub fn account_language(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: LanguageUpdate) ->
+pub fn account_complete_onboarding(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session) ->
     Result[List[iface.DirectoryEffect], IdentityFault] {
-    let mut user = user_edit(tx, t, input.uid)?
-    user.language = Some(clone(input.language))
-    user.updated_ms = now_ms
-    store.put(mut tx, t.users, clone(input.uid), take user) ?=> Store
-    Ok(list.new())
-}
-
-pub fn account_complete_onboarding(mut tx: store.Tx, t: IdentityTables, now_ms: u64,
-    uid: iface.Uid) -> Result[List[iface.DirectoryEffect], IdentityFault] {
-    let mut user = user_edit(tx, t, uid)?
+    let mut user = user_edit(tx, t, s.uid)?
     if let None = user.onboarding_completed_ms {
         user.onboarding_completed_ms = Some(now_ms)
         user.updated_ms = now_ms
-        store.put(mut tx, t.users, clone(uid), take user) ?=> Store
+        store.put(mut tx, t.users, clone(s.uid), take user) ?=> Store
     }
     Ok(list.new())
 }
@@ -1039,7 +1072,6 @@ pub fn account_complete_onboarding(mut tx: store.Tx, t: IdentityTables, now_ms: 
 // ---- Admin (§2.4 calls and views) -----------------------------------------------------------
 /// `id` is the rule's id, from the shell.
 pub type AllowAdd: codec + send {
-    by: iface.Uid,
     kind: AllowKind,
     value: String,
     id: String
@@ -1088,9 +1120,8 @@ fn allow_put(mut tx: store.Tx, t: IdentityTables, now_ms: u64, kind: AllowKind, 
         created_ms: now_ms)) ?=> Store)
 }
 
-pub fn allow_add(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: AllowAdd) -> Result[List[
-    iface.DirectoryEffect], IdentityFault] {
-    require_admin(tx, t, input.by)?
+pub fn allow_add(mut tx: store.Tx, t: IdentityTables, now_ms: u64, _a: Admin, input: AllowAdd) ->
+    Result[List[iface.DirectoryEffect], IdentityFault] {
     let Some(value) = allow_value(input.kind, input.value) else {
         return Error(Refused(Invalid("Enter a valid rule.")))
     }
@@ -1104,13 +1135,11 @@ pub type AllowEmail: codec + send {
 }
 
 pub type AllowAddEmails: codec + send {
-    by: iface.Uid,
     emails: List[AllowEmail]
 }
 
-pub fn allow_add_emails(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: AllowAddEmails) ->
-    Result[List[iface.DirectoryEffect], IdentityFault] {
-    require_admin(tx, t, input.by)?
+pub fn allow_add_emails(mut tx: store.Tx, t: IdentityTables, now_ms: u64, _a: Admin,
+    input: AllowAddEmails) -> Result[List[iface.DirectoryEffect], IdentityFault] {
     if list.len(input.emails) == 0 {
         return Error(Refused(Invalid("Invalid email list")))
     }
@@ -1123,20 +1152,14 @@ pub fn allow_add_emails(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input:
     Ok(list.new())
 }
 
-pub type AllowRemove: codec + send {
-    by: iface.Uid,
-    id: String
-}
-
-pub fn allow_remove(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: AllowRemove) -> Result[
-    List[iface.DirectoryEffect], IdentityFault] {
+pub fn allow_remove(mut tx: store.Tx, t: IdentityTables, now_ms: u64, _a: Admin, id: String) ->
+    Result[List[iface.DirectoryEffect], IdentityFault] {
     let _ = now_ms
-    require_admin(tx, t, input.by)?
     let mut found: List[(u8, String)] = list.new()
     {
         let mut rows = store.range(tx, t.allow_rules, Unbounded, Unbounded) ?=> Store
         while let Some((k, rule)) = store.next_in(tx, mut rows) ?=> Store {
-            if rule.id == input.id {
+            if rule.id == id {
                 list.push(mut found, (k.0, clone(k.1)))
             }
         }
@@ -1170,9 +1193,8 @@ fn pages_of(total: u64) -> u64 {
 
 /// The `admin_allowlist` view: the rules whose value contains `filter` (case-insensitive; an
 /// empty search matches all), newest first, then by id descending; `page` counts from 1.
-pub fn admin_allowlist(tx: store.Tx, t: IdentityTables, by: iface.Uid, filter: String, page: u64) ->
+pub fn admin_allowlist(tx: store.Tx, t: IdentityTables, _a: Admin, filter: String, page: u64) ->
     Result[AllowPage, IdentityFault] {
-    require_admin(tx, t, by)?
     let needle = lowercase(string.trim(filter))
     let mut all: List[AllowView] = list.new()
     let mut rows = store.range(tx, t.allow_rules, Unbounded, Unbounded) ?=> Store
@@ -1221,16 +1243,14 @@ pub type AdminUsers: codec + send {
 }
 
 pub type AdminUsersAsk: codec + send {
-    by: iface.Uid,
     search: String,
     page: u64
 }
 
 /// The `admin_users` view: users whose name, email or GitHub login contains `search`
 /// (case-insensitive), newest first, ten to a page, with their session counts.
-pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, input: AdminUsersAsk) -> Result[
-    AdminUsers, IdentityFault] {
-    require_admin(tx, t, input.by)?
+pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, _a: Admin, input: AdminUsersAsk) ->
+    Result[AdminUsers, IdentityFault] {
     let needle = lowercase(input.search)
     let mut total = 0u64
     let mut hits: List[(iface.Uid, iface.UserRow)] = list.new()
@@ -1283,23 +1303,16 @@ pub fn admin_users(tx: store.Tx, t: IdentityTables, now_ms: u64, input: AdminUse
         matching)))
 }
 
-pub type RevokeUser: codec + send {
-    by: iface.Uid,
-    uid: iface.Uid
-}
-
-pub fn admin_revoke_user(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: RevokeUser) ->
-    Result[Revoked, IdentityFault] {
+pub fn admin_revoke_user(mut tx: store.Tx, t: IdentityTables, now_ms: u64, a: Admin,
+    uid: iface.Uid) -> Result[Revoked, IdentityFault] {
     let _ = now_ms
-    require_admin(tx, t, input.by)?
-    let sessions = sessions_drop_user(mut tx, t, input.uid)?
-    Ok(Revoked(sessions: take sessions, signed_out: input.by == input.uid))
+    let sessions = sessions_drop_user(mut tx, t, uid)?
+    Ok(Revoked(sessions: take sessions, signed_out: a.uid == uid))
 }
 
-pub fn admin_revoke_all(mut tx: store.Tx, t: IdentityTables, now_ms: u64, by: iface.Uid) -> Result[
+pub fn admin_revoke_all(mut tx: store.Tx, t: IdentityTables, now_ms: u64, _a: Admin) -> Result[
     Revoked, IdentityFault] {
     let _ = now_ms
-    require_admin(tx, t, by)?
     let mut sessions: List[String] = list.new()
     {
         let mut rows = store.range(tx, t.session_meta, Unbounded, Unbounded) ?=> Store
@@ -1393,11 +1406,8 @@ pub fn ticket_read(given: iface.Ticket) -> Option[IdentityTicket] {
     }
 }
 
-/// `uid` and `email` are the request's account id and typed confirmation; `op` is a new
-/// ULID from the shell.
+/// `email` is the typed confirmation; `op` is a new ULID from the shell.
 pub type DeleteAsk: codec + send {
-    sid: String,
-    uid: iface.Uid,
     email: String,
     op: iface.DirOp
 }
@@ -1456,25 +1466,19 @@ fn delete_advance(mut tx: store.Tx, t: IdentityTables, now_ms: u64, op: iface.Di
     Ok(take effects)
 }
 
-/// `account.delete` (§3.6). Upstream's checks: the signed-in account is the one named, the
-/// typed email is its email, the session is younger than 24 h. Then step 1 in this
-/// transaction: the user is `Deleting` and can do nothing, every session, identity, code and
-/// OAuth state of theirs is gone, and the op row holds what is left. The effects are a
-/// `Forget` for every repository whose membership names the user.
-pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: DeleteAsk) -> Result[
-    DeleteStarted, IdentityFault] {
-    let Some(meta) = session_check(tx, t, now_ms, input.sid)? else {
-        return Error(Refused(Unauthenticated))
-    }
-    if meta.uid != input.uid {
-        return Error(Refused(Invalid("Your signed-in account changed. Reload and try again.")))
-    }
-    let mut user = user_edit(tx, t, input.uid)?
+/// `account.delete` (§3.6). Upstream's checks: the typed email is the session's account email,
+/// the session is younger than 24 h. Then step 1 in this transaction: the user is `Deleting` and
+/// can do nothing, every session, identity, code and OAuth state of theirs is gone, and the op
+/// row holds what is left. The effects are a `Forget` for every repository whose membership names
+/// the user.
+pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, s: Session,
+    input: DeleteAsk) -> Result[DeleteStarted, IdentityFault] {
+    let mut user = user_edit(tx, t, s.uid)?
     let email: iface.Email = clone(user.email)
     if lowercase(string.trim(input.email)) != email.lower {
         return Error(Refused(Invalid("Enter your account email to confirm deletion.")))
     }
-    if now_ms - meta.created_ms >= FRESH_MS {
+    if now_ms - s.created_ms >= FRESH_MS {
         return Error(Refused(PermissionDenied("reauthentication-required")))
     }
     if let Some(_) = store.fetch(tx, t.ops, clone(input.op)) ?=> Store {
@@ -1482,11 +1486,11 @@ pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Del
     }
     user.state = Deleting
     user.updated_ms = now_ms
-    store.put(mut tx, t.users, clone(input.uid), take user) ?=> Store
-    let revoked = sessions_drop_user(mut tx, t, input.uid)?
-    for k in identities_of(tx, t, input.uid)? {
+    store.put(mut tx, t.users, clone(s.uid), take user) ?=> Store
+    let revoked = sessions_drop_user(mut tx, t, s.uid)?
+    for k in identities_of(tx, t, s.uid)? {
         let _ = store.delete(mut tx, t.identities, (k.0, clone(k.1))) ?=> Store
-        let _ = store.delete(mut tx, t.identities_by_user, (clone(input.uid), k.0, clone(
+        let _ = store.delete(mut tx, t.identities_by_user, (clone(s.uid), k.0, clone(
             k.1))) ?=> Store
     }
     let _ = store.delete(mut tx, t.email_codes, clone(email)) ?=> Store
@@ -1495,7 +1499,7 @@ pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Del
         let mut rows = store.range(tx, t.oauth_states, Unbounded, Unbounded) ?=> Store
         while let Some((state, row)) = store.next_in(tx, mut rows) ?=> Store {
             if let Some(link) = row.link_uid {
-                if link == input.uid {
+                if link == s.uid {
                     list.push(mut states, clone(state))
                 }
             }
@@ -1509,7 +1513,7 @@ pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Del
         let mut rows = store.range(tx, t.callbacks, Unbounded, Unbounded) ?=> Store
         while let Some((req, row)) = store.next_in(tx, mut rows) ?=> Store {
             if let Some(link) = row.link_uid {
-                if link == input.uid {
+                if link == s.uid {
                     list.push(mut flights, req)
                 }
             }
@@ -1519,7 +1523,7 @@ pub fn delete_begin(mut tx: store.Tx, t: IdentityTables, now_ms: u64, input: Del
         let _ = store.delete(mut tx, t.callbacks, req) ?=> Store
     }
     store.put(mut tx, t.ops, clone(input.op), iface.OpRow(starter: None, body: DeleteAccount(clone(
-        input.uid), clone(email), list.new()), phase: Running(1), created_ms: now_ms,
+        s.uid), clone(email), list.new()), phase: Running(1), created_ms: now_ms,
         updated_ms: now_ms)) ?=> Store
     let effects = delete_advance(mut tx, t, now_ms, input.op)?
     Ok(DeleteStarted(revoked: take revoked, effects: take effects))

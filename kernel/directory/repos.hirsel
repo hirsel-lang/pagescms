@@ -373,14 +373,20 @@ pub fn capacity_note(tx: store.Tx, t: RepoTables) -> Result[Option[CapacityNote]
 }
 
 // ---- Admission (§2.6) ----------------------------------------------------------------------
-/// The signed-in user, read from `users` by the caller in the same transaction.
-pub type Actor: codec + send {
+/// The signed-in user, derived from a verified `Session` proof.
+type Actor: codec + send {
     uid: iface.Uid,
     name: String,
     image: String,
     email: iface.Email,
     email_verified: bool,
     github_login: Option[String]
+}
+
+fn actor_of(s: Session) -> Actor {
+    Actor(uid: clone(s.uid), name: clone(s.user.name), image: clone(s.user.image), email: clone(
+        s.user.email), email_verified: s.user.email_verified, github_login: clone(
+        s.user.github_login))
 }
 
 /// What GitHub said of the user's own token for the repository: `permissions.push`, or that
@@ -408,7 +414,6 @@ pub type SeedBase: codec + send {
 /// `repos.open(owner, name)`. `seen` is `None` when `find` answered and the caller did not ask
 /// GitHub again.
 pub type Open: codec + send {
-    actor: Actor,
     owner: String,
     name: String,
     seen: Option[RepoSeen],
@@ -450,8 +455,9 @@ fn seed_of(id: iface.RepoId, epoch: u32, base: SeedBase) -> iface.Seed {
 
 /// Admits the user to the repository and provisions its Place on the first open. A
 /// repository row is written only here, and only for an admitted user.
-pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result[(Opened, List[
-    iface.DirectoryEffect]), Fault] {
+pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, s: Session, input: Open) -> Result[(
+    Opened, List[iface.DirectoryEffect]), Fault] {
+    let actor = actor_of(s)
     let mut effects: List[iface.DirectoryEffect] = list.new()
     let id = match input.seen {
         Some(seen) => seen.id,
@@ -468,7 +474,7 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
             _ => return Error(Refused(Purged)),
         }
     }
-    let Some(source) = source_of(tx, t, id, input.actor, input.push)? else {
+    let Some(source) = source_of(tx, t, id, actor, input.push)? else {
         return Error(denied(input.owner, input.name))
     }
     match known {
@@ -508,12 +514,10 @@ pub fn open(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Open) -> Result
     }
 }
 
-/// `GET /api/token?aud=<PlaceKey>`. `until_ms` is the session's expiry.
+/// `GET /api/token?aud=<PlaceKey>`.
 pub type Mint: codec + send {
-    actor: Actor,
     repo_id: iface.RepoId,
-    push: Push,
-    until_ms: u64
+    push: Push
 }
 
 pub type Minted: codec + send {
@@ -524,8 +528,9 @@ pub type Minted: codec + send {
 /// Repeats the admission decision, raises `repos.seq` and records the live admission, in one
 /// transaction. The effect is the `admit` the Repo must see before the token is used; its
 /// answer has the queue claimed, since the user can enqueue from then on.
-pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result[(Minted, List[
-    iface.DirectoryEffect]), Fault] {
+pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, s: Session, input: Mint) -> Result[(
+    Minted, List[iface.DirectoryEffect]), Fault] {
+    let actor = actor_of(s)
     let mut row = repo_row(tx, t, input.repo_id)?
     match row.state {
         Live => {},
@@ -536,26 +541,26 @@ pub fn mint(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Mint) -> Result
         return Error(Refused(Unavailable("This repository is not open yet")))
     }
     let id = input.repo_id
-    let Some(source) = source_of(tx, t, id, input.actor, input.push)? else {
+    let Some(source) = source_of(tx, t, id, actor, input.push)? else {
         return Error(denied(row.owner, row.name))
     }
     let was = row.work
     row.seq += 1
     let version = row.seq
-    let good_until = if now_ms + iface.ADMISSION_MS < input.until_ms {
+    let good_until = if now_ms + iface.ADMISSION_MS < s.expires_ms {
         now_ms + iface.ADMISSION_MS
     } else {
-        input.until_ms
+        s.expires_ms
     }
     save_repo(mut tx, t, id, was, row)?
-    let uid: iface.Uid = clone(input.actor.uid)
+    let uid: iface.Uid = clone(actor.uid)
     store.put(mut tx, t.live_admissions, (clone(uid), id), iface.LiveAdmissionRow(
         good_until_ms: good_until, version: version)) ?=> Store
     store.put(mut tx, t.live_by_repo, (id, clone(uid)), 0) ?=> Store
-    let admission = iface.Admission(uid: take uid, name: clone(input.actor.name), image: clone(
-        input.actor.image), email: clone(input.actor.email),
-        email_verified: input.actor.email_verified, github_login: clone(input.actor.github_login),
-        source: source, version: version, good_until_ms: good_until)
+    let admission = iface.Admission(uid: take uid, name: clone(actor.name), image: clone(
+        actor.image), email: clone(actor.email), email_verified: actor.email_verified,
+        github_login: clone(actor.github_login), source: source, version: version,
+        good_until_ms: good_until)
     let mut effects: List[iface.DirectoryEffect] = list.new()
     list.push(mut effects, CallRepo(ticket(Admitted(id)), id, Admit(clone(admission))))
     Ok((Minted(admission: take admission, reach: take reach), take effects))
@@ -854,14 +859,13 @@ pub type AppSeen: codec + send = NoCredentials | Installed(u64, String)
 
 /// The evidence for the five conditions of managing collaborators (§3.7 "Who manages").
 pub type Manage: codec + send {
-    actor: Actor,
     push: Push,
     app: AppSeen
 }
 
 /// The five conditions, in upstream's order and words. Answers the installation id.
-fn manager(row: RepoRow, m: Manage) -> Result[u64, Fault] {
-    if let None = m.actor.github_login {
+fn manager(row: RepoRow, actor: Actor, m: Manage) -> Result[u64, Fault] {
+    if let None = actor.github_login {
         return Error(Refused(PermissionDenied("Only GitHub users can manage collaborators")))
     }
     match m.push {
@@ -965,8 +969,9 @@ fn op_arm(mut tx: store.Tx, t: RepoTables, of: iface.DirOp, due_ms: u64) -> Resu
 
 /// Starts an `Invite` op: checks the manager and the batch, reserves both daily budgets and
 /// orders the Repo's `collab_put`. Mail follows the Repo's answer.
-pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Result[List[
-    iface.DirectoryEffect], Fault] {
+pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, s: Session, input: Invite) -> Result[
+    List[iface.DirectoryEffect], Fault] {
+    let actor = actor_of(s)
     if let Some(_) = store.fetch(tx, t.ops, clone(input.op)) ?=> Store {
         return Ok(list.new())
     }
@@ -976,7 +981,7 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
         Live => {},
         _ => return Error(Refused(Purged)),
     }
-    let inst = manager(row, input.manage)?
+    let inst = manager(row, actor, input.manage)?
     // A repository with no Place has no collaborators table to put the members in.
     if let None = row.reach {
         return Error(Refused(Unavailable("This repository is not open yet")))
@@ -1013,7 +1018,7 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
     }
     let n: u32 = int.truncate(list.len(emails))
     let day = day_start(now_ms)
-    let sender: iface.RateKind = InviteUser(clone(input.manage.actor.uid))
+    let sender: iface.RateKind = InviteUser(clone(actor.uid))
     let over_sender = rate_get(tx, t, sender, day)? + n > INVITE_SENDER_DAILY
     let over_repo = rate_get(tx, t, InviteRepo(id), day)? + n > INVITE_REPO_DAILY
     if over_sender || over_repo {
@@ -1032,12 +1037,12 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
     rate_add(mut tx, t, sender, day, n)?
     rate_add(mut tx, t, InviteRepo(id), day, n)?
     let repo_name = full_name(row.owner, row.name)
-    let inviter: String = if string.byte_len(input.manage.actor.name) > 0 {
-        clone(input.manage.actor.name)
+    let inviter: String = if string.byte_len(actor.name) > 0 {
+        clone(actor.name)
     } else {
-        clone(input.manage.actor.email.lower)
+        clone(actor.email.lower)
     }
-    let inviter_url = match input.manage.actor.github_login {
+    let inviter_url = match actor.github_login {
         Some(login) => "https://github.com/\(login)",
         None => string.new(),
     }
@@ -1072,8 +1077,8 @@ pub fn invite(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Invite) -> Re
     let was = row.work
     row.installation_id = Some(inst)
     save_repo(mut tx, t, id, was, row)?
-    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)), body: Invite(id,
-        take items), phase: Running(0), created_ms: now_ms, updated_ms: now_ms)
+    let op_row = iface.OpRow(starter: Some(clone(actor.uid)), body: Invite(id, take items),
+        phase: Running(0), created_ms: now_ms, updated_ms: now_ms)
     let mut effects: List[iface.DirectoryEffect] = list.new()
     op_effects(mut tx, t, now_ms, input.op, op_row, mut effects)?
     store.put(mut tx, t.ops, clone(input.op), op_row) ?=> Store
@@ -1088,8 +1093,9 @@ pub type Remove: codec + send {
     email: iface.Email
 }
 
-pub fn remove(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Remove) -> Result[List[
-    iface.DirectoryEffect], Fault] {
+pub fn remove(mut tx: store.Tx, t: RepoTables, now_ms: u64, s: Session, input: Remove) -> Result[
+    List[iface.DirectoryEffect], Fault] {
+    let actor = actor_of(s)
     if let Some(_) = store.fetch(tx, t.ops, clone(input.op)) ?=> Store {
         return Ok(list.new())
     }
@@ -1098,8 +1104,8 @@ pub fn remove(mut tx: store.Tx, t: RepoTables, now_ms: u64, input: Remove) -> Re
         Live => {},
         _ => return Error(Refused(Purged)),
     }
-    let _ = manager(row, input.manage)?
-    let op_row = iface.OpRow(starter: Some(clone(input.manage.actor.uid)), body: RemoveCollaborator(
+    let _ = manager(row, actor, input.manage)?
+    let op_row = iface.OpRow(starter: Some(clone(actor.uid)), body: RemoveCollaborator(
         input.repo_id, clone(input.email)), phase: Running(0), created_ms: now_ms,
         updated_ms: now_ms)
     let mut effects: List[iface.DirectoryEffect] = list.new()

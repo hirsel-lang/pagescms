@@ -10,9 +10,9 @@ pub type RepoOpened: codec + send {
     source: iface.Source
 }
 
-fn open(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: OpenArgs) -> Result[
-    RepoOpened, iface.Refusal] {
-    let Some(_) = directory.user_of(tx, t, caller)? else {
+fn open(mut tx: store.Tx, t: main.Tables, p: main.Principal, take a: OpenArgs) -> Result[RepoOpened,
+    iface.Refusal] {
+    let Some(_) = main.user_of(tx, t, p)? else {
         return Error(Unauthenticated)
     }
     if a.owner != "pagescms" || a.name != "fixture" {
@@ -37,9 +37,9 @@ pub type RepoSummary: codec + send {
     updated_ms: Option[u64]
 }
 
-fn search(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: SearchArgs) -> Result[
-    List[RepoSummary], iface.Refusal] {
-    let Some(_) = directory.user_of(tx, t, caller)? else {
+fn search(mut tx: store.Tx, t: main.Tables, p: main.Principal, take a: SearchArgs) -> Result[List[
+    RepoSummary], iface.Refusal] {
+    let Some(_) = main.user_of(tx, t, p)? else {
         return Error(Unauthenticated)
     }
     let mut out: List[RepoSummary] = list.new()
@@ -53,6 +53,6 @@ fn search(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take a: Searc
 
 pub fn register(mut r: runner.Registry[jwtbind.Grant, main.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)?
-    runner.transact_unrecovered(mut r, code.describe(search), 65536u64, runner.DEFAULT_STEPS)
+    main.transact_unrecovered(mut r, code.describe(open), 65536u64, runner.DEFAULT_STEPS)?
+    main.transact_unrecovered(mut r, code.describe(search), 65536u64, runner.DEFAULT_STEPS)
 }
